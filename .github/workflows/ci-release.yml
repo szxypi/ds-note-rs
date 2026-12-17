@@ -1,0 +1,316 @@
+name: CI & Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check-and-test:
+    name: Clippy & Test (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GPUI dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            pkg-config \
+            libx11-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libvulkan-dev \
+            libasound2-dev \
+            clang \
+            libclang-dev \
+            cmake
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-check"
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  package:
+    name: Package ${{ matrix.platform }}
+    needs: [check-and-test]
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            os: windows-2022
+            artifact_name: ds-note-rs-windows-x64
+          - platform: macos-arm64
+            os: macos-26
+            artifact_name: ds-note-rs-macos-arm64
+          - platform: linux-x64
+            os: ubuntu-24.04
+            artifact_name: ds-note-rs-linux-x64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
+            VER="${VER:-0.1.0}"
+          fi
+          echo "RELEASE_VERSION=${VER}" >> "$GITHUB_ENV"
+          echo "Resolved release version: ${VER}"
+
+      - name: Install Linux GPUI dependencies
+        if: matrix.platform == 'linux-x64'
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            pkg-config \
+            libx11-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libvulkan-dev \
+            libasound2-dev \
+            clang \
+            libclang-dev \
+            cmake
+
+      - name: Setup MSVC x64 toolchain (Windows)
+        if: matrix.platform == 'windows-x64'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure macOS deployment target
+        if: matrix.platform == 'macos-arm64'
+        run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: "v1-release-${{ matrix.platform }}"
+          env-vars: "CARGO_INCREMENTAL MACOSX_DEPLOYMENT_TARGET RUSTFLAGS"
+
+      - name: Build & Package Windows (x64)
+        if: matrix.platform == 'windows-x64'
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = $env:RELEASE_VERSION
+
+          cargo build --release -p ds-app --bin ds-note-rs -p ds-cli --bin ds-note-cli --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build ds-app / ds-cli" }
+
+          $appExe = "target/x86_64-pc-windows-msvc/release/ds-note-rs.exe"
+          $cliExe = "target/x86_64-pc-windows-msvc/release/ds-note-cli.exe"
+
+          $peBytes = [System.IO.File]::ReadAllBytes($appExe)
+          $peOffset = [System.BitConverter]::ToInt32($peBytes, 0x3C)
+          $subsystem = [System.BitConverter]::ToUInt16($peBytes, $peOffset + 24 + 68)
+          if ($subsystem -ne 2) {
+            throw "Expected Windows GUI subsystem (2), got $subsystem"
+          }
+          Write-Host "Verified ds-note-rs.exe PE Subsystem = $subsystem (IMAGE_SUBSYSTEM_WINDOWS_GUI)"
+
+          cargo build --release -p ds-installer --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build ds-installer" }
+
+          $setupBuilt = "target/x86_64-pc-windows-msvc/release/ds-note-rs-setup.exe"
+          $smokeDir = Join-Path $env:RUNNER_TEMP "ds-note-rs-smoke-install"
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          & $setupBuilt --silent --install-dir $smokeDir --no-shortcuts --no-registry
+          if ($LASTEXITCODE -ne 0) { throw "Installer silent install failed" }
+          if (-not (Test-Path (Join-Path $smokeDir "ds-note-rs.exe"))) {
+            throw "Installed ds-note-rs.exe missing in $smokeDir"
+          }
+          & $setupBuilt --uninstall --silent --install-dir $smokeDir --no-shortcuts --no-registry
+          if ($LASTEXITCODE -ne 0) { throw "Installer silent uninstall failed" }
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+
+          $cliSmokeDir = Join-Path $env:RUNNER_TEMP "ds-note-cli-smoke"
+          if (Test-Path $cliSmokeDir) { Remove-Item -Recurse -Force $cliSmokeDir }
+          & $cliExe --data-dir $cliSmokeDir notebook create --title "CI Smoke" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "CLI smoke notebook create failed" }
+          & $cliExe --data-dir $cliSmokeDir note create --notebook "CI Smoke" --title "Ping" --markdown "ok" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "CLI smoke note create failed" }
+          & $cliExe --data-dir $cliSmokeDir note list --notebook "CI Smoke" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "CLI smoke note list failed" }
+          & $cliExe --data-dir $cliSmokeDir status | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "CLI smoke status failed" }
+          Remove-Item -Recurse -Force $cliSmokeDir
+
+          $stage = Join-Path $env:RUNNER_TEMP "ds-note-rs-portable"
+          $dist = Join-Path $PWD "dist"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
+          New-Item -ItemType Directory -Force -Path $stage, $dist | Out-Null
+
+          Copy-Item $appExe "$stage/ds-note-rs.exe"
+          Copy-Item $cliExe "$stage/ds-note-cli.exe"
+          Copy-Item "crates/ds-app/assets/icon.ico" "$stage/icon.ico"
+          Copy-Item "README.md" "$stage/README.md"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+
+          $setupOut = Join-Path $dist "ds-note-rs-$ver-windows-x64-setup.exe"
+          $portableOut = Join-Path $dist "ds-note-rs-$ver-windows-x64-portable.zip"
+          Copy-Item $setupBuilt $setupOut
+          Compress-Archive -Path "$stage\*" -DestinationPath $portableOut -Force
+
+          $sumsPath = Join-Path $dist "SHA256SUMS-windows-x64.txt"
+          Get-ChildItem -Path $dist -File | Where-Object { $_.Name -notlike "SHA256SUMS*" } | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Out-File -FilePath $sumsPath -Encoding ascii
+          Get-ChildItem -Path $dist
+
+      - name: Build & Package macOS (arm64)
+        if: matrix.platform == 'macos-arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p ds-app --bin ds-note-rs -p ds-cli --bin ds-note-cli
+          otool -L target/release/ds-note-rs | grep -q 'CoreText.framework'
+
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          target/release/ds-note-cli --data-dir "$SMOKE_DIR" notebook create --title "CI Smoke" >/dev/null
+          target/release/ds-note-cli --data-dir "$SMOKE_DIR" note create --notebook "CI Smoke" --title "Ping" --markdown "ok" >/dev/null
+          target/release/ds-note-cli --data-dir "$SMOKE_DIR" note list --notebook "CI Smoke" >/dev/null
+          target/release/ds-note-cli --data-dir "$SMOKE_DIR" status >/dev/null
+
+          rm -rf dist
+          DS_NOTE_VERSION="$RELEASE_VERSION" bash scripts/package-macos.sh
+          codesign --verify --deep --strict "dist/DS Note RS.app"
+
+          ZIP_PATH="dist/ds-note-rs-${RELEASE_VERSION}-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent "dist/DS Note RS.app" "$ZIP_PATH"
+          rm -rf "dist/DS Note RS.app"
+
+          (cd dist && shasum -a 256 "ds-note-rs-${RELEASE_VERSION}-macos-arm64.dmg" "ds-note-rs-${RELEASE_VERSION}-macos-arm64.zip" > SHA256SUMS-macos-arm64.txt)
+          ls -lh dist
+
+      - name: Build & Package Linux (x64)
+        if: matrix.platform == 'linux-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p ds-app --bin ds-note-rs -p ds-cli --bin ds-note-cli
+
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          target/release/ds-note-cli --data-dir "$SMOKE_DIR" notebook create --title "CI Smoke" >/dev/null
+          target/release/ds-note-cli --data-dir "$SMOKE_DIR" note create --notebook "CI Smoke" --title "Ping" --markdown "ok" >/dev/null
+          target/release/ds-note-cli --data-dir "$SMOKE_DIR" note list --notebook "CI Smoke" >/dev/null
+          target/release/ds-note-cli --data-dir "$SMOKE_DIR" status >/dev/null
+
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR" "$STAGE"' EXIT
+          PKG_DIR="$STAGE/ds-note-rs-${RELEASE_VERSION}-linux-x64"
+          mkdir -p "$PKG_DIR" dist
+          cp -f target/release/ds-note-rs "$PKG_DIR/ds-note-rs"
+          cp -f target/release/ds-note-cli "$PKG_DIR/ds-note-cli"
+          chmod 755 "$PKG_DIR/ds-note-rs" "$PKG_DIR/ds-note-cli"
+          cp -f crates/ds-app/assets/icon-256.png "$PKG_DIR/icon-256.png"
+          cp -f README.md "$PKG_DIR/README.md"
+          cp -f LICENSE "$PKG_DIR/LICENSE"
+
+          TAR_PATH="dist/ds-note-rs-${RELEASE_VERSION}-linux-x64.tar.gz"
+          tar -C "$STAGE" -czf "$TAR_PATH" "ds-note-rs-${RELEASE_VERSION}-linux-x64"
+          (cd dist && sha256sum "ds-note-rs-${RELEASE_VERSION}-linux-x64.tar.gz" > SHA256SUMS-linux-x64.txt)
+          ls -lh dist
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: [package]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Merge SHA256 checksums
+        run: |
+          set -euo pipefail
+          cat release-assets/SHA256SUMS-*.txt | sort -k2 > release-assets/SHA256SUMS.txt
+          rm -f release-assets/SHA256SUMS-*.txt
+          ls -lh release-assets
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "DS Note RS ${TAG}" \
+              --generate-notes
+          fi

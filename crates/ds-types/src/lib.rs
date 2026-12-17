@@ -1,0 +1,27 @@
+//! Shared domain types, error hierarchy, and cross-crate traits for `ds-note-rs`.
+//!
+//! This crate contains zero unsafe code (`#![forbid(unsafe_code)]`) and acts as the
+//! dependency root for `ds-core`, `ds-storage`, `ds-sync`, and `ds-app`.
+
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod id;
+pub mod models;
+mod serde_helpers;
+pub mod sync_types;
+pub mod todo_models;
+pub mod traits;
+
+pub use error::{AppError, CryptoError, NsxError, ProtocolError, StorageError, SynoErrorCode};
+pub use id::{LocalPrefix, ObjectId, StackId, TagId};
+pub use models::{
+    Attachment, DateField, DefaultEditorMode, Note, NoteSortBy, NoteSummary, NoteVersion, Notebook,
+    OwnerInfo, PermissionLevel, SearchQuery, SharePermissionEntry, ShareSettings, Shortcut,
+    SmartNotebook, SortDirection, Subtask, Tag, Todo, TodoPriority, UserSetting,
+};
+pub use sync_types::{
+    ApiEndpointInfo, ConflictInfo, ConflictResolution, LoginState, ServerInfo, SyncActionKind,
+    SyncQueueItem, SyncStatus, TlsPinRecord,
+};
+pub use traits::{BlobStore, NoteStore, VaultStore};

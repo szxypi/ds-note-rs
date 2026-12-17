@@ -1,0 +1,17 @@
+/target/
+/dist/
+/pgo-data/
+/.cargo/
+/.agents/
+/.claude/
+/AGENTS.md
+/migration_infographic.html
+/migration_telemetry.json
+/docs/BLUEPRINT.md
+/docs/CODE_REVIEW_PARITY_REPORT.md
+/docs/FEATURE_INVENTORY.md
+*.profraw
+*.profdata
+*.log
+.DS_Store
+Thumbs.db

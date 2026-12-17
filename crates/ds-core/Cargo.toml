@@ -1,0 +1,28 @@
+[package]
+name = "ds-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes.workspace = true
+aho-corasick.workspace = true
+base64.workspace = true
+cbc.workspace = true
+chrono.workspace = true
+ds-types.workspace = true
+hex.workspace = true
+md-5.workspace = true
+memchr.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

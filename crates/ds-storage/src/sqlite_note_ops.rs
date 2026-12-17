@@ -1,0 +1,316 @@
+//! Transactional note upsert, FTS5 indexing, deleted-attachment pruning, and permanent note deletion.
+
+use crate::fts5;
+use crate::migrations::db_err;
+use crate::search_index::NoteSearchIndex;
+use crate::sqlite_mappers::perm_to_str;
+use crate::sqlite_mutations::{execute_upsert_attachment_stmt, prepare_upsert_attachment_stmt};
+use ds_types::{Note, ObjectId, StorageError};
+use rusqlite::{Transaction, params};
+use std::collections::HashSet;
+
+pub(crate) struct UpsertNoteOutcome {
+    pub(crate) existed: bool,
+    pub(crate) note_row_id: i64,
+    pub(crate) removed_files: Vec<ObjectId>,
+    pub(crate) removed_remote_files: Vec<String>,
+    pub(crate) att_count: usize,
+    pub(crate) sorted_tags: Vec<String>,
+    pub(crate) pre_tokenized: Option<[String; 4]>,
+}
+
+pub(crate) fn upsert_note_and_fts_in_tx(
+    tx: &Transaction<'_>,
+    note: &Note,
+    capture_index_fields: bool,
+) -> Result<UpsertNoteOutcome, StorageError> {
+    let existed: bool = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM note WHERE object_id = ?1)")
+        .map_err(db_err)?
+        .query_row(params![note.object_id.as_str()], |row| row.get(0))
+        .map_err(db_err)?;
+
+    tx.prepare_cached(
+        "INSERT INTO note (
+            object_id, remote_object_id, source_url, latitude, longitude, location,
+            title, thumb, thumb_path, thumb_url, brief, content, owner, owner_name,
+            commit_msg, acl, perm, ver, mtime, ctime, recycle, encrypt, token,
+            individual_joined, individual_shared, archive, empty, parent_id
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+            ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28
+         )
+         ON CONFLICT(object_id) DO UPDATE SET
+            remote_object_id = excluded.remote_object_id,
+            source_url = excluded.source_url,
+            latitude = excluded.latitude,
+            longitude = excluded.longitude,
+            location = excluded.location,
+            title = excluded.title,
+            thumb = excluded.thumb,
+            thumb_path = excluded.thumb_path,
+            thumb_url = excluded.thumb_url,
+            brief = excluded.brief,
+            content = excluded.content,
+            owner = excluded.owner,
+            owner_name = excluded.owner_name,
+            commit_msg = excluded.commit_msg,
+            acl = excluded.acl,
+            perm = excluded.perm,
+            ver = excluded.ver,
+            mtime = excluded.mtime,
+            ctime = excluded.ctime,
+            recycle = excluded.recycle,
+            encrypt = excluded.encrypt,
+            token = excluded.token,
+            individual_joined = excluded.individual_joined,
+            individual_shared = excluded.individual_shared,
+            archive = excluded.archive,
+            empty = excluded.empty,
+            parent_id = excluded.parent_id",
+    )
+    .map_err(db_err)?
+    .execute(params![
+        note.object_id.as_str(),
+        note.remote_object_id.as_ref().map(ObjectId::as_str),
+        note.source_url,
+        note.latitude,
+        note.longitude,
+        note.location,
+        note.title,
+        note.thumb,
+        note.thumb_path,
+        note.thumb_url,
+        note.brief,
+        note.content,
+        note.owner.uid,
+        note.owner.display_name,
+        note.commit_msg,
+        note.acl,
+        perm_to_str(note.perm),
+        note.ver,
+        note.mtime,
+        note.ctime,
+        i64::from(note.recycle),
+        i64::from(note.encrypt),
+        note.token,
+        i64::from(note.individual_joined),
+        i64::from(note.individual_shared),
+        i64::from(note.archive),
+        i64::from(note.empty),
+        note.parent_id.as_str(),
+    ])
+    .map_err(db_err)?;
+
+    tx.prepare_cached("DELETE FROM mapper_tag_note WHERE note_object_id = ?1")
+        .map_err(db_err)?
+        .execute(params![note.object_id.as_str()])
+        .map_err(db_err)?;
+
+    if !note.tags.is_empty() {
+        let mut upsert_tag_stmt = tx
+            .prepare_cached(
+                "INSERT INTO tag (tag_id, category, title) VALUES (?1, 'tag', ?2)
+                 ON CONFLICT(tag_id) DO UPDATE SET title = excluded.title",
+            )
+            .map_err(db_err)?;
+        let mut map_tag_stmt = tx
+            .prepare_cached("INSERT INTO mapper_tag_note (tag_id, note_object_id) VALUES (?1, ?2)")
+            .map_err(db_err)?;
+        for tag_title in &note.tags {
+            let trimmed = tag_title.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let tag_id = format!("{trimmed}@{}", note.owner.uid);
+            upsert_tag_stmt
+                .execute(params![tag_id, trimmed])
+                .map_err(db_err)?;
+            map_tag_stmt
+                .execute(params![tag_id, note.object_id.as_str()])
+                .map_err(db_err)?;
+        }
+    }
+
+    let (removed_file_ids, removed_remote_ids) = remove_deleted_attachments_in_tx(tx, note)?;
+    if !note.attachments.is_empty() {
+        let mut att_stmt = prepare_upsert_attachment_stmt(tx)?;
+        for att in note.attachments.values() {
+            execute_upsert_attachment_stmt(&mut att_stmt, att)?;
+        }
+    }
+
+    let note_row_id: i64 = tx
+        .prepare_cached("SELECT id FROM note WHERE object_id = ?1")
+        .map_err(db_err)?
+        .query_row(params![note.object_id.as_str()], |row| row.get(0))
+        .map_err(db_err)?;
+
+    tx.prepare_cached("DELETE FROM notes_fts WHERE rowid = ?1")
+        .map_err(db_err)?
+        .execute(params![note_row_id])
+        .map_err(db_err)?;
+
+    let body_plain = if note.encrypt {
+        String::new()
+    } else {
+        fts5::strip_html_for_index(&note.content)
+    };
+    let tok_tag = fts5::pre_tokenize(&note.tags.join(" "));
+    let tok_title = fts5::pre_tokenize(&note.title);
+    let tok_content = fts5::pre_tokenize(&body_plain);
+    let tok_location = fts5::pre_tokenize(note.location.as_deref().unwrap_or(""));
+    tx.prepare_cached(
+        "INSERT INTO notes_fts (rowid, ref_object_id, tag, title, content, location)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+    .map_err(db_err)?
+    .execute(params![
+        note_row_id,
+        note.object_id.as_str(),
+        tok_tag.as_str(),
+        tok_title.as_str(),
+        tok_content.as_str(),
+        tok_location.as_str(),
+    ])
+    .map_err(db_err)?;
+
+    let (att_count, sorted_tags, pre_tokenized) = if capture_index_fields {
+        let cnt: i64 = tx
+            .prepare_cached("SELECT COUNT(*) FROM file WHERE parent_id = ?1")
+            .map_err(db_err)?
+            .query_row(params![note.object_id.as_str()], |row| row.get(0))
+            .map_err(db_err)?;
+        (
+            usize::try_from(cnt.max(0)).unwrap_or(0),
+            NoteSearchIndex::canonical_sorted_tags(&note.tags, note.owner.uid),
+            Some([tok_tag, tok_title, tok_content, tok_location]),
+        )
+    } else {
+        (0, Vec::new(), None)
+    };
+
+    Ok(UpsertNoteOutcome {
+        existed,
+        note_row_id,
+        removed_files: removed_file_ids,
+        removed_remote_files: removed_remote_ids,
+        att_count,
+        sorted_tags,
+        pre_tokenized,
+    })
+}
+
+fn remove_deleted_attachments_in_tx(
+    tx: &Transaction<'_>,
+    note: &Note,
+) -> Result<(Vec<ObjectId>, Vec<String>), StorageError> {
+    let existing_rows: Vec<(i64, String, Option<String>)> = {
+        let mut stmt = tx
+            .prepare_cached("SELECT id, file_id, remote_file_id FROM file WHERE parent_id = ?1")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![note.object_id.as_str()], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+    };
+    if existing_rows.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let current_ids: HashSet<&str> = note
+        .attachments
+        .values()
+        .map(|a| a.file_id.as_str())
+        .collect();
+    let mut removed_local = Vec::new();
+    let mut removed_remote = Vec::new();
+    let mut del_files_fts_stmt = None;
+    let mut del_file_stmt = None;
+    for (row_id, fid, remote_fid) in existing_rows {
+        if !current_ids.contains(fid.as_str()) {
+            if del_files_fts_stmt.is_none() {
+                del_files_fts_stmt = Some(
+                    tx.prepare_cached("DELETE FROM files_fts WHERE rowid = ?1")
+                        .map_err(db_err)?,
+                );
+                del_file_stmt = Some(
+                    tx.prepare_cached("DELETE FROM file WHERE id = ?1")
+                        .map_err(db_err)?,
+                );
+            }
+            if let Some(stmt) = del_files_fts_stmt.as_mut() {
+                stmt.execute(params![row_id]).map_err(db_err)?;
+            }
+            if let Some(stmt) = del_file_stmt.as_mut() {
+                stmt.execute(params![row_id]).map_err(db_err)?;
+            }
+            if let Some(rid) = remote_fid.filter(|s| !s.is_empty()) {
+                removed_remote.push(rid);
+            } else if !ObjectId::from(fid.as_str()).is_local() {
+                removed_remote.push(fid.clone());
+            }
+            removed_local.push(ObjectId::from(fid));
+        }
+    }
+    Ok((removed_local, removed_remote))
+}
+
+pub(crate) fn delete_note_permanent_in_tx(
+    tx: &Transaction<'_>,
+    note_id: &ObjectId,
+) -> Result<(), StorageError> {
+    let note_row_id: Option<i64> = {
+        let mut stmt = tx
+            .prepare_cached("SELECT id FROM note WHERE object_id = ?1")
+            .map_err(db_err)?;
+        let mut rows = stmt.query(params![note_id.as_str()]).map_err(db_err)?;
+        rows.next()
+            .map_err(db_err)?
+            .map(|r| r.get::<_, i64>(0))
+            .transpose()
+            .map_err(db_err)?
+    };
+    let Some(note_row_id) = note_row_id else {
+        return Err(StorageError::NotFound(format!("note '{}'", note_id.as_str())));
+    };
+    let file_row_ids: Vec<i64> = {
+        let mut stmt = tx
+            .prepare_cached("SELECT id FROM file WHERE parent_id = ?1")
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![note_id.as_str()], |row| row.get::<_, i64>(0))
+            .map_err(db_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+    };
+    tx.prepare_cached("DELETE FROM notes_fts WHERE rowid = ?1")
+        .map_err(db_err)?
+        .execute(params![note_row_id])
+        .map_err(db_err)?;
+    if !file_row_ids.is_empty() {
+        let mut del_fts = tx
+            .prepare_cached("DELETE FROM files_fts WHERE rowid = ?1")
+            .map_err(db_err)?;
+        for f_row_id in file_row_ids {
+            del_fts.execute(params![f_row_id]).map_err(db_err)?;
+        }
+    }
+    tx.prepare_cached("DELETE FROM file WHERE parent_id = ?1")
+        .map_err(db_err)?
+        .execute(params![note_id.as_str()])
+        .map_err(db_err)?;
+    tx.prepare_cached("DELETE FROM shortcut WHERE ref_object_id = ?1")
+        .map_err(db_err)?
+        .execute(params![note_id.as_str()])
+        .map_err(db_err)?;
+    tx.prepare_cached("DELETE FROM note WHERE id = ?1")
+        .map_err(db_err)?
+        .execute(params![note_row_id])
+        .map_err(db_err)?;
+    Ok(())
+}

@@ -1,0 +1,50 @@
+[package]
+name = "ds-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ds-note-rs"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+ds-core.workspace = true
+ds-storage.workspace = true
+ds-sync.workspace = true
+ds-types.workspace = true
+flume.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+image.workspace = true
+log.workspace = true
+memchr.workspace = true
+open.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+zip.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+raw-window-handle.workspace = true
+tray-icon.workspace = true
+windows-core.workspace = true
+windows.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

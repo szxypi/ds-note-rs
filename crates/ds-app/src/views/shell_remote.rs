@@ -1,0 +1,1338 @@
+//! Remote version history, sharing, and `SyncEngine::sync_cycle` tasks for [`DsNoteShell`].
+
+use crate::error_ui::classify_sync_error;
+use crate::i18n_ui::UiLocaleExt;
+use crate::state::ActiveModal;
+use crate::views::shell::DsNoteShell;
+use crate::views::shell_sync::ArcVaultPinStore;
+use ds_sync::api::SynoClient;
+use ds_sync::auth::{AuthOutcome, AuthService};
+use ds_sync::endpoints::{NoteApi, ShareApi};
+use ds_sync::engine::PullOutcome;
+use ds_sync::recovery::{SyncRunOptions, SyncRunOutcome, SyncRunResult, sync_with_recovery};
+use ds_sync::tls::TofuCertVerifier;
+use ds_types::id::ObjectId;
+use ds_types::models::{PermissionLevel, ShareSettings};
+use ds_types::sync_types::{LoginState, SyncStatus, TlsPinRecord};
+use ds_types::{BlobStore, NoteStore, ProtocolError, VaultStore};
+use gpui::{Context, WeakEntity};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncTrigger {
+    Auto,
+    Manual,
+    Recovery,
+}
+
+const OFFLINE_PROBE_DELAYS_SECS: [i64; 6] = [5, 10, 15, 20, 30, 60];
+
+/// Returns the backoff delay (in seconds) before the next offline reachability probe.
+#[must_use]
+pub(crate) fn compute_offline_probe_delay_secs(consecutive_failures: u32) -> i64 {
+    let idx = (consecutive_failures as usize).min(OFFLINE_PROBE_DELAYS_SECS.len() - 1);
+    OFFLINE_PROBE_DELAYS_SECS[idx]
+}
+
+async fn run_batched_recovery_sync<S: NoteStore, B: BlobStore>(
+    client: &SynoClient,
+    store: &S,
+    blobs: &B,
+    vault: &dyn VaultStore,
+    server_info: &ds_types::sync_types::ServerInfo,
+    trigger: SyncTrigger,
+) -> Result<SyncRunResult, ProtocolError> {
+    const MAX_BATCHES: usize = 16;
+    const BATCH_SIZE: usize = 32;
+
+    if matches!(trigger, SyncTrigger::Manual | SyncTrigger::Recovery) {
+        let _ = store.reset_sync_backoff();
+    }
+
+    let mut info = server_info.clone();
+    let mut total_pushed = 0usize;
+    let mut all_remapped = Vec::new();
+    let mut all_vers = Vec::new();
+    let mut roamed_host = None;
+    let mut updated_server_info = None;
+
+    for batch_idx in 0..MAX_BATCHES {
+        let now = chrono::Utc::now().timestamp();
+        let force = trigger != SyncTrigger::Auto || batch_idx > 0;
+        let step = match sync_with_recovery(
+            client,
+            store,
+            blobs,
+            vault,
+            &info,
+            SyncRunOptions {
+                now_epoch: now,
+                max_push_steps: BATCH_SIZE,
+                force_retry: force,
+            },
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                return Err(err);
+            }
+        };
+
+        total_pushed += step.pushed_count;
+        all_remapped.extend(step.remapped_ids);
+        all_vers.extend(step.updated_note_vers);
+        if let Some(rh) = step.roamed_host {
+            roamed_host = Some(rh);
+        }
+        if let Some(upd) = step.updated_server_info {
+            info = upd.clone();
+            updated_server_info = Some(upd);
+        }
+
+        let should_continue = matches!(step.outcome, SyncRunOutcome::Completed)
+            && step.remaining_pending > 0
+            && step.pushed_count > 0;
+        if !should_continue || batch_idx + 1 == MAX_BATCHES {
+            return Ok(SyncRunResult {
+                pushed_count: total_pushed,
+                remapped_ids: all_remapped,
+                updated_note_vers: all_vers,
+                remaining_pending: step.remaining_pending,
+                pull: step.pull,
+                outcome: step.outcome,
+                roamed_host,
+                updated_server_info,
+            });
+        }
+    }
+
+    unreachable!("loop always returns before exhausting MAX_BATCHES")
+}
+
+impl DsNoteShell {
+    /// Fetches note versions via `SYNO.NoteStation.Note.Version` (`UI-14`).
+    pub fn fetch_note_versions(&mut self, note_id: ObjectId, cx: &mut Context<Self>) {
+        let Some(client) = self.ensure_sync_client() else {
+            return;
+        };
+        let remote_id = self
+            .state
+            .note_store
+            .get_note(&note_id)
+            .ok()
+            .and_then(|n| n.remote_object_id)
+            .unwrap_or_else(|| note_id.clone());
+        let rt = self.state.tokio_rt.clone();
+        let bg = cx.background_executor().spawn(async move {
+            rt.block_on(async move {
+                NoteApi
+                    .version_list(&client, remote_id.as_str(), 20)
+                    .await
+                    .map(|r| r.versions)
+                    .map_err(|e| e.to_string())
+            })
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            if let Ok(versions) = bg.await {
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(first) = versions.first() {
+                        shell.dialog_ui.selected_version_id = Some(first.id.clone());
+                    }
+                    crate::state_nav::insert_bounded_aux(
+                        &mut shell.state.version_cache,
+                        note_id,
+                        versions,
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Restores or copies a version via `SYNO.NoteStation.Note.Version` (`UI-14`).
+    pub fn restore_note_version(
+        &mut self,
+        note_id: ObjectId,
+        ver_id: String,
+        as_copy: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.ensure_sync_client() else {
+            self.show_toast(
+                self.state.locale.pick(
+                    "Connect to Synology DSM to restore or copy a historical version",
+                    "请先连接群晖 NAS 再恢复或复制历史版本",
+                ),
+                true,
+                cx,
+            );
+            return;
+        };
+        let remote_id = self
+            .state
+            .note_store
+            .get_note(&note_id)
+            .ok()
+            .and_then(|n| n.remote_object_id)
+            .unwrap_or_else(|| note_id.clone());
+        let rt = self.state.tokio_rt.clone();
+        let ver_clone = ver_id.clone();
+        if as_copy {
+            let bg = cx.background_executor().spawn(async move {
+                rt.block_on(async move {
+                    let mut params = std::collections::BTreeMap::new();
+                    params.insert(
+                        "object_id".to_owned(),
+                        serde_json::Value::String(remote_id.as_str().to_owned()),
+                    );
+                    params.insert("ver".to_owned(), serde_json::Value::String(ver_clone));
+                    let val: serde_json::Value = client
+                        .call_entry("SYNO.NoteStation.Note.Version", 2, "get", &params)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok::<_, String>(ds_sync::endpoints_models::parse_note_value(&val))
+                })
+            });
+            cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                let res = bg.await;
+                let _ = this.update(cx, |shell, cx| match res {
+                    Ok(mut src) => {
+                        src.object_id = note_id.clone();
+                        match create_copied_version_note(&mut shell.state, Some(src), &ver_id) {
+                            Ok(new_id) => {
+                                shell.state.active_modal = None;
+                                shell.sync_editor_inputs_to_active_note(cx);
+                                shell.show_toast(format!("Copied version {ver_id} to {new_id}"), false, cx);
+                            }
+                            Err(err) => {
+                                let msg = crate::error_ui::localize_error_with_context(
+                                    "Failed to copy version",
+                                    "复制历史版本失败",
+                                    &err,
+                                    shell.state.locale,
+                                );
+                                shell.show_toast_with_detail(msg, true, Some(err), cx);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let msg = crate::error_ui::localize_error_with_context(
+                            "Failed to copy version",
+                            "复制历史版本失败",
+                            &err,
+                            shell.state.locale,
+                        );
+                        shell.show_toast_with_detail(msg, true, Some(err), cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        let bg = cx.background_executor().spawn(async move {
+            rt.block_on(async move {
+                NoteApi
+                    .version_restore(&client, remote_id.as_str(), &ver_clone)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                NoteApi
+                    .get(&client, remote_id.as_str())
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let res = bg.await;
+            let _ = this.update(cx, |shell, cx| match res {
+                Ok(server_note) => {
+                    apply_restored_server_note(&mut shell.state, &note_id, server_note);
+                    crate::views::note_popout::close_popouts_for_note(note_id.as_str(), cx);
+                    shell.state.active_modal = None;
+                    shell.sync_editor_inputs_to_active_note(cx);
+                    shell.show_toast(format!("Restored version {ver_id}"), false, cx);
+                }
+                Err(err) => {
+                    let msg = crate::error_ui::localize_error_with_context(
+                        "Failed to restore version",
+                        "恢复历史版本失败",
+                        &err,
+                        shell.state.locale,
+                    );
+                    shell.show_toast_with_detail(msg, true, Some(err), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Loads or updates public share link & permission via `ShareApi` (`UI-15`).
+    pub fn sync_share_settings(
+        &mut self,
+        note_id: ObjectId,
+        toggle_perm: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .state
+            .share_cache
+            .get(&note_id)
+            .cloned()
+            .unwrap_or_default();
+        let next_perm = if toggle_perm {
+            match current.public_perm {
+                PermissionLevel::Ro => PermissionLevel::Rw,
+                PermissionLevel::Rw => PermissionLevel::Ro,
+            }
+        } else {
+            current.public_perm
+        };
+        let Some(client) = self.ensure_sync_client() else {
+            let mut updated = current;
+            updated.public_perm = next_perm;
+            crate::state_nav::insert_bounded_aux(&mut self.state.share_cache, note_id, updated);
+            cx.notify();
+            return;
+        };
+        let remote_id = self
+            .state
+            .note_store
+            .get_note(&note_id)
+            .ok()
+            .and_then(|n| n.remote_object_id)
+            .unwrap_or_else(|| note_id.clone());
+        let rt = self.state.tokio_rt.clone();
+        let bg = cx.background_executor().spawn(async move {
+            rt.block_on(async move {
+                if toggle_perm {
+                    ShareApi
+                        .set_public_perm(&client, remote_id.as_str(), next_perm)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let link = ShareApi
+                        .public_link(&client, remote_id.as_str())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok::<_, String>((link, None))
+                } else {
+                    let link = ShareApi
+                        .public_link(&client, remote_id.as_str())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let perm = ShareApi.get_permission(&client, remote_id.as_str()).await.ok();
+                    Ok((link, perm))
+                }
+            })
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let res = bg.await;
+            let _ = this.update(cx, |shell, cx| {
+                let existing: ShareSettings = shell
+                    .state
+                    .share_cache
+                    .get(&note_id)
+                    .cloned()
+                    .unwrap_or_default();
+                match apply_share_settings_result(existing, next_perm, res) {
+                    Ok(updated) => {
+                        shell.dialog_ui.public_share_rw =
+                            updated.public_perm == PermissionLevel::Rw;
+                        crate::state_nav::insert_bounded_aux(
+                            &mut shell.state.share_cache,
+                            note_id,
+                            updated,
+                        );
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        shell.dialog_ui.public_share_rw = shell
+                            .state
+                            .share_cache
+                            .get(&note_id)
+                            .is_some_and(|s| s.public_perm == PermissionLevel::Rw);
+                        let msg = crate::error_ui::localize_error_with_context(
+                            "Share settings update failed",
+                            "更新共享设置失败",
+                            &err,
+                            shell.state.locale,
+                        );
+                        shell.show_toast_with_detail(msg, true, Some(err), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn ensure_sync_client(&mut self) -> Option<SynoClient> {
+        let info = self.state.server_info.as_ref()?;
+        if let Some(c) = self.state.sync_client.clone() {
+            if c.base_url() != info.host.trim().trim_end_matches('/') && !info.host.is_empty() {
+                c.set_base_url(&info.host);
+            }
+            if c.username().is_none() && !info.username.is_empty() {
+                c.set_username(Some(info.username.clone()));
+            }
+            if c.sid().as_deref() != Some(info.sid.as_str()) {
+                c.set_sid(Some(info.sid.clone()));
+            }
+            c.set_did(info.did.clone());
+            c.set_syno_token(info.syno_token.clone());
+            return Some(c);
+        }
+        let verifier = Arc::new(TofuCertVerifier::new(
+            Arc::new(ArcVaultPinStore(self.state.vault_store.clone())),
+            None,
+        ));
+        let client = SynoClient::new(&info.host, verifier).ok()?;
+        client.set_sid(Some(info.sid.clone()));
+        client.set_did(info.did.clone());
+        client.set_syno_token(info.syno_token.clone());
+        if !info.username.is_empty() {
+            client.set_username(Some(info.username.clone()));
+        }
+        self.state.sync_client = Some(client.clone());
+        Some(client)
+    }
+
+    /// Schedules a 2000ms debounced background push+pull sync after local mutations.
+    pub fn schedule_auto_sync(&mut self, cx: &mut Context<Self>) {
+        if self.state.offline_demo_mode
+            || self.state.server_info.is_none()
+            || self.state.login_state.is_auth_blocked()
+        {
+            return;
+        }
+        self.state.refresh_pending_sync_count();
+        self.auto_sync_debounce_task = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2000))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.auto_sync_debounce_task = None;
+                if shell.sync_in_flight {
+                    shell.sync_queued_after_inflight = true;
+                } else {
+                    shell.trigger_sync(cx);
+                }
+            });
+        }));
+    }
+
+    /// Opens the friendly sync diagnostics modal for the current or provided error.
+    pub(crate) fn open_sync_error_modal(&mut self, fallback_raw: &str, cx: &mut Context<Self>) {
+        let fe = self
+            .last_sync_error
+            .clone()
+            .unwrap_or_else(|| classify_sync_error(fallback_raw, self.state.locale));
+        self.state.active_modal = Some(ActiveModal::SyncError {
+            title: fe.title,
+            hint: fe.hint,
+            detail: fe.raw_detail,
+            auth_required: fe.auth_required,
+        });
+        cx.notify();
+    }
+
+    /// Triggers a background/auto pull-after-push sync cycle.
+    pub fn trigger_sync(&mut self, cx: &mut Context<Self>) {
+        self.trigger_sync_inner(SyncTrigger::Auto, cx);
+    }
+
+    /// Triggers a manual sync cycle, immediately retrying any queued items in backoff.
+    pub fn trigger_sync_manual(&mut self, cx: &mut Context<Self>) {
+        self.trigger_sync_inner(SyncTrigger::Manual, cx);
+    }
+
+    /// Triggers a recovery sync cycle immediately after connectivity returns.
+    pub fn trigger_sync_recovery(&mut self, cx: &mut Context<Self>) {
+        self.trigger_sync_inner(SyncTrigger::Recovery, cx);
+    }
+
+    fn apply_shell_push_remaps(&mut self, remapped: &[(ObjectId, ObjectId)]) {
+        for (old_id, new_id) in remapped {
+            if old_id == new_id {
+                continue;
+            }
+            if self.notified_todos.remove(old_id) {
+                self.notified_todos.insert(new_id.clone());
+            }
+            if self.hydrating_encrypted_notes.remove(old_id) {
+                self.hydrating_encrypted_notes.insert(new_id.clone());
+            }
+            if self.pending_todo_ids.remove(old_id) {
+                self.pending_todo_ids.insert(new_id.clone());
+            }
+        }
+    }
+
+    fn trigger_sync_inner(&mut self, trigger: SyncTrigger, cx: &mut Context<Self>) {
+        if self.sync_in_flight {
+            if trigger != SyncTrigger::Recovery {
+                self.sync_queued_after_inflight = true;
+            }
+            return;
+        }
+        self.flush_pending_todo_saves();
+        self.md_preview_debounce_task = None;
+        if self.state.editor_dirty && self.state.is_active_note_editable() {
+            let _ = self.state.save_active_note();
+        }
+        if self.state.offline_demo_mode || self.state.server_info.is_none() {
+            self.state.sync_status = SyncStatus::Synced {
+                timestamp: chrono::Utc::now().timestamp(),
+            };
+            if trigger == SyncTrigger::Manual {
+                self.show_toast(
+                    self.state
+                        .locale
+                        .pick("Local store synced (offline mode)", "本地存储已保存 (离线模式)"),
+                    false,
+                    cx,
+                );
+            }
+            return;
+        }
+        if self.state.login_state.is_auth_blocked() && trigger != SyncTrigger::Manual {
+            return;
+        }
+
+        let Some(server_info) = self.state.server_info.clone() else {
+            return;
+        };
+        let Some(client) = self.ensure_sync_client() else {
+            return;
+        };
+        if !try_acquire_sync_flag(&mut self.sync_in_flight) {
+            return;
+        }
+        self.sync_queued_after_inflight = false;
+        self.state.sync_status = SyncStatus::Syncing {
+            progress_pct: 30,
+            message: self
+                .state
+                .locale
+                .pick("Syncing with Synology NAS...", "正在与 Synology NAS 同步...")
+                .to_owned(),
+        };
+        cx.notify();
+
+        let rt = self.state.tokio_rt.clone();
+        let sqlite = self.state.sqlite_store.clone();
+        let blobs = self.state.fs_blobs.clone();
+        let demo = self.state.demo_store.clone();
+        let vault = self.state.vault_store.clone();
+
+        let bg_handle = cx.background_executor().spawn(async move {
+            rt.block_on(async move {
+                if let (Some(s), Some(b)) = (sqlite, blobs) {
+                    run_batched_recovery_sync(
+                        &client,
+                        s.as_ref(),
+                        b.as_ref(),
+                        vault.as_ref(),
+                        &server_info,
+                        trigger,
+                    )
+                    .await
+                } else if let Some(d) = demo {
+                    run_batched_recovery_sync(
+                        &client,
+                        d.as_ref(),
+                        d.as_ref(),
+                        vault.as_ref(),
+                        &server_info,
+                        trigger,
+                    )
+                    .await
+                } else {
+                    Err(ProtocolError::Storage("No store attached".to_owned()))
+                }
+            })
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let outcome: Result<SyncRunResult, ProtocolError> = bg_handle.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.sync_in_flight = false;
+                let mut completed_cleanly = false;
+                match outcome {
+                    Ok(res) => {
+                        if let Some(upd_info) = res.updated_server_info {
+                            if let Some(c) = &shell.state.sync_client {
+                                c.set_base_url(&upd_info.host);
+                                c.set_sid(Some(upd_info.sid.clone()));
+                                c.set_did(upd_info.did.clone());
+                                c.set_syno_token(upd_info.syno_token.clone());
+                            }
+                            shell.state.server_info = Some(upd_info);
+                        }
+                        if !res.remapped_ids.is_empty() || !res.updated_note_vers.is_empty() {
+                            shell
+                                .state
+                                .apply_push_updates(&res.remapped_ids, &res.updated_note_vers);
+                            shell.apply_shell_push_remaps(&res.remapped_ids);
+                        }
+
+                        match res.outcome {
+                            SyncRunOutcome::Completed => {
+                                completed_cleanly = true;
+                                shell.was_offline = false;
+                                shell.consecutive_offline_probes = 0;
+                                shell.last_sync_error = None;
+                                match res.pull {
+                                    PullOutcome::Completed(stats) => {
+                                        shell.state.sync_status = SyncStatus::Synced {
+                                            timestamp: chrono::Utc::now().timestamp(),
+                                        };
+                                        shell.reconcile_post_pull(cx);
+                                        if trigger != SyncTrigger::Auto
+                                            || res.pushed_count > 0
+                                            || stats.notes_fetched > 0
+                                            || res.roamed_host.is_some()
+                                        {
+                                            let prefix = if res.roamed_host.is_some() {
+                                                shell.state.locale.pick(
+                                                    "Synced via new address",
+                                                    "已切换地址并同步",
+                                                )
+                                            } else {
+                                                shell.state.locale.pick("Synced", "同步完成")
+                                            };
+                                            shell.show_toast(
+                                                format!(
+                                                    "{prefix} (↑{} ↓{})",
+                                                    res.pushed_count, stats.notes_fetched
+                                                ),
+                                                false,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    PullOutcome::DeferredPendingPush
+                                    | PullOutcome::AuthRequired => {
+                                        shell.state.refresh_all();
+                                        shell.state.sync_status = SyncStatus::Idle;
+                                    }
+                                }
+                            }
+                            SyncRunOutcome::Offline { error } => {
+                                shell.was_offline = true;
+                                shell.last_recovery_probe_at = chrono::Utc::now().timestamp();
+                                let fe = classify_sync_error(&error, shell.state.locale);
+                                shell.last_sync_error = Some(fe);
+                                shell.state.refresh_pending_sync_count();
+                                let pending_count = res
+                                    .remaining_pending
+                                    .max(shell.state.pending_sync_count);
+                                shell.state.sync_status = SyncStatus::Offline {
+                                    pending_count,
+                                    message: error,
+                                };
+                                if trigger == SyncTrigger::Manual {
+                                    shell.show_toast(
+                                        shell.state.locale.pick(
+                                            "NAS unreachable; edits saved offline and will auto-sync on reconnect",
+                                            "NAS 当前不可达，修改已本地保存，连网后将自动同步",
+                                        ),
+                                        false,
+                                        cx,
+                                    );
+                                }
+                            }
+                            SyncRunOutcome::Conflict(conflict) => {
+                                shell.was_offline = false;
+                                shell.consecutive_offline_probes = 0;
+                                shell.last_sync_error = None;
+                                shell.state.sync_status = SyncStatus::Idle;
+                                shell.state.active_modal = Some(ActiveModal::Conflict(conflict));
+                            }
+                            SyncRunOutcome::AuthRequired => {
+                                let fe = classify_sync_error(
+                                    "Session expired (code 105)",
+                                    shell.state.locale,
+                                );
+                                shell.last_sync_error = Some(fe.clone());
+                                if let Some(info) = shell.state.server_info.clone() {
+                                    shell.login_ui.prefill_from_server(&info, cx);
+                                }
+                                shell.state.login_state = LoginState::PwdChange;
+                                shell.state.active_modal =
+                                    Some(ActiveModal::Login { is_relogin: true });
+                                shell.state.sync_status = SyncStatus::Error {
+                                    code: Some(105),
+                                    message: fe.title,
+                                    auth_required: true,
+                                };
+                            }
+                            SyncRunOutcome::OtpRequired => {
+                                let fe = classify_sync_error(
+                                    "OTP verification required (code 403)",
+                                    shell.state.locale,
+                                );
+                                shell.last_sync_error = Some(fe.clone());
+                                if let Some(info) = shell.state.server_info.clone() {
+                                    shell.login_ui.prefill_from_server(&info, cx);
+                                }
+                                shell.state.login_state = LoginState::OtpRequired;
+                                shell.state.active_modal =
+                                    Some(ActiveModal::Login { is_relogin: true });
+                                shell.state.sync_status = SyncStatus::Error {
+                                    code: Some(403),
+                                    message: fe.title,
+                                    auth_required: true,
+                                };
+                            }
+                            SyncRunOutcome::PushDeferred { error } => {
+                                shell.was_offline = false;
+                                shell.consecutive_offline_probes = 0;
+                                let fe = classify_sync_error(&error, shell.state.locale);
+                                shell.last_sync_error = Some(fe.clone());
+                                shell.state.sync_status = SyncStatus::Error {
+                                    code: None,
+                                    message: fe.title.clone(),
+                                    auth_required: fe.auth_required,
+                                };
+                                if trigger == SyncTrigger::Manual {
+                                    shell.show_toast_with_detail(
+                                        fe.title,
+                                        true,
+                                        Some(fe.raw_detail),
+                                        cx,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(ProtocolError::CertificatePinMismatch {
+                        host_port,
+                        expected_fingerprint,
+                        actual_fingerprint,
+                    }) => {
+                        shell.state.pending_tls_pin = None;
+                        shell.state.pending_tls_mismatch =
+                            Some(crate::state_types::TlsPinMismatchAlert {
+                                host_port: host_port.clone(),
+                                expected_fingerprint,
+                                actual_fingerprint,
+                            });
+                        if let Some(info) = shell.state.server_info.clone() {
+                            shell.login_ui.prefill_from_server(&info, cx);
+                        }
+                        shell.state.active_modal = Some(ActiveModal::Login { is_relogin: true });
+                        let raw = format!("TLS certificate pin mismatch for {host_port}");
+                        let fe = classify_sync_error(&raw, shell.state.locale);
+                        shell.last_sync_error = Some(fe.clone());
+                        shell.state.sync_status = SyncStatus::Error {
+                            code: None,
+                            message: fe.title,
+                            auth_required: false,
+                        };
+                    }
+                    Err(ProtocolError::UntrustedCertificate {
+                        host_port,
+                        fingerprint,
+                    }) => {
+                        let pin = TlsPinRecord {
+                            host_port: host_port.clone(),
+                            sha256_fingerprint: fingerprint,
+                            subject: host_port.clone(),
+                            trusted_at: chrono::Utc::now().timestamp(),
+                        };
+                        shell.state.pending_tls_mismatch = None;
+                        shell.state.pending_tls_pin = Some(pin);
+                        if let Some(info) = shell.state.server_info.clone() {
+                            shell.login_ui.prefill_from_server(&info, cx);
+                        }
+                        shell.state.active_modal = Some(ActiveModal::Login { is_relogin: true });
+                        let raw = format!("untrusted TLS certificate for {host_port}");
+                        let fe = classify_sync_error(&raw, shell.state.locale);
+                        shell.last_sync_error = Some(fe.clone());
+                        shell.state.sync_status = SyncStatus::Error {
+                            code: None,
+                            message: fe.title,
+                            auth_required: false,
+                        };
+                    }
+                    Err(err) => {
+                        let raw = err.to_string();
+                        if err.is_network_error() {
+                            shell.was_offline = true;
+                            shell.last_recovery_probe_at = chrono::Utc::now().timestamp();
+                            let fe = classify_sync_error(&raw, shell.state.locale);
+                            shell.last_sync_error = Some(fe);
+                            shell.state.refresh_pending_sync_count();
+                            shell.state.sync_status = SyncStatus::Offline {
+                                pending_count: shell.state.pending_sync_count,
+                                message: raw,
+                            };
+                        } else {
+                            let fe = classify_sync_error(&raw, shell.state.locale);
+                            shell.last_sync_error = Some(fe.clone());
+                            shell.state.sync_status = SyncStatus::Error {
+                                code: None,
+                                message: fe.title.clone(),
+                                auth_required: fe.auth_required,
+                            };
+                            if trigger == SyncTrigger::Manual {
+                                shell.show_toast_with_detail(
+                                    fe.title,
+                                    true,
+                                    Some(fe.raw_detail),
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                }
+                shell.state.refresh_pending_sync_count();
+                if shell.sync_queued_after_inflight {
+                    shell.sync_queued_after_inflight = false;
+                    if completed_cleanly
+                        && !shell.was_offline
+                        && !shell.state.login_state.is_auth_blocked()
+                    {
+                        shell.schedule_auto_sync(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reconcile_post_pull(&mut self, cx: &mut Context<Self>) {
+        self.state.refresh_all();
+        let nav_valid = match &self.state.nav {
+            crate::state::SidebarNav::Notebook(id)
+            | crate::state::SidebarNav::ArchiveNotebook(id) => {
+                self.state.notebooks.iter().any(|n| &n.object_id == id)
+            }
+            crate::state::SidebarNav::Stack(st) => self
+                .state
+                .notebooks
+                .iter()
+                .any(|n| n.stack.as_deref() == Some(st.as_str())),
+            crate::state::SidebarNav::SmartNotebook(id) => {
+                self.state.smart_notebooks.iter().any(|s| &s.object_id == id)
+            }
+            crate::state::SidebarNav::Tag(tag) => self.state.tags.iter().any(|t| &t.title == tag),
+            _ => true,
+        };
+        if !nav_valid {
+            self.state.nav = crate::state::SidebarNav::AllNotes;
+            self.state.refresh_note_list();
+        }
+        let active_id = self.state.active_note.as_ref().map(|n| n.object_id.clone());
+        let active_exists = active_id
+            .as_ref()
+            .is_some_and(|id| self.state.note_store.get_note(id).is_ok());
+        if active_exists {
+            if !self.state.editor_dirty
+                && let Some(id) = active_id
+            {
+                self.state.open_note(&id);
+            }
+        } else if let Some(first) = self
+            .state
+            .note_summaries
+            .first()
+            .map(|s| s.object_id.clone())
+        {
+            self.state.open_note(&first);
+        } else {
+            self.state.clear_active_note();
+        }
+        self.sync_editor_inputs_to_active_note(cx);
+    }
+
+    /// Decrypts `Salted__` attachments locally or downloads decrypted plaintext attachments
+    /// from DSM using a `SYNO.NoteStation.Note.Encrypt` token for the currently unlocked note.
+    pub(crate) fn maybe_hydrate_active_encrypted_attachments(&mut self, cx: &mut Context<Self>) {
+        let Some(note) = self.state.active_note.clone() else {
+            self.editor_ui.hydrating_images = false;
+            return;
+        };
+        if !note.encrypt || note.attachments.is_empty() {
+            self.editor_ui.hydrating_images = false;
+            return;
+        }
+        let note_id = note.object_id.clone();
+        let Some(passphrase) = self.state.unlocked_passphrases.get(&note_id).cloned() else {
+            self.editor_ui.hydrating_images = false;
+            return;
+        };
+        if self.hydrating_encrypted_notes.contains(&note_id) {
+            self.editor_ui.hydrating_images = true;
+            return;
+        }
+
+        let mut seen_fids = std::collections::HashSet::new();
+        let mut local_decrypted = 0usize;
+        let mut remote_needed: Vec<(ObjectId, ObjectId)> = Vec::new();
+        for att in note.attachments.values() {
+            if !seen_fids.insert(att.file_id.clone()) {
+                continue;
+            }
+            match self.state.blob_store.get_attachment(&att.file_id) {
+                Ok(bytes) if !ds_core::crypto::is_encrypted_attachment_blob(&bytes) => {}
+                Ok(bytes) if !ds_core::crypto::is_saltv2_ciphertext(&bytes) => {
+                    if let Ok(pt) = ds_core::crypto::decrypt_openssl_salted_bytes(&bytes, &passphrase)
+                        && self.state.blob_store.put_attachment(&att.file_id, &pt).is_ok()
+                    {
+                        local_decrypted += 1;
+                    } else if !att.file_id.is_local() || att.remote_file_id.is_some() {
+                        let rfid = att
+                            .remote_file_id
+                            .clone()
+                            .unwrap_or_else(|| att.file_id.clone());
+                        remote_needed.push((att.file_id.clone(), rfid));
+                    }
+                }
+                _ => {
+                    if !att.file_id.is_local() || att.remote_file_id.is_some() {
+                        let rfid = att
+                            .remote_file_id
+                            .clone()
+                            .unwrap_or_else(|| att.file_id.clone());
+                        remote_needed.push((att.file_id.clone(), rfid));
+                    }
+                }
+            }
+        }
+
+        if local_decrypted > 0 {
+            self.state.invalidate_note_image_cache(&note);
+            self.editor_ui
+                .block_list_state
+                .reset(self.editor_total_items());
+            cx.notify();
+        }
+        if remote_needed.is_empty() {
+            self.editor_ui.hydrating_images = false;
+            return;
+        }
+
+        let Some(remote_note_id) = note
+            .remote_object_id
+            .clone()
+            .or_else(|| (!note_id.is_local()).then(|| note_id.clone()))
+        else {
+            self.editor_ui.hydrating_images = false;
+            return;
+        };
+        let Some(client) = self.ensure_sync_client() else {
+            self.editor_ui.hydrating_images = false;
+            return;
+        };
+
+        self.hydrating_encrypted_notes.insert(note_id.clone());
+        self.editor_ui.hydrating_images = true;
+        cx.notify();
+
+        let rt = self.state.tokio_rt.clone();
+        let blobs = self.state.blob_store.clone();
+        let vault = self.state.vault_store.clone();
+        let server_info = self.state.server_info.clone();
+        let note_ver = note.ver.clone();
+
+        let bg = cx.background_executor().spawn(async move {
+            rt.block_on(async move {
+                let mut refreshed_info = None;
+                let mut token_res = NoteApi
+                    .create_encrypt_token(&client, remote_note_id.as_str(), &passphrase, 120)
+                    .await;
+                if let Err(ProtocolError::Api { code, .. }) = &token_res
+                    && code.requires_reauth()
+                    && let Some(mut info) = server_info
+                    && let Ok(Some(pwd)) = vault.load_secret(&info.username)
+                    && let Ok(AuthOutcome::Authenticated(tokens)) = AuthService
+                        .silent_reauth(&client, &info.username, &pwd, info.did.clone())
+                        .await
+                {
+                    info.sid = tokens.sid;
+                    if tokens.did.is_some() {
+                        info.did = tokens.did;
+                    }
+                    if tokens.syno_token.is_some() {
+                        info.syno_token = tokens.syno_token;
+                    }
+                    let _ = vault.save_server_info(&info);
+                    refreshed_info = Some(info);
+                    token_res = NoteApi
+                        .create_encrypt_token(&client, remote_note_id.as_str(), &passphrase, 120)
+                        .await;
+                }
+
+                let token = match token_res {
+                    Ok(t) => t,
+                    Err(e) => return (0usize, Some(e.to_string()), refreshed_info),
+                };
+
+                let mut hydrated = 0usize;
+                let mut last_error: Option<String> = None;
+                let ver_opt = (!note_ver.is_empty()).then_some(note_ver.as_str());
+                for (local_fid, remote_fid) in remote_needed {
+                    match NoteApi
+                        .download_with_token(
+                            &client,
+                            remote_note_id.as_str(),
+                            remote_fid.as_str(),
+                            ver_opt,
+                            Some(&token),
+                        )
+                        .await
+                    {
+                        Ok(bytes) => {
+                            if ds_core::crypto::is_saltv2_ciphertext(&bytes) {
+                                last_error = Some(
+                                    "server returned Saltv2__ ciphertext with encrypt token"
+                                        .to_owned(),
+                                );
+                                continue;
+                            }
+                            let encrypted_bytes = if ds_core::crypto::is_encrypted_attachment_blob(
+                                &bytes,
+                            ) {
+                                match ds_core::crypto::decrypt_openssl_salted_bytes(
+                                    &bytes,
+                                    &passphrase,
+                                ) {
+                                    Ok(_) => bytes,
+                                    Err(e) => {
+                                        last_error = Some(e.to_string());
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                match ds_core::crypto::encrypt_openssl_salted_bytes(
+                                    &bytes,
+                                    &passphrase,
+                                ) {
+                                    Ok(ct) => ct,
+                                    Err(e) => {
+                                        last_error = Some(e.to_string());
+                                        continue;
+                                    }
+                                }
+                            };
+                            if let Err(e) = blobs.put_attachment(&local_fid, &encrypted_bytes) {
+                                last_error = Some(e.to_string());
+                            } else {
+                                hydrated += 1;
+                            }
+                        }
+                        Err(e) => {
+                            last_error = Some(e.to_string());
+                        }
+                    }
+                }
+                (hydrated, last_error, refreshed_info)
+            })
+        });
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let (hydrated, last_error, refreshed_info) = bg.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.hydrating_encrypted_notes.remove(&note_id);
+                if let Some(info) = refreshed_info {
+                    shell.state.server_info = Some(info);
+                }
+                let is_still_active = shell
+                    .state
+                    .active_note
+                    .as_ref()
+                    .is_some_and(|n| n.object_id == note_id);
+                if is_still_active {
+                    shell.editor_ui.hydrating_images = false;
+                }
+                if hydrated > 0 {
+                    if let Ok(refreshed_note) = shell.state.note_store.get_note(&note_id) {
+                        shell.state.invalidate_note_image_cache(&refreshed_note);
+                    } else if let Some(active) = shell.state.active_note.clone() {
+                        shell.state.invalidate_note_image_cache(&active);
+                    }
+                    if is_still_active {
+                        shell
+                            .editor_ui
+                            .block_list_state
+                            .reset(shell.editor_total_items());
+                    }
+                    cx.notify();
+                } else if let Some(err) = last_error
+                    && is_still_active
+                {
+                    let msg = crate::error_ui::localize_error_with_context(
+                        "Failed to load encrypted attachments",
+                        "加载加密笔记附件失败",
+                        &err,
+                        shell.state.locale,
+                    );
+                    shell.show_toast_with_detail(msg, true, Some(err), cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+/// Attempts to acquire the single-flight sync lock (`SH-3`).
+pub(crate) fn try_acquire_sync_flag(in_flight: &mut bool) -> bool {
+    if *in_flight {
+        return false;
+    }
+    *in_flight = true;
+    true
+}
+
+/// Applies `sync_share_settings` RPC output onto cached share settings (`SH-8`).
+pub(crate) fn apply_share_settings_result(
+    mut entry: ShareSettings,
+    next_perm: PermissionLevel,
+    res: Result<(serde_json::Value, Option<serde_json::Value>), String>,
+) -> Result<ShareSettings, String> {
+    let (val, perm_opt) = res?;
+    entry.public_perm = next_perm;
+    if let Some(link) = val
+        .get("link")
+        .or_else(|| val.get("url"))
+        .and_then(|v| v.as_str())
+    {
+        entry.public_link = Some(link.to_owned());
+    }
+    if let Some(perm_val) = perm_opt {
+        let (pub_p, acls) = crate::views::shell_remote_share::parse_permission_value(&perm_val);
+        if let Some(p) = pub_p {
+            entry.public_perm = p;
+        }
+        entry.entries = acls;
+    }
+    Ok(entry)
+}
+
+/// Persists restored server version content locally and opens `note_id` (`SH-4`).
+pub(crate) fn apply_restored_server_note(
+    state: &mut crate::state::AppState,
+    note_id: &ObjectId,
+    mut server_note: ds_types::models::Note,
+) {
+    state.purge_unlocked_note_state(note_id);
+    server_note.object_id = note_id.clone();
+    let _ = state
+        .blob_store
+        .put_note_content(note_id, server_note.content.as_bytes());
+    let _ = state.note_store.save_note(&server_note, false);
+    state.refresh_all();
+    state.open_note(note_id);
+}
+
+/// Creates a copied note from fetched version content (`SH-4`).
+pub(crate) fn create_copied_version_note(
+    state: &mut crate::state::AppState,
+    source_note: Option<ds_types::models::Note>,
+    ver_id: &str,
+) -> Result<ObjectId, String> {
+    let src = source_note.ok_or_else(|| {
+        "Historical version content unavailable offline".to_owned()
+    })?;
+    let unlocked_pass = if src.encrypt {
+        Some(
+            state
+                .unlocked_passphrases
+                .get(&src.object_id)
+                .cloned()
+                .ok_or_else(|| {
+                    "Unlock the encrypted note before copying a historical version".to_owned()
+                })?,
+        )
+    } else {
+        None
+    };
+    let html = if src.encrypt && ds_core::crypto::is_salted_ciphertext(&src.content) {
+        let pass = unlocked_pass
+            .as_ref()
+            .ok_or_else(|| "Unlock the encrypted note before copying a historical version".to_owned())?;
+        ds_core::crypto::decrypt_note_html(&src.content, pass).map_err(|e| e.to_string())?
+    } else {
+        src.content.clone()
+    };
+    let target_nb = if state
+        .notebooks
+        .iter()
+        .any(|nb| nb.object_id == src.parent_id && !nb.archive)
+    {
+        src.parent_id.clone()
+    } else {
+        state.default_notebook_id()
+    };
+    state.nav = crate::state::SidebarNav::Notebook(target_nb);
+    let new_id = if let Some(pass) = unlocked_pass.as_ref() {
+        state.create_encrypted_note(pass)?
+    } else {
+        state.create_new_note(false)
+    };
+    let base_title = if src.title.trim().is_empty() {
+        "Untitled Note"
+    } else {
+        src.title.trim()
+    };
+    state.editor_title = format!("{base_title} (v{ver_id})");
+    state.editor_doc = crate::rich_model::RichDocument::from_html(&html);
+    state.editor_markdown = crate::rich_markdown::rich_doc_to_markdown(&state.editor_doc);
+    state.mark_editor_dirty();
+    state.save_active_note()?;
+    for tag in &src.tags {
+        state.add_tag_to_active_note(tag);
+    }
+    Ok(new_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppState;
+    use ds_types::models::{Note, OwnerInfo};
+
+    #[test]
+    fn characterization_share_settings_commits_on_ok() {
+        let entry = ShareSettings {
+            public_perm: PermissionLevel::Ro,
+            ..Default::default()
+        };
+        let updated = apply_share_settings_result(
+            entry,
+            PermissionLevel::Rw,
+            Ok((serde_json::json!({ "link": "https://nas/s/1" }), None)),
+        )
+        .unwrap();
+        assert_eq!(updated.public_perm, PermissionLevel::Rw);
+        assert_eq!(updated.public_link.as_deref(), Some("https://nas/s/1"));
+    }
+
+    #[test]
+    fn sh3_sync_in_flight_prevents_overlapping_syncs() {
+        let mut in_flight = false;
+        assert!(try_acquire_sync_flag(&mut in_flight));
+        assert!(!try_acquire_sync_flag(&mut in_flight));
+    }
+
+    #[test]
+    fn sh8_share_settings_error_does_not_commit_flipped_permission() {
+        let entry = ShareSettings {
+            public_perm: PermissionLevel::Ro,
+            ..Default::default()
+        };
+        let res = apply_share_settings_result(
+            entry,
+            PermissionLevel::Rw,
+            Err("permission denied".to_owned()),
+        );
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn sh4_version_restore_purges_stale_unlocked_cache_and_copy_uses_fetched_content() {
+        let mut s = AppState::with_demo_store();
+        s.settings.copy_delete_orig = true;
+        let id = s.create_new_note(false);
+        s.editor_title = "Secret".to_owned();
+        s.editor_markdown = "v2 latest body".to_owned();
+        s.set_note_encrypted(&id, true, "pw123").unwrap();
+        s.unlock_note(&id, "pw123").unwrap();
+        assert!(s.unlocked_notes.contains_key(&id));
+
+        let mut v1_server = s.note_store.get_note(&id).unwrap();
+        v1_server.content =
+            ds_core::crypto::encrypt_note_html("<div>v1 old body</div>", "pw123").unwrap();
+        v1_server.ver = "1".to_owned();
+        apply_restored_server_note(&mut s, &id, v1_server);
+        assert!(!s.unlocked_notes.contains_key(&id));
+        assert!(s.active_note.as_ref().is_some_and(|n| n.encrypt));
+
+        assert!(create_copied_version_note(&mut s, None, "1").is_err());
+        let src = Note {
+            object_id: ObjectId::from("remote_src"),
+            remote_object_id: None,
+            parent_id: s.default_notebook_id(),
+            title: "Original".to_owned(),
+            brief: String::new(),
+            content: "<div>restored version body</div>".to_owned(),
+            thumb: None,
+            thumb_path: None,
+            thumb_url: None,
+            source_url: None,
+            latitude: None,
+            longitude: None,
+            location: None,
+            owner: OwnerInfo {
+                uid: 1,
+                display_name: "u".to_owned(),
+            },
+            commit_msg: None,
+            acl: None,
+            perm: PermissionLevel::Rw,
+            ver: "1".to_owned(),
+            mtime: 2,
+            ctime: 1,
+            recycle: false,
+            encrypt: false,
+            token: None,
+            individual_shared: false,
+            individual_joined: false,
+            archive: false,
+            empty: false,
+            tags: vec!["tag-v1".to_owned()],
+            attachments: Default::default(),
+        };
+        let copy_id = create_copied_version_note(&mut s, Some(src), "1").unwrap();
+        let copy_content = s.blob_store.get_note_content(&copy_id).unwrap();
+        let copy_text = String::from_utf8_lossy(&copy_content);
+        assert!(copy_text.contains("restored version body"));
+        assert!(
+            s.note_store
+                .get_note(&copy_id)
+                .unwrap()
+                .tags
+                .contains(&"tag-v1".to_owned())
+        );
+    }
+
+    #[test]
+    fn offline_probe_delay_schedule_clamps_at_60s() {
+        assert_eq!(compute_offline_probe_delay_secs(0), 5);
+        assert_eq!(compute_offline_probe_delay_secs(1), 10);
+        assert_eq!(compute_offline_probe_delay_secs(2), 15);
+        assert_eq!(compute_offline_probe_delay_secs(3), 20);
+        assert_eq!(compute_offline_probe_delay_secs(4), 30);
+        assert_eq!(compute_offline_probe_delay_secs(5), 60);
+        assert_eq!(compute_offline_probe_delay_secs(99), 60);
+    }
+
+    #[test]
+    fn copying_encrypted_version_preserves_encryption_and_clears_brief() {
+        let mut s = AppState::with_demo_store();
+        s.settings.copy_delete_orig = true;
+        let id = s.create_new_note(false);
+        s.editor_title = "Vault".to_owned();
+        s.editor_markdown = "v2 body".to_owned();
+        s.set_note_encrypted(&id, true, "pw123").unwrap();
+        s.unlock_note(&id, "pw123").unwrap();
+
+        let mut v1_src = s.note_store.get_note(&id).unwrap();
+        v1_src.content =
+            ds_core::crypto::encrypt_note_html("<div>v1 encrypted body</div>", "pw123").unwrap();
+        v1_src.ver = "1".to_owned();
+
+        let copy_id = create_copied_version_note(&mut s, Some(v1_src), "1").unwrap();
+        let copy = s.note_store.get_note(&copy_id).unwrap();
+        assert!(copy.encrypt);
+        assert!(copy.brief.is_empty());
+        assert!(ds_core::crypto::is_salted_ciphertext(&copy.content));
+        let decrypted = ds_core::crypto::decrypt_note_html(&copy.content, "pw123").unwrap();
+        assert!(decrypted.contains("v1 encrypted body"));
+    }
+}
