@@ -37,6 +37,7 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Ok((CliOutput::Silent, _)) => ExitCode::SUCCESS,
         Err(err) => {
             let envelope = serde_json::json!({
                 "ok": false,

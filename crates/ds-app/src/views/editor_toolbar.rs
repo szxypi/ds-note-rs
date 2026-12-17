@@ -1,5 +1,6 @@
 //! Editor top action bar delegating formatting controls to `editor_fmt`.
 
+use crate::ai_state::AiAction;
 use crate::i18n_ui::{UiLocaleExt, tr};
 use crate::rich_model::BlockAlign;
 use crate::state::{AppState, EditorMode, SidebarNav};
@@ -66,6 +67,7 @@ pub enum EditorToolbarAction {
     SetFontSize(u8),
     AdjustFontSize(i8),
     SetEditorMode(EditorMode),
+    Ai(AiAction),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,6 +76,7 @@ pub enum EditorMenu {
     Format,
     Font,
     Table,
+    Ai,
 }
 
 #[derive(Clone, Copy)]
@@ -193,7 +196,17 @@ pub(super) fn render_editor_toolbar<T: 'static>(
     ];
     bar = bar.child(div().flex_1()).child(modes).child(tool_divider(theme))
         .child(icon("ed-find-btn", "icons/search.svg", loc.pick("Find  Ctrl+F", "查找  Ctrl+F"),
-            state.find_in_note_open, Action::ToggleFindBar));
+            state.find_in_note_open, Action::ToggleFindBar))
+        .child(
+            menu_trigger_button("ed-ai-btn", loc.pick("AI assistant", "AI 助手"), ui.menu == Some(EditorMenu::Ai), theme)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(click(Action::ToggleMenu(EditorMenu::Ai)))
+                .child(svg_icon(
+                    "icons/sparkles.svg",
+                    16.0,
+                    if ui.menu == Some(EditorMenu::Ai) { theme.primary } else { theme.text_secondary },
+                )),
+        );
     if !compact {
         for (key, path, label, active, action) in &additional {
             bar = bar.child(icon(*key, *path, label, *active, action.clone()));
@@ -213,6 +226,7 @@ pub(super) fn render_editor_toolbar<T: 'static>(
     }
     bar = bar.child(
         menu_trigger_button("ed-more-btn", loc.pick("More actions", "更多操作"), ui.menu == Some(EditorMenu::Actions), theme)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(click(Action::ToggleMenu(EditorMenu::Actions)))
             .child(svg_icon(
                 "icons/more.svg",
@@ -277,6 +291,9 @@ pub(super) fn render_editor_toolbar<T: 'static>(
                 Action::DeleteOrRestore(id.clone())));
         overlay = Some(menu.into_any_element());
     }
+    if ui.menu == Some(EditorMenu::Ai) {
+        overlay = Some(render_ai_menu(state, note.encrypt, theme, cx, on_action.clone()));
+    }
     if ui.editable && state.editor_mode != EditorMode::MarkdownPreview {
         let (strip, extra) = render_format_bar(state, ui, theme, cx, on_action.clone());
         toolbar = toolbar.child(strip);
@@ -305,6 +322,51 @@ pub(super) fn render_editor_toolbar<T: 'static>(
             .into_any_element()
     });
     (toolbar.into_any_element(), overlay)
+}
+
+fn render_ai_menu<T: 'static>(
+    state: &AppState,
+    encrypted: bool,
+    theme: &DsTheme,
+    cx: &Context<T>,
+    on_action: RcArgCb<T, EditorToolbarAction>,
+) -> AnyElement {
+    let loc = state.locale;
+    let mut menu = menu_panel("editor-ai-menu", theme).top(px(50.0)).right(px(12.0)).w(px(248.0));
+    if encrypted {
+        return menu
+            .child(
+                div().p_2().rounded(px(6.0)).bg(theme.warning_soft).flex().items_start().gap_2()
+                    .child(svg_icon("icons/lock.svg", 14.0, theme.warning))
+                    .child(div().flex_1().text_size(px(12.5)).text_color(theme.warning).child(loc.pick(
+                        "AI is disabled for encrypted notes. Their content never leaves this device.",
+                        "加密笔记已禁用 AI，其内容不会离开本机。",
+                    ))),
+            )
+            .into_any_element();
+    }
+    let items = [
+        ("ed-ai-rewrite", "icons/sparkles.svg", loc.pick("Rewrite / custom prompt…", "改写 / 自定义提示词…"), AiAction::OpenRewrite),
+        ("ed-ai-title", "icons/type.svg", loc.pick("Title & summary", "生成标题与摘要"), AiAction::OpenTitleSummary),
+        ("ed-ai-todos", "icons/todo.svg", loc.pick("Extract to-dos", "提取待办"), AiAction::OpenExtractTodos),
+        ("ed-ai-tags", "icons/tag.svg", loc.pick("Suggest tags & notebook", "推荐标签与笔记本"), AiAction::OpenAutoTag),
+    ];
+    for (key, path, label, action) in items {
+        let cb = on_action.clone();
+        menu = menu.child(
+            div().id(key).h(px(32.0)).flex_none().px_2().rounded(px(6.0))
+                .flex().items_center().gap_2().cursor_pointer()
+                .text_size(px(13.0)).text_color(theme.text)
+                .hover(|s| s.bg(theme.control_hover_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    cb(this, EditorToolbarAction::Ai(action.clone()), cx);
+                }))
+                .child(svg_icon(path, 15.0, theme.primary))
+                .child(label),
+        );
+    }
+    menu.into_any_element()
 }
 
 pub(super) fn menu_panel(id: &'static str, theme: &DsTheme) -> gpui::Stateful<Div> {

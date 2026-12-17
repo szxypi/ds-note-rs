@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ai_models;
 pub mod error;
 pub mod id;
 pub mod models;
@@ -13,6 +14,10 @@ pub mod sync_types;
 pub mod todo_models;
 pub mod traits;
 
+pub use ai_models::{
+    AiPromptScope, AiPromptTemplate, AiProviderKind, AiProviderProfile, AiSettings,
+    is_loopback_endpoint,
+};
 pub use error::{AppError, CryptoError, NsxError, ProtocolError, StorageError, SynoErrorCode};
 pub use id::{LocalPrefix, ObjectId, StackId, TagId};
 pub use models::{

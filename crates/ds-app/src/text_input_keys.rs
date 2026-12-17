@@ -33,15 +33,23 @@ impl TextInput {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
         let ctrl = mods.control || mods.platform;
+        if key == "escape" && !mods.alt && !ctrl && self.clear_marked_range(cx) {
+            window.notify_text_input_changed(&self.focus_handle);
+            window.invalidate_character_coordinates();
+            cx.stop_propagation();
+            return;
+        }
         if key == "escape" && self.delegate_editor_shortcuts && !mods.alt && !ctrl {
             let had_sel = !self.selected_range.is_empty();
             if had_sel {
                 let cur = self.cursor_offset();
                 self.selected_range = cur..cur;
                 self.selection_reversed = false;
+                window.notify_text_selection_changed(&self.focus_handle);
+                window.invalidate_character_coordinates();
                 cx.notify();
             }
-            if had_sel || self.popup_active {
+            if had_sel || self.popup_active || self.multi_block_selection || self.table_cell_mode {
                 cx.stop_propagation();
             }
             cx.emit(TextInputEvent::ClearSelection);
@@ -111,6 +119,7 @@ impl TextInput {
                     .unwrap_or_else(|| indent_markdown_lines(&self.text, sel, mods.shift));
                 self.set_text_and_selection(next, next_sel, true, cx);
                 window.notify_text_input_changed(&self.focus_handle);
+                window.invalidate_character_coordinates();
                 cx.stop_propagation();
             }
             "tab"
@@ -141,10 +150,11 @@ impl TextInput {
                     let prev = prev_char_boundary(&self.text, cur);
                     self.splice_range(prev..cur, "", cx);
                 } else {
-                    self.marked_range = None;
+                    self.clear_marked_range(cx);
                     cx.emit(TextInputEvent::BackspaceAtStart);
                 }
                 window.notify_text_input_changed(&self.focus_handle);
+                window.invalidate_character_coordinates();
                 cx.stop_propagation();
             }
             "delete" => {
@@ -161,10 +171,11 @@ impl TextInput {
                     let next = next_char_boundary(&self.text, cur);
                     self.splice_range(cur..next, "", cx);
                 } else {
-                    self.marked_range = None;
+                    self.clear_marked_range(cx);
                     cx.emit(TextInputEvent::DeleteAtEnd);
                 }
                 window.notify_text_input_changed(&self.focus_handle);
+                window.invalidate_character_coordinates();
                 cx.stop_propagation();
             }
             "left" => {
@@ -176,6 +187,7 @@ impl TextInput {
                 };
                 self.move_to(next, mods.shift, cx);
                 window.notify_text_selection_changed(&self.focus_handle);
+                window.invalidate_character_coordinates();
                 cx.stop_propagation();
             }
             "right" => {
@@ -187,6 +199,7 @@ impl TextInput {
                 };
                 self.move_to(next, mods.shift, cx);
                 window.notify_text_selection_changed(&self.focus_handle);
+                window.invalidate_character_coordinates();
                 cx.stop_propagation();
             }
             "home" => {
@@ -194,6 +207,7 @@ impl TextInput {
                 let line_start = self.text[..cur].rfind('\n').map_or(0, |i| i + 1);
                 self.move_to(line_start, mods.shift, cx);
                 window.notify_text_selection_changed(&self.focus_handle);
+                window.invalidate_character_coordinates();
                 cx.stop_propagation();
             }
             "end" => {
@@ -203,38 +217,53 @@ impl TextInput {
                     .map_or(self.text.len(), |i| cur + i);
                 self.move_to(line_end, mods.shift, cx);
                 window.notify_text_selection_changed(&self.focus_handle);
+                window.invalidate_character_coordinates();
                 cx.stop_propagation();
             }
             "up" if self.should_wrap() => {
                 self.move_vertical(-1, mods.shift, cx);
                 window.notify_text_selection_changed(&self.focus_handle);
+                window.invalidate_character_coordinates();
                 cx.stop_propagation();
             }
             "down" if self.should_wrap() => {
                 self.move_vertical(1, mods.shift, cx);
                 window.notify_text_selection_changed(&self.focus_handle);
+                window.invalidate_character_coordinates();
                 cx.stop_propagation();
             }
             "enter" => {
+                let had_marked = self.clear_marked_range(cx);
                 let sel = self.clamped_selected_range();
                 if self.markdown_mode {
                     let (next, cursor) = smart_markdown_enter(&self.text, sel);
                     self.set_text_and_selection(next, cursor..cursor, true, cx);
                     window.notify_text_input_changed(&self.focus_handle);
+                    window.invalidate_character_coordinates();
                     cx.stop_propagation();
                 } else if self.table_cell_mode {
                     if mods.shift {
                         self.splice_range(sel, "\n", cx);
                         window.notify_text_input_changed(&self.focus_handle);
+                        window.invalidate_character_coordinates();
                     } else {
+                        if had_marked {
+                            window.notify_text_input_changed(&self.focus_handle);
+                            window.invalidate_character_coordinates();
+                        }
                         cx.emit(TextInputEvent::Submit(self.text.clone()));
                     }
                     cx.stop_propagation();
                 } else if self.multiline {
                     self.splice_range(sel, "\n", cx);
                     window.notify_text_input_changed(&self.focus_handle);
+                    window.invalidate_character_coordinates();
                     cx.stop_propagation();
                 } else {
+                    if had_marked {
+                        window.notify_text_input_changed(&self.focus_handle);
+                        window.invalidate_character_coordinates();
+                    }
                     cx.emit(TextInputEvent::Submit(self.text.clone()));
                     cx.stop_propagation();
                 }
@@ -253,18 +282,31 @@ impl TextInput {
     ) {
         match key {
             "a" => {
+                let had_marked = self.clear_marked_range(cx);
                 if self.delegate_editor_shortcuts
                     && (self.text.is_empty() || self.selected_range == (0..self.text.len()))
                 {
+                    if had_marked {
+                        window.notify_text_input_changed(&self.focus_handle);
+                        window.invalidate_character_coordinates();
+                    }
                     cx.emit(TextInputEvent::SelectAllBlocks);
                     cx.stop_propagation();
                     return;
                 }
                 let next = 0..self.text.len();
-                if self.selected_range != next || self.selection_reversed {
+                let sel_changed = self.selected_range != next || self.selection_reversed;
+                if sel_changed {
                     self.selected_range = next;
                     self.selection_reversed = false;
                     cx.notify();
+                }
+                if had_marked {
+                    window.notify_text_input_changed(&self.focus_handle);
+                    window.invalidate_character_coordinates();
+                } else if sel_changed {
+                    window.notify_text_selection_changed(&self.focus_handle);
+                    window.invalidate_character_coordinates();
                 }
                 cx.stop_propagation();
             }
@@ -421,11 +463,15 @@ impl TextInput {
             "left" => {
                 let next = prev_word_boundary(&self.text, self.cursor_offset());
                 self.move_to(next, shift, cx);
+                window.notify_text_selection_changed(&self.focus_handle);
+                window.invalidate_character_coordinates();
                 cx.stop_propagation();
             }
             "right" => {
                 let next = next_word_boundary(&self.text, self.cursor_offset());
                 self.move_to(next, shift, cx);
+                window.notify_text_selection_changed(&self.focus_handle);
+                window.invalidate_character_coordinates();
                 cx.stop_propagation();
             }
             _ => {}

@@ -69,6 +69,10 @@ impl DsNoteShell {
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 if shell.state.editor_revision == rev && shell.state.editor_dirty {
+                    if shell.is_editor_composing(cx) {
+                        shell.schedule_autosave(cx);
+                        return;
+                    }
                     if shell.state.save_active_note().is_ok() {
                         shell.schedule_auto_sync(cx);
                     }
@@ -207,6 +211,8 @@ impl DsNoteShell {
                 self.editor_ui.md_input.update(cx, |inp, cx| {
                     inp.selected_range = active.clone();
                     inp.selection_reversed = false;
+                    inp.marked_range = None;
+                    inp.pending_click_pos = None;
                     inp.set_search_highlights(matches, Some(active), cx);
                 });
                 self.scroll_md_to_byte(target_start, cx);
@@ -251,6 +257,8 @@ impl DsNoteShell {
                         if let Some(ar) = &active_r {
                             inp.selected_range = ar.clone();
                             inp.selection_reversed = false;
+                            inp.marked_range = None;
+                            inp.pending_click_pos = None;
                         }
                         inp.set_search_highlights(ranges, active_r, cx);
                     });
@@ -380,6 +388,11 @@ impl DsNoteShell {
         action: EditorToolbarAction,
         cx: &mut Context<Self>,
     ) {
+        if let EditorToolbarAction::Ai(ai_action) = action {
+            self.editor_ui.menu = None;
+            self.handle_ai_action(ai_action, cx);
+            return;
+        }
         match action {
             EditorToolbarAction::PreviewTableSize { rows, cols } => {
                 let next = (rows.clamp(1, 20), cols.clamp(1, 12));

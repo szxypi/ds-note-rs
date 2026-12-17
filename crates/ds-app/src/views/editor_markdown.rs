@@ -262,7 +262,9 @@ fn render_md_header<T: 'static>(
     cx: &mut Context<T>,
     cb: &MdPaneCallbacks<T>,
 ) -> AnyElement {
-    let title_focused = ui.title_input.read(cx).focus_handle.is_focused(window);
+    let title_focused = window.is_window_active()
+        && state.active_modal.is_none()
+        && ui.title_input.read(cx).focus_handle.is_focused(window);
     render_editor_header(
         ui.title_input.clone(),
         ui.tag_input.clone(),
@@ -295,7 +297,9 @@ fn render_md_preview_blocks<T: 'static>(
 ) -> gpui::Div {
     let base_font_size = f32::from(state.settings.font_size.clamp(12, 32));
     let base_font_family = state.settings.editor_font_family.clone();
-    let preview_focused = ui.block_input.read(cx).focus_handle.is_focused(window);
+    let preview_focused = window.is_window_active()
+        && state.active_modal.is_none()
+        && ui.block_input.read(cx).focus_handle.is_focused(window);
     let find_active = state.find_in_note_open && !state.find_in_note_query.trim().is_empty();
     if find_active {
         state.ensure_find_cache();

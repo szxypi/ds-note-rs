@@ -4,7 +4,16 @@ use crate::assets::APP_ICON_32_PNG;
 use crate::i18n_ui::UiLocale;
 #[cfg(target_os = "windows")]
 use crate::i18n_ui::tr;
+#[cfg(target_os = "windows")]
+use parking_lot::Mutex;
+#[cfg(target_os = "windows")]
+use std::sync::Arc;
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
+/// Stable tray icon identifier used within this process.
+pub const TRAY_ICON_ID: &str = "ds-note-rs-tray";
 /// Menu item identifier for restoring the main window.
 pub const MENU_ID_RESTORE: &str = "ds-tray-restore";
 /// Menu item identifier for toggling close-to-tray behavior.
@@ -13,6 +22,24 @@ pub const MENU_ID_CLOSE_TO_TRAY: &str = "ds-tray-close-to-tray";
 pub const MENU_ID_SYNC: &str = "ds-tray-sync";
 /// Menu item identifier for exiting the application.
 pub const MENU_ID_QUIT: &str = "ds-tray-quit";
+
+const TRAY_RESTORE_DEBOUNCE: Duration = Duration::from_millis(200);
+
+#[cfg(target_os = "windows")]
+static TRAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+struct TrayDispatchState {
+    tx: flume::Sender<TrayCommand>,
+    close_flag: Arc<AtomicBool>,
+    last_restore: Option<Instant>,
+}
+
+#[cfg(target_os = "windows")]
+static TRAY_DISPATCH: Mutex<Option<TrayDispatchState>> = Mutex::new(None);
+
+#[cfg(target_os = "windows")]
+static HANDLERS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// Commands emitted from the native system tray into the GPUI event loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +52,17 @@ pub enum TrayCommand {
     TriggerSync,
     /// Quit the application completely.
     Quit,
+}
+
+/// Coalesces rapid left-click and double-click tray events into a single restore command.
+pub fn should_emit_tray_restore(last_emit: &mut Option<Instant>, now: Instant) -> bool {
+    if let Some(prev) = *last_emit
+        && now.saturating_duration_since(prev) < TRAY_RESTORE_DEBOUNCE
+    {
+        return false;
+    }
+    *last_emit = Some(now);
+    true
 }
 
 /// Maps a tray menu item ID and checked flag to a [`TrayCommand`].
@@ -51,21 +89,23 @@ pub fn decode_tray_rgba() -> Result<(Vec<u8>, u32, u32), String> {
     Ok((rgba.into_raw(), width, height))
 }
 
+#[cfg(target_os = "windows")]
+struct WindowsTrayState {
+    tray: tray_icon::TrayIcon,
+    close_item: tray_icon::menu::CheckMenuItem,
+    restore_item: tray_icon::menu::MenuItem,
+    sync_item: tray_icon::menu::MenuItem,
+    quit_item: tray_icon::menu::MenuItem,
+    close_flag: Arc<AtomicBool>,
+}
+
 /// Global lifetime handle keeping the system tray icon alive on Windows and exposing
 /// a `flume::Sender<TrayCommand>` bridge plus synchronized menu state.
 pub struct SystemTrayHandle {
     #[cfg(target_os = "windows")]
-    _tray: Option<tray_icon::TrayIcon>,
+    inner: Mutex<Option<WindowsTrayState>>,
     #[cfg(target_os = "windows")]
-    close_item: Option<tray_icon::menu::CheckMenuItem>,
-    #[cfg(target_os = "windows")]
-    restore_item: Option<tray_icon::menu::MenuItem>,
-    #[cfg(target_os = "windows")]
-    sync_item: Option<tray_icon::menu::MenuItem>,
-    #[cfg(target_os = "windows")]
-    quit_item: Option<tray_icon::menu::MenuItem>,
-    #[cfg(target_os = "windows")]
-    close_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    owns_active_slot: AtomicBool,
     tx: flume::Sender<TrayCommand>,
 }
 
@@ -84,6 +124,20 @@ impl SystemTrayHandle {
                 CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem,
             };
             use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+            if TRAY_ACTIVE
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return (
+                    Self {
+                        inner: Mutex::new(None),
+                        owns_active_slot: AtomicBool::new(false),
+                        tx,
+                    },
+                    rx,
+                );
+            }
 
             let restore_item =
                 MenuItem::with_id(MENU_ID_RESTORE, tr(locale, "tray_open"), true, None);
@@ -105,45 +159,66 @@ impl SystemTrayHandle {
                 && menu.append(&PredefinedMenuItem::separator()).is_ok()
                 && menu.append(&quit_item).is_ok();
 
-            let close_flag =
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(close_to_tray));
+            let close_flag = Arc::new(AtomicBool::new(close_to_tray));
 
             if menu_ok
                 && let Ok((rgba, width, height)) = decode_tray_rgba()
                 && let Ok(icon) = Icon::from_rgba(rgba, width, height)
             {
-                let menu_tx = tx.clone();
-                let flag_cb = close_flag.clone();
-                MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
-                    let id = event.id().as_ref();
-                    let next_checked = if id == MENU_ID_CLOSE_TO_TRAY {
-                        !flag_cb.fetch_xor(true, std::sync::atomic::Ordering::Relaxed)
-                    } else {
-                        flag_cb.load(std::sync::atomic::Ordering::Relaxed)
+                *TRAY_DISPATCH.lock() = Some(TrayDispatchState {
+                    tx: tx.clone(),
+                    close_flag: close_flag.clone(),
+                    last_restore: None,
+                });
+
+                MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+                    let cmd_and_tx = {
+                        let guard = TRAY_DISPATCH.lock();
+                        guard.as_ref().and_then(|state| {
+                            let id = event.id().as_ref();
+                            let next_checked = if id == MENU_ID_CLOSE_TO_TRAY {
+                                !state.close_flag.fetch_xor(true, Ordering::Relaxed)
+                            } else {
+                                state.close_flag.load(Ordering::Relaxed)
+                            };
+                            parse_tray_menu_command(id, next_checked)
+                                .map(|cmd| (cmd, state.tx.clone()))
+                        })
                     };
-                    if let Some(cmd) = parse_tray_menu_command(id, next_checked) {
-                        let _ = menu_tx.send(cmd);
+                    if let Some((cmd, sender)) = cmd_and_tx {
+                        let _ = sender.send(cmd);
                     }
                 })));
 
-                let click_tx = tx.clone();
-                TrayIconEvent::set_event_handler(Some(move |event| {
-                    if matches!(
-                        event,
-                        TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            ..
-                        } | TrayIconEvent::DoubleClick {
-                            button: MouseButton::Left,
-                            ..
+                if !HANDLERS_REGISTERED.swap(true, Ordering::AcqRel) {
+                    TrayIconEvent::set_event_handler(Some(|event| {
+                        if matches!(
+                            event,
+                            TrayIconEvent::Click {
+                                button: MouseButton::Left,
+                                button_state: MouseButtonState::Up,
+                                ..
+                            } | TrayIconEvent::DoubleClick {
+                                button: MouseButton::Left,
+                                ..
+                            }
+                        ) {
+                            let sender = {
+                                let mut guard = TRAY_DISPATCH.lock();
+                                guard.as_mut().and_then(|state| {
+                                    should_emit_tray_restore(&mut state.last_restore, Instant::now())
+                                        .then(|| state.tx.clone())
+                                })
+                            };
+                            if let Some(sender) = sender {
+                                let _ = sender.send(TrayCommand::RestoreWindow);
+                            }
                         }
-                    ) {
-                        let _ = click_tx.send(TrayCommand::RestoreWindow);
-                    }
-                }));
+                    }));
+                }
 
                 if let Ok(tray) = TrayIconBuilder::new()
+                    .with_id(TRAY_ICON_ID)
                     .with_tooltip(tr(locale, "app_title"))
                     .with_icon(icon)
                     .with_menu(Box::new(menu))
@@ -152,12 +227,15 @@ impl SystemTrayHandle {
                 {
                     return (
                         Self {
-                            _tray: Some(tray),
-                            close_item: Some(close_item),
-                            restore_item: Some(restore_item),
-                            sync_item: Some(sync_item),
-                            quit_item: Some(quit_item),
-                            close_flag,
+                            inner: Mutex::new(Some(WindowsTrayState {
+                                tray,
+                                close_item,
+                                restore_item,
+                                sync_item,
+                                quit_item,
+                                close_flag,
+                            })),
+                            owns_active_slot: AtomicBool::new(true),
                             tx,
                         },
                         rx,
@@ -165,14 +243,12 @@ impl SystemTrayHandle {
                 }
             }
 
+            *TRAY_DISPATCH.lock() = None;
+            TRAY_ACTIVE.store(false, Ordering::Release);
             (
                 Self {
-                    _tray: None,
-                    close_item: None,
-                    restore_item: None,
-                    sync_item: None,
-                    quit_item: None,
-                    close_flag,
+                    inner: Mutex::new(None),
+                    owns_active_slot: AtomicBool::new(false),
                     tx,
                 },
                 rx,
@@ -190,10 +266,10 @@ impl SystemTrayHandle {
     pub fn set_close_to_tray(&self, enabled: bool) {
         #[cfg(target_os = "windows")]
         {
-            self.close_flag
-                .store(enabled, std::sync::atomic::Ordering::Relaxed);
-            if let Some(item) = &self.close_item {
-                item.set_checked(enabled);
+            let guard = self.inner.lock();
+            if let Some(state) = guard.as_ref() {
+                state.close_flag.store(enabled, Ordering::Relaxed);
+                state.close_item.set_checked(enabled);
             }
         }
         #[cfg(not(target_os = "windows"))]
@@ -204,21 +280,38 @@ impl SystemTrayHandle {
     pub fn update_locale(&self, locale: UiLocale) {
         #[cfg(target_os = "windows")]
         {
-            if let Some(item) = &self.restore_item {
-                item.set_text(tr(locale, "tray_open"));
-            }
-            if let Some(item) = &self.sync_item {
-                item.set_text(tr(locale, "sync_now"));
-            }
-            if let Some(item) = &self.close_item {
-                item.set_text(tr(locale, "tray_close_to_tray"));
-            }
-            if let Some(item) = &self.quit_item {
-                item.set_text(tr(locale, "tray_exit"));
+            let guard = self.inner.lock();
+            if let Some(state) = guard.as_ref() {
+                state.restore_item.set_text(tr(locale, "tray_open"));
+                state.sync_item.set_text(tr(locale, "sync_now"));
+                state
+                    .close_item
+                    .set_text(tr(locale, "tray_close_to_tray"));
+                state.quit_item.set_text(tr(locale, "tray_exit"));
             }
         }
         #[cfg(not(target_os = "windows"))]
         let _ = locale;
+    }
+
+    /// Explicitly hides and destroys the native tray icon and clears event dispatch.
+    ///
+    /// Safe to call multiple times; subsequent calls are no-ops.
+    pub fn shutdown(&self) {
+        #[cfg(target_os = "windows")]
+        {
+            let state = self.inner.lock().take();
+            if let Some(state) = state {
+                let _ = state.tray.set_visible(false);
+                drop(state);
+            }
+            if self.owns_active_slot.swap(false, Ordering::AcqRel) {
+                *TRAY_DISPATCH.lock() = None;
+                tray_icon::menu::MenuEvent::set_event_handler(None);
+                tray_icon::TrayIconEvent::set_event_handler::<fn(tray_icon::TrayIconEvent)>(None);
+                TRAY_ACTIVE.store(false, Ordering::Release);
+            }
+        }
     }
 
     /// Sends a command programmatically on the tray channel.
@@ -230,6 +323,12 @@ impl SystemTrayHandle {
     #[must_use]
     pub fn sender(&self) -> flume::Sender<TrayCommand> {
         self.tx.clone()
+    }
+}
+
+impl Drop for SystemTrayHandle {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -263,5 +362,38 @@ mod tests {
             Some(TrayCommand::Quit)
         );
         assert_eq!(parse_tray_menu_command("unknown", false), None);
+    }
+
+    #[test]
+    fn should_emit_tray_restore_debounces_rapid_clicks() {
+        let base = Instant::now();
+        let mut last = None;
+
+        assert!(should_emit_tray_restore(&mut last, base));
+        assert!(!should_emit_tray_restore(
+            &mut last,
+            base + Duration::from_millis(50)
+        ));
+        assert!(!should_emit_tray_restore(
+            &mut last,
+            base + Duration::from_millis(199)
+        ));
+        assert!(should_emit_tray_restore(
+            &mut last,
+            base + Duration::from_millis(200)
+        ));
+        assert!(!should_emit_tray_restore(
+            &mut last,
+            base + Duration::from_millis(250)
+        ));
+    }
+
+    #[test]
+    fn system_tray_handle_shutdown_is_idempotent() {
+        let (handle, _rx) = SystemTrayHandle::create(true, UiLocale::ZhCn);
+        handle.shutdown();
+        handle.shutdown();
+        handle.set_close_to_tray(false);
+        handle.update_locale(UiLocale::En);
     }
 }

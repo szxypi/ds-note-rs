@@ -170,6 +170,7 @@ pub struct NotePopoutWindow {
     font_size: u8,
     font_family: Option<String>,
     locale: UiLocale,
+    _subscriptions: Vec<gpui::Subscription>,
 }
 
 impl NotePopoutWindow {
@@ -217,12 +218,24 @@ impl NotePopoutWindow {
                 reg.tracker.retain_handles(|h| live_ids.contains(&h.window_id()));
                 reg.tracker.register(note_id.clone(), is_encrypted, handle);
                 cx.new(|cx| {
-                    cx.observe_global::<DsTheme>(|_, cx| cx.notify()).detach();
                     let dummy_input = cx.new(|cx| {
                         let mut inp = TextInput::new(cx).with_borderless(true).with_soft_wrap(true);
                         inp.read_only = true;
                         inp
                     });
+                    let dummy_fh = dummy_input.read(cx).focus_handle.clone();
+                    let subscriptions = vec![
+                        cx.observe_global::<DsTheme>(|_: &mut Self, cx| cx.notify()),
+                        cx.observe_window_activation(window, |this: &mut Self, win, cx| {
+                            if !win.is_window_active() {
+                                this.clear_active_block(win, cx);
+                            }
+                            cx.notify();
+                        }),
+                        cx.on_blur(&dummy_fh, window, |this: &mut Self, _win, cx| {
+                            this.clear_active_block_state(cx);
+                        }),
+                    ];
                     Self {
                         note_id,
                         is_encrypted,
@@ -236,11 +249,46 @@ impl NotePopoutWindow {
                         font_size,
                         font_family,
                         locale,
+                        _subscriptions: subscriptions,
                     }
                 })
             },
         )
         .detach_and_log_err(cx);
+    }
+
+    fn clear_active_block_state(&mut self, cx: &mut Context<Self>) -> bool {
+        let had_active =
+            self.active_block_idx.take().is_some() || self.active_table_cell.take().is_some();
+        let input_changed = self.dummy_input.update(cx, |inp, cx| {
+            inp.stop_selecting();
+            inp.pending_click_pos = None;
+            inp.last_bounds = None;
+            let sel_changed = !inp.selected_range.is_empty() || inp.selection_reversed;
+            if sel_changed {
+                let cur = inp.cursor_offset();
+                inp.selected_range = cur..cur;
+                inp.selection_reversed = false;
+                cx.notify();
+            }
+            sel_changed
+        });
+        if had_active || input_changed {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_active_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_focus = self.dummy_input.read(cx).focus_handle.is_focused(window);
+        if had_focus {
+            window.blur(cx);
+        }
+        if !self.clear_active_block_state(cx) && had_focus {
+            cx.notify();
+        }
     }
 }
 
@@ -249,7 +297,8 @@ impl Render for NotePopoutWindow {
         let palette = DsTheme::shared(cx.global::<DsTheme>().mode);
         let theme = palette.as_ref();
         let locale = self.locale;
-        let focused = self.dummy_input.read(cx).focus_handle.is_focused(window);
+        let focused =
+            window.is_window_active() && self.dummy_input.read(cx).focus_handle.is_focused(window);
         let mut col = div()
             .w_full()
             .min_w_0()
@@ -399,6 +448,10 @@ impl Render for NotePopoutWindow {
             .bg(theme.editor_bg)
             .text_color(theme.text)
             .p_6()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, w, cx| this.clear_active_block(w, cx)),
+            )
             .child(centered_editor_row(theme.reading_width(self.font_size), col))
     }
 }

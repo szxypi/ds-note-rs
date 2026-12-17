@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ai_ops;
+pub mod ai_state;
 pub mod assets;
 pub mod assets_icons;
 pub mod demo_seed;
@@ -31,6 +33,7 @@ pub mod rich_undo;
 pub mod shortcuts;
 pub mod sidebar_tree;
 pub(crate) mod sidebar_tree_build;
+pub mod single_instance;
 pub mod state;
 pub mod state_actions;
 pub mod state_export;

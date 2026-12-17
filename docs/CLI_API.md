@@ -23,6 +23,8 @@ Encrypted notes are strictly forbidden in this CLI.
 | To-Do Tasks | `list`, `create`, `update` (subtasks included), `delete` | `ds-storage::SqliteNoteStore` |
 | Import / Export | `export note` (md/html), `export nsx`, `import nsx` | `ds-core::export`, `ds-core::nsx` |
 | Sync | `sync status`, `sync run` | `ds-sync::SyncEngine`, `ds-storage::CredentialVault` |
+| MCP Server | `mcp` (stdio JSON-RPC 2.0, 22 Note Station tools) | `ds-cli::mcp`, `ds-storage`, `ds-core`, `ds-sync` |
+| AI Workflows | `ai config`, `prompt`, `title`, `summarize`, `tag`, `todos`, `synthesize`, `smart-query`, `batch`, `run` | `ds-ai`, `ds-storage`, `ds-core`, `ds-types` |
 
 ### Excluded from `ds-note-cli`
 
@@ -183,3 +185,31 @@ Body flags (mutually exclusive; `--md -`, `--html -`, `--text -`, `--md-file -`,
 
 - `ds-note-cli sync status`
 - `ds-note-cli sync run [--force] [--max-push <n>]`
+
+### Built-in MCP Server (`mcp`)
+
+- `ds-note-cli [--data-dir <PATH>] [--local-only] mcp`
+  - Runs a standard MCP (Model Context Protocol) server over stdio using newline-delimited JSON-RPC 2.0 (`2024-11-05` / `2025-03-26`). `stdout` carries only JSON-RPC messages; diagnostics go to `stderr`.
+  - Supported JSON-RPC methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
+  - Exposed tools: `status`, `list_notebooks`, `create_notebook`, `list_notes`, `search_notes`, `get_note`, `create_note`, `update_note`, `append_note`, `move_note`, `tag_note`, `delete_note`, `list_tags`, `list_todos`, `create_todo`, `update_todo`, `delete_todo`, `list_smart_notebooks`, `create_smart_notebook`, `eval_smart_notebook`, `sync_status`, `sync_run`.
+  - Encrypted notes and encrypted attachments remain strictly forbidden and hidden across all MCP tools (`isError: true` with `ENCRYPTED_NOTE_FORBIDDEN`, `exit_code: 3`).
+
+### AI Workflows & Batch Processing (`ai`)
+
+API keys are stored exclusively in `CredentialVault` (never serialized into `UserSetting` JSON) and redacted from `ai config show` and error output. Encrypted notes are strictly rejected (`ENCRYPTED_NOTE_FORBIDDEN`, exit `3`) across all single-note commands and skipped (`skipped_encrypted`) during `ai batch`.
+
+- `ds-note-cli ai config show` — Display AI settings, active profile, `local_only` mode, and redacted credential status.
+- `ds-note-cli ai config set-provider --id <id> --kind <openai|anthropic|gemini|ollama> --base-url <url> --model <model> [--name <name>] [--api-key <key> | --api-key-env <VAR>] [--temperature <f32>] [--max-tokens <u32>] [--timeout-secs <u64>] [--activate]`
+- `ds-note-cli ai config set-local-only <true|false>` — Enforce loopback-only AI endpoints when `true`.
+- `ds-note-cli ai config test [--profile <id>]` — Verify provider connectivity and credentials.
+- `ds-note-cli ai prompt list [--scope <selection|note|multi_note|any>]`
+- `ds-note-cli ai prompt add <id> --template <text> [--name <name>] [--system <text>] [--description <text>] [--scope <selection|note|multi_note|any>]`
+- `ds-note-cli ai prompt delete <id>`
+- `ds-note-cli ai title <note-id> [--apply]` — Generate a suggested title and optionally apply it.
+- `ds-note-cli ai summarize <note-id> [--prepend]` — Generate a TL;DR summary + key points and optionally prepend them to the note.
+- `ds-note-cli ai tag <note-id> [--apply] [--move-notebook]` — Suggest existing/new tags and an optional destination notebook; apply tags and optional move when `--apply` is passed.
+- `ds-note-cli ai todos <note-id> [--apply]` — Extract actionable to-dos and create note-linked `Todo` items when `--apply` is passed.
+- `ds-note-cli ai synthesize --note <id> [--note <id>...] [--notebook <nb>] [--prompt <id-or-text>] [--title <t>] [--apply]` — Synthesize multiple unencrypted notes into a new Markdown note when `--apply` is passed.
+- `ds-note-cli ai smart-query <natural-language> [--title <t>] [--save]` — Translate a natural-language query into a validated `SearchQuery`, preview matching unencrypted notes, and save as a `SmartNotebook` when `--save` is passed.
+- `ds-note-cli ai batch --action <title|summarize|tag|todos> [--notebook <nb>] [--tag <tag>] [--include-subtags] [--limit <n>] [--apply]` — Batch process unencrypted notes with per-note results and `skipped_encrypted` reporting.
+- `ds-note-cli ai run <note-id> --prompt <id-or-text> [--apply]` — Execute a built-in/custom prompt template or ad-hoc instruction on a note, returning a structured line diff and unified diff preview.

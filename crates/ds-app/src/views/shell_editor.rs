@@ -28,6 +28,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 impl DsNoteShell {
+    /// Returns `true` while any active editor field is mid-IME composition.
+    pub(crate) fn is_editor_composing(&self, cx: &gpui::App) -> bool {
+        self.editor_ui.title_input.read(cx).marked_range.is_some()
+            || self.editor_ui.block_input.read(cx).marked_range.is_some()
+            || self.editor_ui.md_input.read(cx).marked_range.is_some()
+    }
+
+    /// Returns `true` while any To-Do detail field is mid-IME composition.
+    pub(crate) fn is_todo_composing(&self, cx: &gpui::App) -> bool {
+        self.todo_ui.title_edit_input.read(cx).marked_range.is_some()
+            || self.todo_ui.comment_input.read(cx).marked_range.is_some()
+    }
+
     pub(crate) fn sync_editor_inputs_to_active_note(&mut self, cx: &mut Context<Self>) {
         self.md_preview_debounce_task = None;
         let title = self.state.editor_title.clone();
@@ -187,6 +200,80 @@ impl DsNoteShell {
                 .clone()
                 .focus(window, cx);
         }
+    }
+
+    pub(crate) fn clear_block_quick_edit_state(&mut self, cx: &mut Context<Self>) -> bool {
+        let active_idx = self.editor_ui.active_block_idx;
+        let had_pending = std::mem::take(&mut self.editor_ui.pending_focus_block_input);
+        let had_cell = self.editor_ui.active_table_cell.take().is_some();
+        let had_sel = self.editor_ui.rich_selection.take().is_some();
+        let had_drag = self.editor_ui.rich_drag_anchor.take().is_some();
+        let had_popups = self.editor_ui.slash_menu.take().is_some()
+            | self.editor_ui.tag_suggest.take().is_some()
+            | self.editor_ui.block_menu.take().is_some();
+        self.sync_popup_active_flag(cx);
+        self.sync_multi_selection_flag(cx);
+
+        let (input_changed, had_marked) = self.editor_ui.block_input.update(cx, |inp, cx| {
+            inp.stop_selecting();
+            inp.pending_click_pos = None;
+            inp.last_bounds = None;
+            let had_marked = inp.marked_range.take().is_some();
+            if had_marked {
+                inp.bump_rev();
+            }
+            let sel_changed = !inp.selected_range.is_empty() || inp.selection_reversed;
+            if sel_changed {
+                let cur = inp.cursor_offset();
+                inp.selected_range = cur..cur;
+                inp.selection_reversed = false;
+            }
+            let changed = had_marked || sel_changed;
+            if changed {
+                cx.notify();
+            }
+            (changed, had_marked)
+        });
+        if had_marked {
+            self.sync_block_input_to_active(cx);
+        }
+        let changed =
+            had_pending || had_cell || had_sel || had_drag || had_popups || input_changed;
+        if changed {
+            if self.state.editor_mode == EditorMode::RichText {
+                self.splice_block_list_item(active_idx);
+            }
+            cx.notify();
+        }
+        changed
+    }
+
+    pub(crate) fn cancel_block_quick_edit(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let block_fh = self.editor_ui.block_input.read(cx).focus_handle.clone();
+        let block_focused = window.as_deref().is_some_and(|w| block_fh.is_focused(w));
+        let body_focused = self.state.editor_mode == EditorMode::RichText
+            && window
+                .as_deref()
+                .is_some_and(|w| self.editor_ui.body_focus.is_focused(w));
+        let had_focus = block_focused || body_focused;
+        if had_focus && let Some(w) = window {
+            if self.editor_ui.block_input.read(cx).marked_range.is_some() {
+                w.notify_text_input_changed(&block_fh);
+            }
+            self.focus_handle.focus(w, cx);
+        }
+        let had_state = self.clear_block_quick_edit_state(cx);
+        if had_focus && !had_state {
+            if self.state.editor_mode == EditorMode::RichText {
+                self.splice_block_list_item(self.editor_ui.active_block_idx);
+            }
+            cx.notify();
+        }
+        had_focus || had_state
     }
 
     pub(crate) fn delete_active_rich_selection(

@@ -26,7 +26,10 @@ impl DsNoteShell {
         let vp = window.viewport_size();
         let in_trash = self.state.nav == SidebarNav::RecycleBin;
         let menu_w = 220.0;
-        let menu_h = if in_trash { 96.0 } else { 268.0 };
+        let multi_sel = !in_trash
+            && self.state.selected_note_ids.len() > 1
+            && self.state.selected_note_ids.contains(&ctx.note_id);
+        let menu_h = if in_trash { 96.0 } else if multi_sel { 302.0 } else { 268.0 };
         let (x, y) = crate::views::editor_popups::clamp_popup_position(
             ctx.x,
             ctx.y,
@@ -112,6 +115,7 @@ impl DsNoteShell {
             } else {
                 locale.pick("Copy to Notebook...", "复制到笔记本...").to_owned()
             };
+            let t_ai = target_ids.clone();
             let (n_fav, t_mv, t_cp, n_enc, n_sh, n_inf, n_del) = (
                 nid.clone(),
                 target_ids.clone(),
@@ -138,6 +142,17 @@ impl DsNoteShell {
                     this.context_menu = None;
                     cx.notify();
                 })))
+                .when(multi_sel, |el| {
+                    let label = if locale.is_cjk_zh() {
+                        format!("AI 汇总为新笔记 ({})", t_ai.len())
+                    } else {
+                        format!("AI Synthesize ({})", t_ai.len())
+                    };
+                    el.child(ctx_item("ctx-ai-synth", "icons/sparkles.svg", &label, false, theme, cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.handle_ai_action(crate::ai_state::AiAction::OpenSynthesize(t_ai.clone()), cx);
+                    })))
+                })
                 .child(ctx_item("ctx-enc", "icons/lock.svg", if is_enc { tr(locale, "decrypt") } else { tr(locale, "encrypt") }, false, theme, cx.listener(move |this, _, _, cx| {
                     this.dialog_ui.prepare_input(this.state.locale.pick("Passphrase...", "输入密码..."), true, "", cx);
                     this.state.active_modal = Some(if is_enc { ActiveModal::Decrypt(n_enc.clone()) } else { ActiveModal::Encrypt(n_enc.clone()) });

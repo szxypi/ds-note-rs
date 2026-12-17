@@ -26,6 +26,7 @@ impl TextInput {
         cx.stop_propagation();
         self.pending_click_pos = None;
         self.is_selecting = true;
+        let had_marked = self.clear_marked_range(cx);
         if event.click_count >= 3 {
             self.selected_range = 0..self.text.len();
             self.selection_reversed = false;
@@ -41,6 +42,12 @@ impl TextInput {
                 self.move_to(idx, event.modifiers.shift, cx);
             }
         }
+        if had_marked {
+            window.notify_text_input_changed(&self.focus_handle);
+        } else {
+            window.notify_text_selection_changed(&self.focus_handle);
+        }
+        window.invalidate_character_coordinates();
         if self.delegate_editor_shortcuts {
             cx.emit(TextInputEvent::SelectionStarted {
                 shift: event.modifiers.shift,
@@ -51,7 +58,7 @@ impl TextInput {
     pub(crate) fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.is_selecting {
@@ -60,7 +67,12 @@ impl TextInput {
                 return;
             }
             if let Some(idx) = self.byte_index_for_point(event.position) {
+                let prev_sel = self.selected_range.clone();
+                let prev_rev = self.selection_reversed;
                 self.move_to(idx, true, cx);
+                if self.selected_range != prev_sel || self.selection_reversed != prev_rev {
+                    window.notify_text_selection_changed(&self.focus_handle);
+                }
             }
         }
     }
@@ -198,19 +210,46 @@ impl EntityInputHandler for TextInput {
         })
     }
 
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let a = utf16_to_byte(&self.text, range_utf16.start);
+        let b = utf16_to_byte(&self.text, range_utf16.end);
+        let next = a.min(b)..a.max(b);
+        self.pending_click_pos = None;
+        if self.selected_range != next || self.selection_reversed {
+            self.selected_range = next;
+            self.selection_reversed = false;
+            window.notify_text_selection_changed(&self.focus_handle);
+            window.invalidate_character_coordinates();
+            cx.notify();
+        }
+    }
+
+    fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+        Some(self.text.encode_utf16().count())
+    }
+
     fn marked_text_range(
         &self,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        self.marked_range.as_ref().map(|r| {
+        self.marked_range.as_ref().and_then(|r| {
             let clamped = clamp_byte_range(&self.text, r.clone());
-            byte_to_utf16(&self.text, clamped.start)..byte_to_utf16(&self.text, clamped.end)
+            (!clamped.is_empty())
+                .then(|| byte_to_utf16(&self.text, clamped.start)..byte_to_utf16(&self.text, clamped.end))
         })
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.marked_range.take().is_some() {
+            self.bump_rev();
+            window.notify_text_input_changed(&self.focus_handle);
+            window.invalidate_character_coordinates();
             cx.emit(TextInputEvent::Changed(self.text.clone()));
             cx.notify();
         }
@@ -220,12 +259,13 @@ impl EntityInputHandler for TextInput {
         &mut self,
         range_utf16: Option<Range<usize>>,
         text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.read_only {
             return;
         }
+        self.pending_click_pos = None;
         if self.markdown_mode
             && self.auto_pair
             && self.marked_range.is_none()
@@ -238,18 +278,20 @@ impl EntityInputHandler for TextInput {
             {
                 let record = next != self.text;
                 self.set_text_and_selection(next, next_sel, record, cx);
+                window.notify_text_input_changed(&self.focus_handle);
+                window.invalidate_character_coordinates();
                 return;
             }
         }
-        let range = range_utf16
-            .map(|r| {
-                let s = utf16_to_byte(&self.text, r.start);
-                let e = utf16_to_byte(&self.text, r.end);
-                s.min(e)..s.max(e)
-            })
-            .or_else(|| self.marked_range.clone().map(|r| clamp_byte_range(&self.text, r)))
-            .unwrap_or_else(|| self.clamped_selected_range());
+        let range = resolve_replacement_byte_range(
+            &self.text,
+            &self.selected_range,
+            self.marked_range.as_ref(),
+            range_utf16,
+        );
         self.splice_range(range, text, cx);
+        window.notify_text_input_changed(&self.focus_handle);
+        window.invalidate_character_coordinates();
     }
 
     fn replace_and_mark_text_in_range(
@@ -257,47 +299,34 @@ impl EntityInputHandler for TextInput {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
         new_selected_range_utf16: Option<Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.read_only {
             return;
         }
-        let raw_range = range_utf16
-            .map(|r| {
-                let s = utf16_to_byte(&self.text, r.start);
-                let e = utf16_to_byte(&self.text, r.end);
-                s.min(e)..s.max(e)
-            })
-            .or_else(|| self.marked_range.clone())
-            .unwrap_or_else(|| self.selected_range.clone());
-        let clamped = clamp_byte_range(&self.text, raw_range);
-        let (start, end) = (clamped.start, clamped.end);
-        let clean = if self.multiline {
-            new_text.replace("\r\n", "\n").replace('\r', "\n")
+        self.pending_click_pos = None;
+        let has_clean_text = if self.multiline {
+            !new_text.replace("\r\n", "\n").replace('\r', "\n").is_empty()
         } else {
-            new_text.replace(['\r', '\n'], "")
+            !new_text.replace(['\r', '\n'], "").is_empty()
         };
-        if self.should_record_local_undo() && self.marked_range.is_none() && !clean.is_empty() {
+        if self.should_record_local_undo() && self.marked_range.is_none() && has_clean_text {
             self.record_md_undo();
         }
-        self.text.replace_range(start..end, &clean);
-        if clean.is_empty() {
-            self.marked_range = None;
-            self.selected_range = start..start;
-        } else {
-            self.marked_range = Some(start..start + clean.len());
-            self.selected_range = new_selected_range_utf16.map_or_else(
-                || (start + clean.len())..(start + clean.len()),
-                |r| {
-                    let s = start + utf16_to_byte(&clean, r.start);
-                    let e = start + utf16_to_byte(&clean, r.end);
-                    s.min(e)..s.max(e)
-                },
-            );
-        }
-        self.selection_reversed = false;
+        apply_replace_and_mark(
+            &mut self.text,
+            &mut self.selected_range,
+            &mut self.selection_reversed,
+            &mut self.marked_range,
+            self.multiline,
+            range_utf16,
+            new_text,
+            new_selected_range_utf16,
+        );
         self.bump_rev();
+        window.notify_text_input_changed(&self.focus_handle);
+        window.invalidate_character_coordinates();
         cx.emit(TextInputEvent::Changed(self.text.clone()));
         cx.notify();
     }
@@ -343,6 +372,15 @@ impl EntityInputHandler for TextInput {
                 ));
             }
         }
+        if let Some(last) = self.last_lines.last() {
+            let rel_end = last.byte_range.len();
+            let p = last.line.position_for_index(rel_end, lh).unwrap_or_default();
+            let origin_y = element_bounds.top() + last.y_offset;
+            return Some(Bounds::from_corners(
+                Point::new(element_bounds.left() + p.x, origin_y + p.y),
+                Point::new(element_bounds.left() + p.x + px(2.0), origin_y + p.y + lh),
+            ));
+        }
         Some(Bounds::from_corners(
             element_bounds.origin,
             Point::new(element_bounds.left() + px(2.0), element_bounds.top() + lh),
@@ -374,7 +412,7 @@ impl EntityInputHandler for TextInput {
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.try_global::<DsTheme>().cloned().unwrap_or_default();
-        let focused = self.focus_handle.is_focused(window);
+        let focused = window.is_window_active() && self.focus_handle.is_focused(window);
         let mut container = div()
             .key_context("TextInput")
             .track_focus(&self.focus_handle)
@@ -408,9 +446,71 @@ impl Render for TextInput {
     }
 }
 
+pub(crate) fn resolve_replacement_byte_range(
+    text: &str,
+    selected_range: &Range<usize>,
+    marked_range: Option<&Range<usize>>,
+    range_utf16: Option<Range<usize>>,
+) -> Range<usize> {
+    range_utf16
+        .map(|r| {
+            let s = utf16_to_byte(text, r.start);
+            let e = utf16_to_byte(text, r.end);
+            s.min(e)..s.max(e)
+        })
+        .or_else(|| {
+            marked_range
+                .map(|r| clamp_byte_range(text, r.clone()))
+                .filter(|r| !r.is_empty())
+        })
+        .unwrap_or_else(|| clamp_byte_range(text, selected_range.clone()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_replace_and_mark(
+    text: &mut String,
+    selected_range: &mut Range<usize>,
+    selection_reversed: &mut bool,
+    marked_range: &mut Option<Range<usize>>,
+    multiline: bool,
+    range_utf16: Option<Range<usize>>,
+    new_text: &str,
+    new_selected_range_utf16: Option<Range<usize>>,
+) {
+    let clamped = resolve_replacement_byte_range(
+        text,
+        selected_range,
+        marked_range.as_ref(),
+        range_utf16,
+    );
+    let (start, end) = (clamped.start, clamped.end);
+    let clean = if multiline {
+        new_text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        new_text.replace(['\r', '\n'], "")
+    };
+    text.replace_range(start..end, &clean);
+    if clean.is_empty() {
+        *marked_range = None;
+        *selected_range = start..start;
+    } else {
+        *marked_range = Some(start..start + clean.len());
+        *selected_range = new_selected_range_utf16.map_or_else(
+            || (start + clean.len())..(start + clean.len()),
+            |r| {
+                let s = start + utf16_to_byte(&clean, r.start);
+                let e = start + utf16_to_byte(&clean, r.end);
+                s.min(e)..s.max(e)
+            },
+        );
+    }
+    *selection_reversed = false;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text_input::apply_cursor_move;
     use crate::text_input_utf16::{next_char_boundary, prev_char_boundary};
 
     #[test]
@@ -432,5 +532,93 @@ mod tests {
         assert_eq!(byte_to_utf16(s, 5), 3);
         assert_eq!(utf16_to_byte(s, 3), 5);
         assert_eq!(utf16_to_byte(s, 4), 6);
+    }
+
+    #[test]
+    fn mid_string_ime_preedit_and_commit_stays_at_chosen_cursor() {
+        let mut text = "你好世界".to_owned();
+        let mut sel = 6..6;
+        let mut rev = false;
+        let mut marked = None;
+
+        apply_replace_and_mark(&mut text, &mut sel, &mut rev, &mut marked, false, None, "ce", None);
+        assert_eq!(text, "你好ce世界");
+        assert_eq!(marked, Some(6..8));
+        assert_eq!(sel, 8..8);
+
+        apply_replace_and_mark(&mut text, &mut sel, &mut rev, &mut marked, false, None, "ceshi", None);
+        assert_eq!(text, "你好ceshi世界");
+        assert_eq!(marked, Some(6..11));
+        assert_eq!(sel, 11..11);
+
+        let r = resolve_replacement_byte_range(&text, &sel, marked.as_ref(), None);
+        text.replace_range(r.clone(), "测试");
+        let caret = r.start + "测试".len();
+        sel = caret..caret;
+        marked = None;
+        assert_eq!(text, "你好测试世界");
+        assert_eq!(sel, 12..12);
+        assert_eq!(marked, None);
+    }
+
+    #[test]
+    fn partial_commit_plus_remaining_comp_keeps_mid_string_position() {
+        let mut text = "ab".to_owned();
+        let mut sel = 1..1;
+        let mut rev = false;
+        let mut marked = None;
+
+        apply_replace_and_mark(&mut text, &mut sel, &mut rev, &mut marked, false, None, "nihao", None);
+        let r = resolve_replacement_byte_range(&text, &sel, marked.as_ref(), None);
+        text.replace_range(r.clone(), "你");
+        let caret = r.start + "你".len();
+        sel = caret..caret;
+        marked = None;
+
+        apply_replace_and_mark(&mut text, &mut sel, &mut rev, &mut marked, false, None, "hao", None);
+        assert_eq!(text, "a你haob");
+        assert_eq!(marked, Some(4..7));
+        assert_eq!(sel, 7..7);
+
+        let r2 = resolve_replacement_byte_range(&text, &sel, marked.as_ref(), None);
+        text.replace_range(r2.clone(), "好");
+        let caret2 = r2.start + "好".len();
+        sel = caret2..caret2;
+        marked = None;
+        assert_eq!(text, "a你好b");
+        assert_eq!(sel, 7..7);
+        assert_eq!(marked, None);
+    }
+
+    #[test]
+    fn cancel_composition_restores_initial_cursor_without_jumping_to_end() {
+        let mut text = "前缀后缀".to_owned();
+        let mut sel = 6..6;
+        let mut rev = false;
+        let mut marked = None;
+
+        apply_replace_and_mark(&mut text, &mut sel, &mut rev, &mut marked, false, None, "pinyin", None);
+        apply_replace_and_mark(&mut text, &mut sel, &mut rev, &mut marked, false, None, "", None);
+        assert_eq!(text, "前缀后缀");
+        assert_eq!(marked, None);
+        assert_eq!(sel, 6..6);
+    }
+
+    #[test]
+    fn cursor_move_clears_stale_marked_range_before_new_ime_composition() {
+        let mut text = "hello world".to_owned();
+        let mut sel = 11..11;
+        let mut rev = false;
+        let mut marked = Some(8..11);
+
+        let (_, cleared) = apply_cursor_move(&text, &mut sel, &mut rev, &mut marked, 2, false);
+        assert!(cleared);
+        assert_eq!(marked, None);
+        assert_eq!(sel, 2..2);
+
+        apply_replace_and_mark(&mut text, &mut sel, &mut rev, &mut marked, false, None, "中", None);
+        assert_eq!(text, "he中llo world");
+        assert_eq!(marked, Some(2..5));
+        assert_eq!(sel, 5..5);
     }
 }

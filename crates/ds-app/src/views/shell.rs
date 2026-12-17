@@ -86,6 +86,7 @@ pub struct DsNoteShell {
     pub editor_ui: EditorUiState,
     pub todo_ui: TodoUiState,
     pub dialog_ui: DialogUiState,
+    pub ai_ui: crate::ai_state::AiUiState,
     pub viewer_ui: ImageViewerState,
     pub sidebar_view: Entity<SidebarPaneView>,
     pub note_list_view: Entity<NoteListPaneView>,
@@ -192,6 +193,7 @@ impl DsNoteShell {
             editor_ui,
             todo_ui,
             dialog_ui,
+            ai_ui: crate::ai_state::AiUiState::new(cx),
             viewer_ui: ImageViewerState::default(),
             sidebar_view,
             note_list_view,
@@ -328,6 +330,9 @@ impl Render for DsNoteShell {
             .when(!is_max, |el| el.border_1().border_color(theme.border))
             .flex()
             .flex_col()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| {
+                this.cancel_block_quick_edit(Some(w), cx);
+            }))
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                 let x = f32::from(ev.position.x);
                 if this.resizing_sidebar {
@@ -491,6 +496,7 @@ impl Render for DsNoteShell {
                     this.state.active_modal = None;
                     this.login_ui.clear_sensitive_inputs(cx);
                     this.dialog_ui.clear_sensitive_inputs(cx);
+                    this.ai_ui.clear_sensitive_inputs(cx);
                 } else if this.theme_menu_open {
                     this.theme_menu_open = false;
                 } else if this.editor_ui.menu.is_some() {
@@ -501,10 +507,12 @@ impl Render for DsNoteShell {
                 } else if this.context_menu.take().is_some()
                     || this.sidebar_context_menu.take().is_some()
                     || this.editor_context_menu.take().is_some()
+                    || this.editor_ui.block_menu.take().is_some()
                 {
                 } else if this.state.find_in_note_open {
                     this.state.find_in_note_open = false;
                     this.clear_find_highlights(cx);
+                } else if this.cancel_block_quick_edit(Some(w), cx) {
                 } else if w.is_fullscreen() {
                     w.toggle_fullscreen();
                 }

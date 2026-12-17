@@ -44,8 +44,9 @@ pub(crate) fn attach_shell_subscriptions(
             }
         }),
         cx.observe_window_activation(window, |shell, win, cx| {
-            if win.is_window_active()
-                && !shell.state.offline_demo_mode
+            if !win.is_window_active() {
+                shell.cancel_block_quick_edit(Some(win), cx);
+            } else if !shell.state.offline_demo_mode
                 && shell.state.server_info.is_some()
                 && !shell.sync_in_flight
                 && !shell.state.login_state.is_auth_blocked()
@@ -78,8 +79,11 @@ pub(crate) fn attach_shell_subscriptions(
         }),
     ];
 
-    subs.push(cx.subscribe(global_search_input, |this, _, ev: &TextInputEvent, cx| {
+    subs.push(cx.subscribe(global_search_input, |this, ent, ev: &TextInputEvent, cx| {
         if let TextInputEvent::Changed(txt) = ev {
+            if ent.read(cx).marked_range.is_some() {
+                return;
+            }
             this.state.search_query.keyword = txt.clone();
             this.search_debounce_task = Some(cx.spawn(async move |weak, cx| {
                 cx.background_executor()
@@ -143,9 +147,12 @@ pub(crate) fn attach_shell_subscriptions(
             cx.notify();
         }
     }));
-    subs.push(cx.subscribe(&editor_ui.find_input, |this, _, ev: &TextInputEvent, cx| {
+    subs.push(cx.subscribe(&editor_ui.find_input, |this, ent, ev: &TextInputEvent, cx| {
         match ev {
             TextInputEvent::Changed(q) => {
+                if ent.read(cx).marked_range.is_some() {
+                    return;
+                }
                 this.state.find_in_note_query = q.clone();
                 this.state.find_match_index = 0;
                 this.focus_current_find_match(cx);
@@ -329,9 +336,11 @@ pub(crate) fn attach_shell_subscriptions(
                     cx.notify();
                 }
                 if cell.is_none() {
+                    let can_popup = window.is_window_active()
+                        && ent.read(cx).focus_handle.is_focused(window);
                     let is_para =
                         matches!(this.state.editor_doc.block(idx), Some(RichBlock::Paragraph { .. }));
-                    if is_para && let Some(q) = detect_slash_query(new_text) {
+                    if can_popup && is_para && let Some(q) = detect_slash_query(new_text) {
                         let query = q.to_owned();
                         this.editor_ui.tag_suggest = None;
                         this.editor_ui.slash_menu = Some(SlashMenuState {
@@ -341,10 +350,12 @@ pub(crate) fn attach_shell_subscriptions(
                         });
                         this.sync_popup_active_flag(cx);
                         cx.notify();
-                    } else if crate::views::shell_editor::should_offer_inline_tag_for_block(
-                        this.state.editor_doc.block(idx),
-                    ) && let Some((hash_off, q)) =
-                        detect_inline_tag_query(new_text, ent.read(cx).cursor_offset())
+                    } else if can_popup
+                        && crate::views::shell_editor::should_offer_inline_tag_for_block(
+                            this.state.editor_doc.block(idx),
+                        )
+                        && let Some((hash_off, q)) =
+                            detect_inline_tag_query(new_text, ent.read(cx).cursor_offset())
                     {
                         let query = q.to_owned();
                         this.editor_ui.slash_menu = None;
@@ -501,7 +512,7 @@ pub(crate) fn attach_shell_subscriptions(
             | TextInputEvent::CutRequested => {}
         }
     }));
-    subs.push(cx.subscribe(&editor_ui.md_input, |this, _, ev: &TextInputEvent, cx| {
+    subs.push(cx.subscribe(&editor_ui.md_input, |this, ent, ev: &TextInputEvent, cx| {
         if !this.state.is_active_note_editable() {
             return;
         }
@@ -512,6 +523,9 @@ pub(crate) fn attach_shell_subscriptions(
                     EditorMode::MarkdownEdit | EditorMode::MarkdownSplit
                 ) =>
             {
+                if ent.read(cx).marked_range.is_some() {
+                    return;
+                }
                 this.state.set_editor_markdown_lazy(md_text.clone());
                 if this.state.editor_mode == EditorMode::MarkdownSplit {
                     let cur = this.editor_ui.md_input.read(cx).cursor_offset();
@@ -535,8 +549,9 @@ pub(crate) fn attach_shell_subscriptions(
             this.handle_todo_action(TodoAction::AddQuickTodo, cx);
         }
     }));
-    subs.push(cx.subscribe(&todo_ui.title_edit_input, |this, _, ev: &TextInputEvent, cx| {
+    subs.push(cx.subscribe(&todo_ui.title_edit_input, |this, ent, ev: &TextInputEvent, cx| {
         if let TextInputEvent::Changed(txt) = ev
+            && ent.read(cx).marked_range.is_none()
             && let Some(tid) = this.state.selected_todo_id.clone()
             && this.update_todo_title_in_memory(&tid, txt.clone())
         {
@@ -544,8 +559,9 @@ pub(crate) fn attach_shell_subscriptions(
             cx.notify();
         }
     }));
-    subs.push(cx.subscribe(&todo_ui.comment_input, |this, _, ev: &TextInputEvent, cx| {
+    subs.push(cx.subscribe(&todo_ui.comment_input, |this, ent, ev: &TextInputEvent, cx| {
         if let TextInputEvent::Changed(txt) = ev
+            && ent.read(cx).marked_range.is_none()
             && let Some(tid) = this.state.selected_todo_id.clone()
             && this.update_todo_comment_in_memory(&tid, txt.clone())
         {
@@ -606,6 +622,43 @@ pub(crate) fn attach_shell_subscriptions(
                 }
             }
             _ => {}
+        }
+    }));
+
+    let block_focus_handle = editor_ui.block_input.read(cx).focus_handle.clone();
+    subs.push(cx.on_blur(&block_focus_handle, window, |this, window, cx| {
+        if this.state.editor_mode == EditorMode::RichText
+            && this.editor_ui.body_focus.is_focused(window)
+        {
+            this.editor_ui.slash_menu = None;
+            this.editor_ui.tag_suggest = None;
+            this.sync_popup_active_flag(cx);
+            this.editor_ui.block_input.update(cx, |inp, _| {
+                inp.stop_selecting();
+                inp.pending_click_pos = None;
+                inp.last_bounds = None;
+            });
+            cx.notify();
+            return;
+        }
+        let had_state = this.clear_block_quick_edit_state(cx);
+        if !had_state {
+            if this.state.editor_mode == EditorMode::RichText {
+                this.splice_block_list_item(this.editor_ui.active_block_idx);
+            }
+            cx.notify();
+        }
+    }));
+    subs.push(cx.on_blur(&editor_ui.body_focus, window, |this, window, cx| {
+        if this.editor_ui.block_input.read(cx).focus_handle.is_focused(window) {
+            return;
+        }
+        if this.state.editor_mode == EditorMode::RichText {
+            let had_state = this.clear_block_quick_edit_state(cx);
+            if !had_state {
+                this.splice_block_list_item(this.editor_ui.active_block_idx);
+                cx.notify();
+            }
         }
     }));
 

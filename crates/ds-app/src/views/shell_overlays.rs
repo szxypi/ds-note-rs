@@ -92,7 +92,8 @@ impl DsNoteShell {
         } else {
             locale.pick("Connect NAS", "连接 NAS")
         };
-        let focused = self.global_search_input.read(cx).focus_handle.is_focused(window);
+        let focused = window.is_window_active()
+            && self.global_search_input.read(cx).focus_handle.is_focused(window);
         let empty = self.global_search_input.read(cx).text.is_empty();
         let filtering = self.state.advanced_search_open;
         let search = div()
@@ -112,6 +113,7 @@ impl DsNoteShell {
             .bg(if focused { theme.input_focus_bg } else { theme.input_bg })
             .cursor_text()
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, w, cx| {
+                cx.stop_propagation();
                 this.global_search_input.read(cx).focus_handle.clone().focus(w, cx);
             }))
             .child(svg_icon("icons/search.svg", 16.0, if focused { theme.primary } else { theme.muted }))
@@ -446,6 +448,7 @@ impl DsNoteShell {
                 &self.state,
                 tab,
                 self.custom_font_input.clone(),
+                &self.ai_ui,
                 theme,
                 cx,
                 Self::handle_settings_action,
@@ -544,10 +547,19 @@ impl DsNoteShell {
                     },
                 ))
             }
+            ActiveModal::Ai(kind) => Some(crate::views::ai_modals::render_ai_modal(
+                &kind,
+                &self.state,
+                &self.ai_ui,
+                theme,
+                cx,
+                Self::handle_ai_action,
+            )),
             other => render_dialog_modal(
                 &other,
                 &self.state,
                 &self.dialog_ui,
+                &self.ai_ui,
                 theme,
                 cx,
                 Self::handle_dialog_action,

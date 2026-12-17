@@ -1,6 +1,7 @@
 //! Modal dialogs: 3-way Conflict with plain-text line diff, Encrypt/Decrypt, Copy/Move,
 //! InsertLink, Rename, plus delegation to `dialogs_extra` and `dialogs_share_info`.
 
+use crate::ai_state::{AiAction, AiUiState};
 use crate::i18n_ui::{UiLocaleExt, tr};
 use crate::state::{ActiveModal, AppState, NewItemKind, RenameKind};
 use crate::text_input::TextInput;
@@ -138,6 +139,7 @@ pub enum DialogAction {
     ConfirmRenameItem(RenameKind),
     PickNoteLink(String, String),
     ConfirmInsertLink { block_idx: usize, range: Range<usize> },
+    Ai(AiAction),
 }
 
 /// Renders the currently active modal dialog (other than Login, Settings, or ImageViewer).
@@ -145,6 +147,7 @@ pub fn render_dialog_modal<T: 'static>(
     modal: &ActiveModal,
     state: &AppState,
     ui: &DialogUiState,
+    ai: &AiUiState,
     theme: &DsTheme,
     cx: &mut Context<T>,
     on_action: impl Fn(&mut T, DialogAction, &mut Context<T>) + Clone + 'static,
@@ -153,7 +156,7 @@ pub fn render_dialog_modal<T: 'static>(
     let on_scrim = on_action.clone();
 
     let card = match modal {
-        ActiveModal::Conflict(info) => render_conflict_card(info, locale, theme, cx, on_action),
+        ActiveModal::Conflict(info) => render_conflict_card(info, state, ai, theme, cx, on_action),
         ActiveModal::Encrypt(note_id) | ActiveModal::Decrypt(note_id) => {
             let is_enc = matches!(modal, ActiveModal::Encrypt(_));
             let nid = note_id.clone();

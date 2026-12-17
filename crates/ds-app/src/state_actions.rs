@@ -457,7 +457,7 @@ impl AppState {
         }
     }
 
-    fn clear_pending_sync_for_note(&self, note_id: &ObjectId) {
+    pub(crate) fn clear_pending_sync_for_note(&self, note_id: &ObjectId) {
         if let Some(sqlite) = &self.sqlite_store
             && let Ok(items) = sqlite.list_pending_sync()
         {

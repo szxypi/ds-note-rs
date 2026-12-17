@@ -1,9 +1,12 @@
 use std::env;
 use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -37,6 +40,10 @@ pub(crate) fn powershell_exe() -> PathBuf {
 
 pub(crate) fn taskkill_exe() -> PathBuf {
     system32_tool("taskkill.exe", "taskkill.exe")
+}
+
+pub(crate) fn tasklist_exe() -> PathBuf {
+    system32_tool("tasklist.exe", "tasklist.exe")
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -184,10 +191,115 @@ pub fn show_message(title: &str, text: &str, is_error: bool) {
     );
 }
 
+#[derive(Deserialize)]
+struct IpcEndpoint {
+    port: u16,
+    token: String,
+}
+
+fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+fn resolve_app_data_dir() -> Option<PathBuf> {
+    env::var_os("LOCALAPPDATA")
+        .filter(|s| !s.is_empty())
+        .map(|p| PathBuf::from(p).join("ds-note-rs"))
+}
+
+pub(crate) fn try_graceful_ipc_quit_in_dir(data_dir: &Path) -> bool {
+    let ipc_path = data_dir.join("instance.ipc");
+    if is_symlink(&ipc_path) {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&ipc_path) else {
+        return false;
+    };
+    let Ok(info) = serde_json::from_str::<IpcEndpoint>(&raw) else {
+        return false;
+    };
+    if info.port == 0 || info.token.is_empty() {
+        return false;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let payload = format!("{} QUIT\n", info.token);
+    if stream.write_all(payload.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut resp = String::new();
+    let mut reader = BufReader::new(stream).take(64);
+    reader.read_line(&mut resp).is_ok() && resp.trim() == "OK"
+}
+
+fn instance_lock_status(data_dir: &Path) -> Option<bool> {
+    let lock_path = data_dir.join("instance.lock");
+    if is_symlink(&lock_path) || !lock_path.exists() {
+        return None;
+    }
+    let file = OpenOptions::new().read(true).write(true).open(&lock_path).ok()?;
+    Some(file.try_lock().is_ok())
+}
+
+fn is_app_process_running() -> bool {
+    let mut cmd = Command::new(tasklist_exe());
+    cmd.args([
+        "/FI",
+        &format!("IMAGENAME eq {APP_EXE_NAME}"),
+        "/FO",
+        "CSV",
+        "/NH",
+    ]);
+    apply_no_window(&mut cmd);
+    let Ok(out) = cmd.output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+    stdout.contains(&APP_EXE_NAME.to_ascii_lowercase())
+}
+
 pub fn stop_running_app() {
     if !cfg!(windows) {
         return;
     }
+    if !is_app_process_running() {
+        return;
+    }
+
+    let data_dir = resolve_app_data_dir();
+    let ipc_sent = data_dir
+        .as_deref()
+        .is_some_and(try_graceful_ipc_quit_in_dir);
+    if !ipc_sent {
+        let mut cmd = Command::new(taskkill_exe());
+        cmd.args(["/IM", APP_EXE_NAME]);
+        apply_no_window(&mut cmd);
+        let _ = cmd.output();
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < deadline {
+        let maybe_unlocked = data_dir
+            .as_deref()
+            .and_then(instance_lock_status);
+        match maybe_unlocked {
+            Some(false) => {}
+            Some(true) | None => {
+                if !is_app_process_running() {
+                    return;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
     let mut cmd = Command::new(taskkill_exe());
     cmd.args(["/F", "/IM", APP_EXE_NAME]);
     apply_no_window(&mut cmd);
@@ -475,5 +587,39 @@ mod tests {
 
         assert!(parse_wizard_output(false, &"exit status: 1", b"", b"failed").is_err());
         assert!(parse_wizard_output(true, &"exit status: 0", b"no marker", b"").is_err());
+    }
+
+    #[test]
+    fn try_graceful_ipc_quit_in_dir_sends_token_and_accepts_ok() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let token = "test-quit-token-123".to_owned();
+        let ipc_json = format!(r#"{{"port":{port},"token":"{token}","pid":1234}}"#);
+        fs::write(tmp.path().join("instance.ipc"), ipc_json).expect("write ipc");
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .take(256)
+                .read_line(&mut line)
+                .expect("read line");
+            assert_eq!(line.trim(), format!("{token} QUIT"));
+            stream.write_all(b"OK\n").expect("write OK");
+            stream.flush().expect("flush");
+        });
+
+        assert!(try_graceful_ipc_quit_in_dir(tmp.path()));
+        server.join().expect("server join");
+    }
+
+    #[test]
+    fn try_graceful_ipc_quit_in_dir_returns_false_for_missing_or_malformed_file() {
+        let tmp = tempfile::TempDir::new().expect("temp dir");
+        assert!(!try_graceful_ipc_quit_in_dir(tmp.path()));
+
+        fs::write(tmp.path().join("instance.ipc"), b"{not-json").expect("write bad json");
+        assert!(!try_graceful_ipc_quit_in_dir(tmp.path()));
     }
 }

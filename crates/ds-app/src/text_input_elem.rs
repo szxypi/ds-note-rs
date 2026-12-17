@@ -299,17 +299,21 @@ impl Element for TextElement {
         };
         if has_pending_click {
             let lines_c = Arc::clone(&lines);
-            self.input.update(cx, |state, _| {
+            let fh = self.input.update(cx, |state, _| {
                 state.last_bounds = Some(bounds);
                 state.last_lines = lines_c;
                 state.last_line_height = line_height;
+                state.marked_range = None;
                 if let Some(pos) = state.pending_click_pos.take()
                     && let Some(idx) = state.byte_index_for_point(pos)
                 {
                     state.selected_range = idx..idx;
                     state.selection_reversed = false;
                 }
+                state.focus_handle.clone()
             });
+            window.notify_text_selection_changed(&fh);
+            window.invalidate_character_coordinates();
         }
         let input = self.input.read(cx);
         PrepaintState {
@@ -339,7 +343,7 @@ impl Element for TextElement {
     ) {
         let theme = cx.try_global::<DsTheme>().cloned().unwrap_or_default();
         let focus_handle = self.input.read(cx).focus_handle.clone();
-        let focused = focus_handle.is_focused(window);
+        let focused = window.is_window_active() && focus_handle.is_focused(window);
         window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.input.clone()), cx);
 
         let lh = prepaint.line_height;

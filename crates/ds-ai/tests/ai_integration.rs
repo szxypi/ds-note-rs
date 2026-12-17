@@ -1,0 +1,915 @@
+#![forbid(unsafe_code)]
+
+use ds_ai::{
+    AiClient, AiError, AiSmartQueryCatalog, ChatMessage, ChatRequest, PromptVariables,
+    TextDiffKind, TextDiffSummary, all_prompts, builtin_prompts, clear_api_key, diff_text_lines,
+    ensure_note_ai_allowed, extract_json_value, extract_todos, find_prompt, format_unified_diff,
+    generate_title, generate_title_and_summary, has_api_key, load_api_key, merge_conflict,
+    natural_language_to_smart_query, render_prompt_template, resolve_api_key_with_env,
+    rewrite_text, run_note_prompt, run_text_prompt, save_api_key, suggest_tags_and_notebook,
+    summarize_diff, summarize_note, synthesize_notes, vault_api_key_account,
+};
+use ds_core::crypto::encrypt_note_html;
+use ds_types::{
+    AiPromptScope, AiPromptTemplate, AiProviderKind, AiProviderProfile, AiSettings, ConflictInfo,
+    DateField, Note, ObjectId, OwnerInfo, PermissionLevel, ServerInfo, StorageError, TlsPinRecord,
+    TodoPriority, VaultStore,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+#[derive(Debug, Clone)]
+struct CapturedRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+struct MockServer {
+    base_url: String,
+    captured: Arc<Mutex<Vec<CapturedRequest>>>,
+    hit_count: Arc<AtomicUsize>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+async fn spawn_mock_server<F>(handler: F) -> MockServer
+where
+    F: Fn(&CapturedRequest) -> (u16, String) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock listener");
+    let addr = listener.local_addr().expect("local addr");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let cap_clone = Arc::clone(&captured);
+    let hits_clone = Arc::clone(&hit_count);
+    let handler = Arc::new(handler);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let cap = Arc::clone(&cap_clone);
+            let hits = Arc::clone(&hits_clone);
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let Some(req) = read_http_request(&mut socket).await else {
+                    return;
+                };
+                hits.fetch_add(1, Ordering::SeqCst);
+                let (status, resp_body) = h(&req);
+                cap.lock().expect("lock captured").push(req);
+
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    400 => "Bad Request",
+                    500 => "Internal Server Error",
+                    _ => "Status",
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(http_resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    MockServer {
+        base_url: format!("http://{addr}"),
+        captured,
+        hit_count,
+        handle,
+    }
+}
+
+async fn read_http_request(socket: &mut tokio::net::TcpStream) -> Option<CapturedRequest> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_crlf_crlf(&buf) {
+            break pos;
+        }
+    };
+
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let path = parts.next()?.to_owned();
+
+    let mut headers = HashMap::new();
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if key == "content-length" {
+                content_length = val.parse().unwrap_or(0);
+            }
+            headers.insert(key, val);
+        }
+    }
+
+    let body_start = header_end + 4;
+    while buf.len() < body_start + content_length {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let body_end = (body_start + content_length).min(buf.len());
+    let body = String::from_utf8_lossy(&buf[body_start..body_end]).into_owned();
+
+    Some(CapturedRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+#[derive(Default)]
+struct InMemoryVault {
+    secrets: Mutex<HashMap<String, String>>,
+}
+
+impl VaultStore for InMemoryVault {
+    fn save_server_info(&self, _info: &ServerInfo) -> Result<(), StorageError> {
+        Ok(())
+    }
+    fn load_server_info(&self) -> Result<Option<ServerInfo>, StorageError> {
+        Ok(None)
+    }
+    fn clear_session(&self) -> Result<(), StorageError> {
+        self.secrets.lock().expect("lock").clear();
+        Ok(())
+    }
+    fn save_secret(&self, account: &str, secret: &str) -> Result<(), StorageError> {
+        self.secrets
+            .lock()
+            .expect("lock")
+            .insert(account.to_owned(), secret.to_owned());
+        Ok(())
+    }
+    fn load_secret(&self, account: &str) -> Result<Option<String>, StorageError> {
+        Ok(self.secrets.lock().expect("lock").get(account).cloned())
+    }
+    fn save_tls_pin(&self, _pin: &TlsPinRecord) -> Result<(), StorageError> {
+        Ok(())
+    }
+    fn load_tls_pin(&self, _host_port: &str) -> Result<Option<TlsPinRecord>, StorageError> {
+        Ok(None)
+    }
+}
+
+fn make_note(id: &str, nb_id: &str, title: &str, html: &str, tags: &[&str]) -> Note {
+    Note {
+        object_id: ObjectId::from(id),
+        remote_object_id: None,
+        parent_id: ObjectId::from(nb_id),
+        title: title.to_owned(),
+        brief: String::new(),
+        content: html.to_owned(),
+        thumb: None,
+        thumb_path: None,
+        thumb_url: None,
+        source_url: None,
+        latitude: None,
+        longitude: None,
+        location: None,
+        owner: OwnerInfo::default(),
+        commit_msg: None,
+        acl: None,
+        perm: PermissionLevel::Rw,
+        ver: "1".to_owned(),
+        mtime: 1_765_000_000,
+        ctime: 1_765_000_000,
+        recycle: false,
+        encrypt: false,
+        token: None,
+        individual_joined: false,
+        individual_shared: false,
+        archive: false,
+        empty: false,
+        tags: tags.iter().map(|s| (*s).to_owned()).collect(),
+        attachments: BTreeMap::new(),
+    }
+}
+
+fn openai_profile(base_url: &str) -> AiProviderProfile {
+    AiProviderProfile {
+        id: "openai-test".to_owned(),
+        name: "OpenAI Mock".to_owned(),
+        kind: AiProviderKind::OpenAiCompatible,
+        base_url: format!("{base_url}/v1"),
+        model: "gpt-4o-mini".to_owned(),
+        temperature: Some(0.2),
+        max_tokens: Some(1024),
+        timeout_secs: 15,
+    }
+}
+
+#[tokio::test]
+async fn all_four_provider_protocols_and_test_connection() {
+    let server = spawn_mock_server(|req| match req.path.as_str() {
+        "/v1/chat/completions" => {
+            assert_eq!(req.method, "POST");
+            assert_eq!(
+                req.headers.get("authorization").map(String::as_str),
+                Some("Bearer sk-openai-test-secret-999")
+            );
+            let body: Value = serde_json::from_str(&req.body).expect("openai body json");
+            assert_eq!(body["model"], "gpt-4o-mini");
+            assert_eq!(body["stream"], false);
+            (
+                200,
+                json!({
+                    "model": "gpt-4o-mini",
+                    "choices": [{"message": {"role": "assistant", "content": "OK from OpenAI"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14}
+                })
+                .to_string(),
+            )
+        }
+        "/api/chat" => {
+            assert_eq!(req.method, "POST");
+            let body: Value = serde_json::from_str(&req.body).expect("ollama body json");
+            assert_eq!(body["model"], "qwen2.5:7b");
+            assert_eq!(body["stream"], false);
+            (
+                200,
+                json!({
+                    "model": "qwen2.5:7b",
+                    "message": {"role": "assistant", "content": "OK from Ollama"},
+                    "prompt_eval_count": 8,
+                    "eval_count": 3
+                })
+                .to_string(),
+            )
+        }
+        "/v1/messages" => {
+            assert_eq!(req.method, "POST");
+            assert_eq!(
+                req.headers.get("x-api-key").map(String::as_str),
+                Some("anth-secret-123456")
+            );
+            assert_eq!(
+                req.headers.get("anthropic-version").map(String::as_str),
+                Some("2023-06-01")
+            );
+            let body: Value = serde_json::from_str(&req.body).expect("anthropic body json");
+            assert!(body["system"].as_str().is_some());
+            assert_eq!(body["messages"][0]["role"], "user");
+            (
+                200,
+                json!({
+                    "model": "claude-3-5-sonnet-latest",
+                    "content": [{"type": "text", "text": "OK from Anthropic"}],
+                    "usage": {"input_tokens": 12, "output_tokens": 5}
+                })
+                .to_string(),
+            )
+        }
+        "/v1beta/models/gemini-2.5-flash:generateContent" => {
+            assert_eq!(req.method, "POST");
+            assert!(!req.path.contains("key="));
+            assert_eq!(
+                req.headers.get("x-goog-api-key").map(String::as_str),
+                Some("AIzaSyGeminiTestSecret12345")
+            );
+            let body: Value = serde_json::from_str(&req.body).expect("gemini body json");
+            assert!(body["systemInstruction"]["parts"][0]["text"].is_string());
+            assert_eq!(body["contents"][0]["role"], "user");
+            (
+                200,
+                json!({
+                    "modelVersion": "gemini-2.5-flash",
+                    "candidates": [{"content": {"parts": [{"text": "OK from Gemini"}]}}],
+                    "usageMetadata": {"promptTokenCount": 9, "candidatesTokenCount": 4, "totalTokenCount": 13}
+                })
+                .to_string(),
+            )
+        }
+        other => (404, json!({"error": format!("unexpected path {other}")}).to_string()),
+    })
+    .await;
+
+    // 1. OpenAI-compatible
+    let openai = AiClient::new(
+        openai_profile(&server.base_url),
+        Some("sk-openai-test-secret-999".to_owned()),
+        true,
+    )
+    .expect("openai client");
+    let ping = openai.test_connection().await.expect("openai ping");
+    assert!(ping.ok);
+    assert_eq!(ping.reply_preview, "OK from OpenAI");
+
+    // 2. Ollama (no API key required, local_only compatible)
+    let mut ollama_prof = AiProviderProfile::default_ollama();
+    ollama_prof.base_url = server.base_url.clone();
+    let ollama = AiClient::new(ollama_prof, None, true).expect("ollama client");
+    let resp = ollama
+        .chat(&ChatRequest {
+            messages: vec![ChatMessage::user("hi")],
+            ..ChatRequest::default()
+        })
+        .await
+        .expect("ollama chat");
+    assert_eq!(resp.content, "OK from Ollama");
+    assert_eq!(resp.usage.expect("usage").total_tokens, Some(11));
+
+    // 3. Anthropic
+    let anth_prof = AiProviderProfile {
+        id: "anth".to_owned(),
+        name: "Anthropic".to_owned(),
+        kind: AiProviderKind::Anthropic,
+        base_url: server.base_url.clone(),
+        model: "claude-3-5-sonnet-latest".to_owned(),
+        temperature: Some(0.2),
+        max_tokens: Some(512),
+        timeout_secs: 15,
+    };
+    let anth = AiClient::new(anth_prof, Some("anth-secret-123456".to_owned()), true)
+        .expect("anthropic client");
+    let resp = anth
+        .chat(&ChatRequest {
+            messages: vec![ChatMessage::system("Be brief"), ChatMessage::user("Ping")],
+            ..ChatRequest::default()
+        })
+        .await
+        .expect("anthropic chat");
+    assert_eq!(resp.content, "OK from Anthropic");
+    assert_eq!(resp.usage.expect("usage").total_tokens, Some(17));
+
+    // 4. Gemini
+    let gem_prof = AiProviderProfile {
+        id: "gem".to_owned(),
+        name: "Gemini".to_owned(),
+        kind: AiProviderKind::Gemini,
+        base_url: server.base_url.clone(),
+        model: "gemini-2.5-flash".to_owned(),
+        temperature: Some(0.1),
+        max_tokens: Some(256),
+        timeout_secs: 15,
+    };
+    let gem = AiClient::new(
+        gem_prof,
+        Some("AIzaSyGeminiTestSecret12345".to_owned()),
+        true,
+    )
+    .expect("gemini client");
+    let resp = gem
+        .chat(&ChatRequest {
+            messages: vec![ChatMessage::system("Be brief"), ChatMessage::user("Ping")],
+            ..ChatRequest::default()
+        })
+        .await
+        .expect("gemini chat");
+    assert_eq!(resp.content, "OK from Gemini");
+    assert_eq!(resp.usage.expect("usage").total_tokens, Some(13));
+    assert_eq!(server.captured.lock().expect("lock").len(), 4);
+}
+
+#[tokio::test]
+async fn local_only_guard_blocks_remote_endpoints_and_redacts_api_keys() {
+    let remote = AiProviderProfile::default_for_kind(
+        "remote-openai",
+        "OpenAI Cloud",
+        AiProviderKind::OpenAiCompatible,
+    );
+    let err = AiClient::new(remote.clone(), Some("sk-secret-key-999999".to_owned()), true)
+        .expect_err("local_only must reject remote OpenAI URL");
+    assert!(matches!(err, AiError::LocalOnlyBlocked { .. }));
+    assert!(err.is_privacy_block());
+
+    let lan_ollama = AiProviderProfile {
+        id: "lan-ollama".to_owned(),
+        name: "LAN Ollama".to_owned(),
+        kind: AiProviderKind::Ollama,
+        base_url: "http://192.168.1.50:11434".to_owned(),
+        model: "qwen2.5:7b".to_owned(),
+        temperature: None,
+        max_tokens: None,
+        timeout_secs: 30,
+    };
+    let err = AiClient::new(lan_ollama, None, true).expect_err("local_only must reject LAN IP");
+    assert!(matches!(err, AiError::LocalOnlyBlocked { .. }));
+
+    // Verify Debug and HTTP error redaction never leak raw API keys.
+    let secret = "sk-ultra-secret-token-778899";
+    let server = spawn_mock_server(move |_req| {
+        (
+            401,
+            format!(r#"{{"error": "invalid key sk-ultra-secret-token-778899 with Bearer {secret}"}}"#),
+        )
+    })
+    .await;
+
+    let client = AiClient::new(
+        openai_profile(&server.base_url),
+        Some(secret.to_owned()),
+        true,
+    )
+    .expect("client");
+    let dbg = format!("{client:?}");
+    assert!(!dbg.contains(secret));
+    assert!(dbg.contains("[REDACTED]"));
+
+    let http_err = client
+        .chat(&ChatRequest {
+            messages: vec![ChatMessage::user("hello")],
+            ..ChatRequest::default()
+        })
+        .await
+        .expect_err("401 must fail");
+    let err_str = format!("{http_err}");
+    assert!(!err_str.contains(secret));
+    assert!(err_str.contains("[REDACTED]"));
+}
+
+#[test]
+fn vault_api_key_lifecycle_and_env_fallback() {
+    let vault = InMemoryVault::default();
+    assert_eq!(vault_api_key_account("prod"), "ai_api_key:prod");
+    assert!(!has_api_key(&vault, "prod").expect("has"));
+
+    save_api_key(&vault, "prod", "  sk-vault-secret-123  ").expect("save");
+    assert!(has_api_key(&vault, "prod").expect("has"));
+    assert_eq!(
+        load_api_key(&vault, "prod").expect("load").as_deref(),
+        Some("sk-vault-secret-123")
+    );
+
+    let prof = AiProviderProfile::default_for_kind("prod", "Prod", AiProviderKind::Anthropic);
+    let resolved = resolve_api_key_with_env(Some(&vault), &prof, |var| {
+        if var == "ANTHROPIC_API_KEY" {
+            Some("env-should-not-override-vault".to_owned())
+        } else {
+            None
+        }
+    })
+    .expect("resolve");
+    assert_eq!(resolved.as_deref().map(String::as_str), Some("sk-vault-secret-123"));
+
+    clear_api_key(&vault, "prod").expect("clear");
+    assert!(!has_api_key(&vault, "prod").expect("has after clear"));
+    assert_eq!(load_api_key(&vault, "prod").expect("load after clear"), None);
+
+    // Falls back to provider env var, then generic DS_AI_API_KEY.
+    let from_provider_env = resolve_api_key_with_env(Some(&vault), &prof, |var| match var {
+        "ANTHROPIC_API_KEY" => Some("anth-env-key".to_owned()),
+        "DS_AI_API_KEY" => Some("generic-key".to_owned()),
+        _ => None,
+    })
+    .expect("resolve env");
+    assert_eq!(
+        from_provider_env.as_deref().map(String::as_str),
+        Some("anth-env-key")
+    );
+
+    let from_generic_env = resolve_api_key_with_env(Some(&vault), &prof, |var| match var {
+        "DS_AI_API_KEY" => Some("generic-key".to_owned()),
+        _ => None,
+    })
+    .expect("resolve generic");
+    assert_eq!(
+        from_generic_env.as_deref().map(String::as_str),
+        Some("generic-key")
+    );
+}
+
+#[tokio::test]
+async fn encrypted_notes_and_privacy_exclusions_never_hit_provider() {
+    let server = spawn_mock_server(|_req| {
+        panic!("provider MUST NOT be called for encrypted or excluded notes");
+    })
+    .await;
+    let client = AiClient::new(openai_profile(&server.base_url), None, true).expect("client");
+
+    let mut settings = AiSettings {
+        enabled: true,
+        local_only: true,
+        excluded_notebook_ids: vec![ObjectId::from("nb_secret")],
+        excluded_tags: vec!["private".to_owned()],
+        ..AiSettings::default()
+    };
+    settings.upsert_profile(openai_profile(&server.base_url), true);
+
+    // 1. Flagged encrypted note
+    let mut enc_flag_note = make_note("n1", "nb_pub", "Vault", "<div>plain</div>", &[]);
+    enc_flag_note.encrypt = true;
+    assert!(matches!(
+        ensure_note_ai_allowed(&enc_flag_note, &settings),
+        Err(AiError::EncryptedNoteForbidden)
+    ));
+    assert!(matches!(
+        generate_title_and_summary(&client, &settings, &enc_flag_note).await,
+        Err(AiError::EncryptedNoteForbidden)
+    ));
+    assert!(matches!(
+        extract_todos(&client, &settings, &enc_flag_note, "2026-12-17").await,
+        Err(AiError::EncryptedNoteForbidden)
+    ));
+    assert!(matches!(
+        suggest_tags_and_notebook(&client, &settings, &enc_flag_note, &[], &[]).await,
+        Err(AiError::EncryptedNoteForbidden)
+    ));
+
+    // 2. Unflagged note whose content is OpenSSL Salted__ ciphertext
+    let ct = encrypt_note_html("<div>top secret</div>", "hunter2").expect("encrypt");
+    let ct_note = make_note("n2", "nb_pub", "Sneaky", &ct, &[]);
+    assert!(matches!(
+        generate_title(&client, &settings, &ct_note).await,
+        Err(AiError::EncryptedNoteForbidden)
+    ));
+    assert!(matches!(
+        rewrite_text(&client, "polish", &ct, None).await,
+        Err(AiError::EncryptedNoteForbidden)
+    ));
+
+    // 3. Synthesize batch containing one normal note + one encrypted note must reject entirely
+    let ok_note = make_note("n_ok", "nb_pub", "Public", "<div>Hello world</div>", &[]);
+    assert!(matches!(
+        synthesize_notes(&client, &settings, &[ok_note.clone(), ct_note], None).await,
+        Err(AiError::EncryptedNoteForbidden)
+    ));
+
+    // 4. Conflict containing ciphertext must reject
+    let enc_conflict = ConflictInfo {
+        note_id: ObjectId::from("n2"),
+        local_title: "T".to_owned(),
+        server_title: "T".to_owned(),
+        local_content: "<div>local</div>".to_owned(),
+        server_content: ct,
+        local_mtime: 100,
+        server_mtime: 200,
+        server_ver: "2".to_owned(),
+    };
+    assert!(matches!(
+        merge_conflict(&client, &enc_conflict).await,
+        Err(AiError::EncryptedNoteForbidden)
+    ));
+
+    // 5. Excluded notebook & excluded nested tag
+    let nb_excluded = make_note("n3", "nb_secret", "Diary", "<div>hi</div>", &[]);
+    assert!(matches!(
+        ensure_note_ai_allowed(&nb_excluded, &settings),
+        Err(AiError::ExcludedByPrivacyPolicy(_))
+    ));
+    let tag_excluded = make_note("n4", "nb_pub", "Tax", "<div>hi</div>", &["Private/2026"]);
+    assert!(matches!(
+        ensure_note_ai_allowed(&tag_excluded, &settings),
+        Err(AiError::ExcludedByPrivacyPolicy(_))
+    ));
+
+    assert_eq!(server.hit_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn all_seven_structured_ai_tasks_end_to_end() {
+    let server = spawn_mock_server(|req| {
+        let body: Value = serde_json::from_str(&req.body).expect("json body");
+        let user_text = body["messages"]
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or_default();
+
+        let reply = if user_text.contains("Polish and rewrite") {
+            "```markdown\nLine 1 polished\nLine 2 kept\nLine 3 added\n```".to_owned()
+        } else if user_text.contains("Suggest a single concise title") {
+            r#"```json
+{"title": "  Q4 Architecture Roadmap  "}
+```"#
+                .to_owned()
+        } else if user_text.contains("TL;DR summary") {
+            r#"Here is the JSON:
+```json
+{
+  "title": "Rust Migration Plan",
+  "summary": "Migrates core indexing to Rust for 10x faster local search.",
+  "key_points": ["Zero unsafe code", "Offline SQLite FTS5", "Cross-platform builds"]
+}
+```"#
+                .to_owned()
+        } else if user_text.contains("Existing tag catalog") {
+            r#"```json
+{
+  "existing_tags": ["Work/Backend/Rust", "brand-new-topic"],
+  "new_tags": ["work/backend/rust", "ai-workflow"],
+  "suggested_notebook_id": "nb_hallucinated",
+  "suggested_notebook_title": "Engineering",
+  "rationale": "Matches backend Rust engineering notes."
+}
+```"#
+                .to_owned()
+        } else if user_text.contains("Extract actionable to-dos") {
+            r#"{"todos": [
+                {
+                    "title": "Ship ds-ai crate",
+                    "priority": "high",
+                    "due_date": "2026-12-20",
+                    "subtasks": ["Add provider tests", "Run clippy"],
+                    "comment": "Needed before CLI wiring"
+                },
+                {
+                    "title": "Update docs",
+                    "priority": 1,
+                    "due_date": 1798000000,
+                    "subtasks": [],
+                    "comment": ""
+                }
+            ]}"#
+                .to_owned()
+        } else if user_text.contains("Synthesize these") {
+            r##"```json
+{
+  "title": "Unified Sprint Brief",
+  "markdown": "# Sprint Brief\n\nCombined findings from both notes.",
+  "suggested_tags": ["sprint", "Sprint", "engineering"]
+}
+```"##
+                .to_owned()
+        } else if user_text.contains("Produce a lossless merged note") {
+            r##"```json
+{
+  "merged_title": "Release Checklist (Merged)",
+  "merged_markdown": "# Checklist\n\n- Local item\n- Server item",
+  "summary": "Preserved both local and server checklist items."
+}
+```"##
+                .to_owned()
+        } else if user_text.contains("User request:") {
+            r#"```json
+{
+  "title": "Recent Rust Work Notes",
+  "explanation": "Matches notes tagged work/rust in Engineering stack modified recently.",
+  "query": {
+    "keyword": "async",
+    "title": null,
+    "tags": ["WORK/RUST", "work/rust"],
+    "intersect_tags": true,
+    "notebook_id": "Engineering",
+    "notebook_ids": ["nb_eng", "nb_fake", "Engineering"],
+    "stack": "work stack",
+    "include_archive": false,
+    "archive_filter": false,
+    "include_subtags": true,
+    "date_field": "mtime",
+    "date_from": "2026-12-17",
+    "date_to": "2026-12-10",
+    "recycle": false
+  }
+}
+```"#
+                .to_owned()
+        } else {
+            "Unexpected prompt".to_owned()
+        };
+
+        (
+            200,
+            json!({
+                "model": "gpt-4o-mini",
+                "choices": [{"message": {"role": "assistant", "content": reply}}]
+            })
+            .to_string(),
+        )
+    })
+    .await;
+
+    let client = AiClient::new(openai_profile(&server.base_url), None, true).expect("client");
+    let settings = AiSettings {
+        enabled: true,
+        local_only: true,
+        ..AiSettings::default()
+    };
+
+    // Task 1: run_text_prompt & run_note_prompt (#8/#10)
+    let polish_tpl = find_prompt(&settings, "rewrite_polish").expect("builtin rewrite_polish");
+    let rewrite = run_text_prompt(&client, &polish_tpl, "Line 1 raw\nLine 2 kept", Some("Draft"))
+        .await
+        .expect("rewrite");
+    assert_eq!(rewrite.proposed, "Line 1 polished\nLine 2 kept\nLine 3 added");
+    assert_eq!(
+        rewrite.summary,
+        TextDiffSummary {
+            added: 2,
+            removed: 1,
+            unchanged: 1
+        }
+    );
+
+    let note = make_note(
+        "n1",
+        "nb_inbox",
+        "Draft",
+        "<div>Line 1 raw</div><div>Line 2 kept</div>",
+        &["draft"],
+    );
+    let note_rewrite = run_note_prompt(&client, &settings, &note, &polish_tpl)
+        .await
+        .expect("run_note_prompt");
+    assert!(note_rewrite.proposed.contains("Line 1 polished"));
+
+    // Task 2: generate_title_and_summary, generate_title, summarize_note (#13)
+    let ts = generate_title_and_summary(&client, &settings, &note)
+        .await
+        .expect("title+summary");
+    assert_eq!(ts.title, "Rust Migration Plan");
+    assert_eq!(ts.key_points.len(), 3);
+
+    let only_title = generate_title(&client, &settings, &note)
+        .await
+        .expect("generate_title");
+    assert_eq!(only_title, "Q4 Architecture Roadmap");
+
+    let summary_only = summarize_note(&client, &settings, &note)
+        .await
+        .expect("summarize_note");
+    assert_eq!(summary_only.title, "Rust Migration Plan");
+
+    // Task 3: suggest_tags_and_notebook (#12)
+    let existing_tags = vec![
+        "work/backend/rust".to_owned(),
+        "personal/reading".to_owned(),
+    ];
+    let existing_notebooks = vec![
+        (ObjectId::from("nb_inbox"), "Inbox".to_owned()),
+        (ObjectId::from("nb_eng"), "Engineering".to_owned()),
+    ];
+    let tag_sugg = suggest_tags_and_notebook(
+        &client,
+        &settings,
+        &note,
+        &existing_tags,
+        &existing_notebooks,
+    )
+    .await
+    .expect("suggest tags");
+    assert_eq!(tag_sugg.existing_tags, vec!["work/backend/rust".to_owned()]);
+    assert_eq!(
+        tag_sugg.new_tags,
+        vec!["brand-new-topic".to_owned(), "ai-workflow".to_owned()]
+    );
+    // Hallucinated notebook ID fell back to matching canonical title "Engineering" -> nb_eng!
+    assert_eq!(tag_sugg.suggested_notebook_id, Some(ObjectId::from("nb_eng")));
+    assert_eq!(tag_sugg.suggested_notebook_title.as_deref(), Some("Engineering"));
+
+    // Task 4: extract_todos (#11)
+    let todos = extract_todos(&client, &settings, &note, "2026-12-17")
+        .await
+        .expect("extract todos");
+    assert_eq!(todos.len(), 2);
+    assert_eq!(todos[0].title, "Ship ds-ai crate");
+    assert_eq!(todos[0].priority, TodoPriority::High);
+    assert_eq!(todos[0].due_date, Some(1_797_724_800)); // 2026-12-20T00:00:00Z
+    assert_eq!(todos[0].subtasks, vec!["Add provider tests", "Run clippy"]);
+    assert_eq!(todos[1].priority, TodoPriority::Low);
+    assert_eq!(todos[1].due_date, Some(1_798_000_000));
+
+    // Task 5: synthesize_notes (#9)
+    let note2 = make_note("n2", "nb_eng", "Note 2", "<div>Second source body</div>", &[]);
+    let synth = synthesize_notes(&client, &settings, &[note.clone(), note2], Some("Keep brief"))
+        .await
+        .expect("synthesize");
+    assert_eq!(synth.title, "Unified Sprint Brief");
+    assert!(synth.markdown.contains("Combined findings"));
+    assert_eq!(synth.suggested_tags, vec!["sprint", "engineering"]);
+
+    // Reject empty note in synthesis batch
+    let empty_note = make_note("n_empty", "nb_eng", "Empty", "<div></div>", &[]);
+    assert!(matches!(
+        synthesize_notes(&client, &settings, &[note, empty_note], None).await,
+        Err(AiError::InvalidInput(_))
+    ));
+
+    // Task 6: merge_conflict (#14)
+    let conflict = ConflictInfo {
+        note_id: ObjectId::from("n_conf"),
+        local_title: "Release Checklist".to_owned(),
+        server_title: "Release Checklist".to_owned(),
+        local_content: "<h1>Checklist</h1><ul><li>Local item</li></ul>".to_owned(),
+        server_content: "<h1>Checklist</h1><ul><li>Server item</li></ul>".to_owned(),
+        local_mtime: 1000,
+        server_mtime: 1010,
+        server_ver: "42".to_owned(),
+    };
+    let merged = merge_conflict(&client, &conflict)
+        .await
+        .expect("merge conflict");
+    assert_eq!(merged.merged_title, "Release Checklist (Merged)");
+    assert!(merged.merged_html.contains("Local item"));
+    assert!(merged.merged_html.contains("Server item"));
+    assert!(merged
+        .diff_vs_local
+        .iter()
+        .any(|l| l.kind == TextDiffKind::Added && l.text.contains("Server item")));
+    assert!(merged
+        .diff_vs_server
+        .iter()
+        .any(|l| l.kind == TextDiffKind::Added && l.text.contains("Local item")));
+
+    // Task 7: natural_language_to_smart_query (#6)
+    let catalog = AiSmartQueryCatalog {
+        notebooks: existing_notebooks,
+        tags: vec!["work/rust".to_owned(), "personal".to_owned()],
+        stacks: vec!["Work Stack".to_owned()],
+    };
+    let draft = natural_language_to_smart_query(
+        &client,
+        "Rust async notes in Engineering updated last week",
+        1_797_465_600,
+        &catalog,
+    )
+    .await
+    .expect("smart query");
+    assert_eq!(draft.title, "Recent Rust Work Notes");
+    assert_eq!(draft.query.keyword, "async");
+    assert_eq!(draft.query.tags, vec!["work/rust".to_owned()]);
+    assert!(draft.query.intersect_tags);
+    assert_eq!(draft.query.notebook_id, Some(ObjectId::from("nb_eng")));
+    // Hallucinated nb_fake dropped, duplicate Engineering/nb_eng deduplicated!
+    assert_eq!(draft.query.notebook_ids, vec![ObjectId::from("nb_eng")]);
+    assert_eq!(draft.query.stack.as_deref(), Some("Work Stack"));
+    assert_eq!(draft.query.date_field, Some(DateField::Mtime));
+    // Inverted date_from/date_to normalized so date_from <= date_to!
+    assert!(draft.query.date_from < draft.query.date_to);
+}
+
+#[test]
+fn prompts_diff_and_json_extractor_edge_cases() {
+    // Built-in catalog and custom override
+    let builtins = builtin_prompts();
+    assert!(builtins.len() >= 9);
+    let mut settings = AiSettings::default();
+    settings.upsert_custom_prompt(AiPromptTemplate {
+        id: "custom_exec".to_owned(),
+        name: "Exec Summary".to_owned(),
+        description: "Exec".to_owned(),
+        system_prompt: "Sys".to_owned(),
+        user_template: "Title: {{title}} | Sel: {{selection}}".to_owned(),
+        scope: AiPromptScope::Note,
+        builtin: false,
+    });
+    assert!(find_prompt(&settings, "custom_exec").is_some());
+    assert_eq!(all_prompts(&settings).len(), builtins.len() + 1);
+
+    let rendered = render_prompt_template(
+        "{{title}} :: {{selection}} :: {{unknown}}",
+        &PromptVariables {
+            title: "T".to_owned(),
+            selection: "contains {{title}} literally".to_owned(),
+            ..PromptVariables::default()
+        },
+    );
+    assert_eq!(rendered, "T :: contains {{title}} literally :: {{unknown}}");
+
+    // Diff edge cases (CRLF, empty, unified preview)
+    let diff = diff_text_lines("a\r\nb", "a\nc");
+    assert_eq!(
+        summarize_diff(&diff),
+        TextDiffSummary {
+            added: 1,
+            removed: 1,
+            unchanged: 1
+        }
+    );
+    let unified = format_unified_diff(&diff);
+    assert_eq!(unified, "  a\n- b\n+ c");
+
+    // JSON extraction with prose & nested braces in strings
+    let messy = r#"Sure! Here is your output: {"msg": "brace } inside string", "n": 42} Hope that helps!"#;
+    let val = extract_json_value(messy).expect("extract messy json");
+    assert_eq!(val["n"], 42);
+    assert_eq!(val["msg"], "brace } inside string");
+}

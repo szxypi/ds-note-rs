@@ -234,7 +234,9 @@ pub fn render_new_item_card<T: 'static>(
             locale.pick("Move to New Stack", "移入新建记事本组").to_owned()
         }
         NewItemKind::Tag => locale.pick("New Tag", "新建标签").to_owned(),
-        NewItemKind::SmartNotebook => locale.pick("New Smart Notebook", "新建智能记事本").to_owned(),
+        NewItemKind::SmartNotebook | NewItemKind::AiSmartNotebook => {
+            locale.pick("New Smart Notebook", "新建智能记事本").to_owned()
+        }
     };
     let mut card = modal_shell("new-item-card", 380.0, &title, theme, cx, on_action.clone());
     if matches!(kind, NewItemKind::Stack) {
@@ -267,6 +269,26 @@ pub fn render_new_item_card<T: 'static>(
             );
     } else {
         card = card.child(ui.input.clone());
+    }
+    if matches!(kind, NewItemKind::SmartNotebook) {
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .p_2()
+                .rounded(px(8.0))
+                .bg(theme.primary_soft)
+                .child(div().text_size(px(12.5)).text_color(theme.primary).child(locale.pick(
+                    "Describe the notes you want in plain language",
+                    "用自然语言描述想要筛选的笔记",
+                )))
+                .child(ui_button("ni-ai-smart", locale.pick("AI Build…", "AI 生成…"), false, theme).on_click(cx.listener({
+                    let cb = on_action.clone();
+                    move |this, _, _, cx| cb(this, DialogAction::Ai(crate::ai_state::AiAction::OpenSmartQuery), cx)
+                }))),
+        );
     }
     card.child(
         div()

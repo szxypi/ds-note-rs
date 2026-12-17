@@ -1,5 +1,6 @@
 //! UI navigation, filter, sort, and modal state enums for `ds-app`.
 
+use crate::ai_state::AiModalKind;
 use crate::markdown_edit::{
     MarkdownDocStats, MarkdownStats, OutlineHeading, compute_markdown_cursor_pos,
     compute_markdown_doc_stats, extract_markdown_outline,
@@ -258,6 +259,7 @@ pub enum SettingsTab {
     ImportExport,
     Account,
     Admin,
+    Ai,
 }
 
 /// Creation target for quick modal prompts.
@@ -269,6 +271,7 @@ pub enum NewItemKind {
     StackWithNotebook(ObjectId),
     Tag,
     SmartNotebook,
+    AiSmartNotebook,
 }
 
 /// Rename target for sidebar context menu rename modal.
@@ -329,6 +332,7 @@ pub enum ActiveModal {
         detail: String,
         auth_required: bool,
     },
+    Ai(AiModalKind),
 }
 
 /// TLS certificate fingerprint mismatch warning awaiting explicit user review.

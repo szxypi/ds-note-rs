@@ -180,6 +180,10 @@ impl DsNoteShell {
                     cx.notify();
                 }),
                 on_new_item: Box::new(|this, kind, cx| {
+                    if matches!(kind, NewItemKind::AiSmartNotebook) {
+                        this.handle_ai_action(crate::ai_state::AiAction::OpenSmartQuery, cx);
+                        return;
+                    }
                     let loc = this.state.locale;
                     let ph = match &kind {
                         NewItemKind::Notebook | NewItemKind::NotebookInStack(_) => {
@@ -189,7 +193,7 @@ impl DsNoteShell {
                             loc.pick("Notebook stack name...", "输入记事本组名称...")
                         }
                         NewItemKind::Tag => loc.pick("Tag name...", "输入标签名称..."),
-                        NewItemKind::SmartNotebook => {
+                        NewItemKind::SmartNotebook | NewItemKind::AiSmartNotebook => {
                             loc.pick("Smart notebook name...", "输入智能记事本名称...")
                         }
                     };
@@ -473,6 +477,10 @@ impl DsNoteShell {
                 on_move_selected_notes: Box::new(|this, _, _, cx| {
                     this.open_copy_move_modal(this.state.selected_note_ids.clone(), true, cx);
                 }),
+                on_ai_synthesize: Box::new(|this, _, _, cx| {
+                    let ids = this.state.selected_note_ids.clone();
+                    this.handle_ai_action(crate::ai_state::AiAction::OpenSynthesize(ids), cx);
+                }),
                 on_clear_selection: Box::new(|this, _, _, cx| {
                     this.state.selected_note_ids = this
                         .state
@@ -594,17 +602,31 @@ impl DsNoteShell {
                     if this.editor_ui.active_block_idx == idx
                         && this.editor_ui.active_table_cell == cell
                     {
+                        let was_focused = this
+                            .editor_ui
+                            .block_input
+                            .read(cx)
+                            .focus_handle
+                            .is_focused(w)
+                            || this.editor_ui.body_focus.is_focused(w);
+                        if !was_focused && this.state.editor_mode == EditorMode::RichText {
+                            this.splice_block_list_item(idx);
+                        }
                         if is_nontext {
                             this.editor_ui.body_focus.focus(w, cx);
                         } else {
                             this.editor_ui.block_input.update(cx, |inp, cx| {
                                 if let Some(b_idx) = inp.byte_index_for_point(ev.position) {
                                     inp.move_to(b_idx, false, cx);
+                                    inp.is_selecting = true;
+                                } else {
+                                    inp.set_pending_click(ev.position);
                                 }
-                                inp.is_selecting = true;
                             });
                             let fh = this.editor_ui.block_input.read(cx).focus_handle.clone();
                             fh.focus(w, cx);
+                            w.notify_text_selection_changed(&fh);
+                            w.invalidate_character_coordinates();
                         }
                         cx.notify();
                         return;

@@ -12,7 +12,7 @@ use crate::views::widgets::{RcArgCb, menu_trigger_button, svg_icon, tool_button,
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, Div, FontFeatures, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
+    MouseButton, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, div, px,
 };
 use std::sync::Arc;
 
@@ -100,7 +100,10 @@ pub(super) fn render_format_bar<T: 'static>(
         tool_button(id, label, active, theme)
             .min_w(px(KEY_WIDTH)).size(px(KEY_WIDTH))
             .font_weight(FontWeight::SEMIBOLD)
-            .when(enabled, |el| el.on_click(click(action)))
+            .when(enabled, |el| {
+                el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(click(action))
+            })
             .when(!enabled, |el| el.opacity(0.4).cursor_default())
     };
     let icon = |id, path, label, action| {
@@ -115,6 +118,7 @@ pub(super) fn render_format_bar<T: 'static>(
         FormatGroup::new(loc.pick("Font", "字体"), 1, vec![
             menu_trigger_button("fmt-font-family", loc.pick("Font family", "正文字体"), ui.menu == Some(EditorMenu::Font), theme)
                 .h(px(KEY_WIDTH)).min_w(px(116.0)).w(px(116.0)).px_1().justify_between().font_weight(FontWeight::NORMAL)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(click(Action::ToggleMenu(EditorMenu::Font)))
                 .child(div().min_w_0().truncate().child(font_label))
                 .child(svg_icon("icons/chevron-down.svg", 14.0, theme.muted)),
@@ -201,6 +205,7 @@ pub(super) fn render_format_bar<T: 'static>(
         strip = strip.child(div().flex_1()).child(tool_divider(theme)).child(
             menu_trigger_button("fmt-more", loc.pick("More formatting", "更多格式"), show_panel, theme)
                 .w(px(MORE_WIDTH)).gap_1()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(click(Action::ToggleMenu(EditorMenu::Format)))
                 .child(loc.pick("More", "更多"))
                 .child(svg_icon("icons/chevron-down.svg", 14.0, theme.muted)),

@@ -321,12 +321,14 @@ impl TextInput {
     }
 
     pub fn set_cursor(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.pending_click_pos = None;
         let clamped = clamp_char_boundary(&self.text, offset);
         let next = clamped..clamped;
         if self.selected_range != next || self.selection_reversed || self.marked_range.is_some() {
             self.selected_range = next;
             self.selection_reversed = false;
             self.marked_range = None;
+            self.bump_rev();
             cx.notify();
         }
     }
@@ -337,9 +339,14 @@ impl TextInput {
         reversed: bool,
         cx: &mut Context<Self>,
     ) {
+        self.pending_click_pos = None;
         let next = clamp_byte_range(&self.text, range);
         let next_rev = reversed && !next.is_empty();
-        if self.selected_range != next || self.selection_reversed != next_rev {
+        let cleared = self.marked_range.take().is_some();
+        if cleared {
+            self.bump_rev();
+        }
+        if self.selected_range != next || self.selection_reversed != next_rev || cleared {
             self.selected_range = next;
             self.selection_reversed = next_rev;
             cx.notify();
@@ -349,6 +356,7 @@ impl TextInput {
     pub(crate) fn set_pending_click(&mut self, pos: Point<Pixels>) {
         self.last_bounds = None;
         self.pending_click_pos = Some(pos);
+        self.marked_range = None;
         self.is_selecting = true;
     }
 
@@ -362,7 +370,6 @@ impl TextInput {
 
     pub(crate) fn stop_selecting(&mut self) {
         self.is_selecting = false;
-        self.pending_click_pos = None;
     }
 
     /// Returns the selection clamped and ordered to valid UTF-8 character boundaries.
@@ -390,6 +397,7 @@ impl TextInput {
         self.md_history.clear();
         self.search_highlights.clear();
         self.active_search_highlight = None;
+        self.pending_click_pos = None;
         if self.text != next {
             self.text = next;
             let len = self.text.len();
@@ -446,6 +454,7 @@ impl TextInput {
         self.selected_range = s..e;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.pending_click_pos = None;
         self.bump_rev();
         cx.emit(TextInputEvent::Changed(self.text.clone()));
         cx.notify();
@@ -455,13 +464,12 @@ impl TextInput {
     pub fn set_text_and_runs(&mut self, value: impl Into<String>, runs: Option<Arc<Vec<InlineRun>>>, cx: &mut Context<Self>) {
         let next = value.into();
         self.styled_runs = runs;
+        self.pending_click_pos = None;
+        self.marked_range = None;
         if self.text != next {
             self.text = next;
-            self.selected_range = clamp_byte_range(&self.text, self.selected_range.clone());
-            self.marked_range = None;
-        } else {
-            self.selected_range = clamp_byte_range(&self.text, self.selected_range.clone());
         }
+        self.selected_range = clamp_byte_range(&self.text, self.selected_range.clone());
         self.bump_rev();
         cx.notify();
     }
@@ -472,6 +480,7 @@ impl TextInput {
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
+        self.pending_click_pos = None;
         self.search_highlights.clear();
         self.active_search_highlight = None;
         self.md_history.clear();
@@ -479,30 +488,38 @@ impl TextInput {
         cx.notify();
     }
 
-    pub(crate) fn move_to(&mut self, offset: usize, extend: bool, cx: &mut Context<Self>) {
-        let prev_range = self.selected_range.clone();
-        let prev_rev = self.selection_reversed;
-        let clamped = clamp_char_boundary(&self.text, offset);
-        if extend {
-            let sel = self.clamped_selected_range();
-            let anchor = if self.selection_reversed { sel.end } else { sel.start };
-            if clamped < anchor {
-                self.selected_range = clamped..anchor;
-                self.selection_reversed = true;
-            } else {
-                self.selected_range = anchor..clamped;
-                self.selection_reversed = false;
-            }
+    pub(crate) fn clear_marked_range(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.marked_range.take().is_some() {
+            self.bump_rev();
+            cx.emit(TextInputEvent::Changed(self.text.clone()));
+            cx.notify();
+            true
         } else {
-            self.selected_range = clamped..clamped;
-            self.selection_reversed = false;
+            false
         }
-        if self.selected_range != prev_range || self.selection_reversed != prev_rev {
+    }
+
+    pub(crate) fn move_to(&mut self, offset: usize, extend: bool, cx: &mut Context<Self>) {
+        self.pending_click_pos = None;
+        let (sel_changed, cleared_marked) = apply_cursor_move(
+            &self.text,
+            &mut self.selected_range,
+            &mut self.selection_reversed,
+            &mut self.marked_range,
+            offset,
+            extend,
+        );
+        if cleared_marked {
+            self.bump_rev();
+            cx.emit(TextInputEvent::Changed(self.text.clone()));
+        }
+        if sel_changed || cleared_marked {
             cx.notify();
         }
     }
 
     pub(crate) fn splice_range(&mut self, range: Range<usize>, replacement: &str, cx: &mut Context<Self>) {
+        self.pending_click_pos = None;
         let start = clamp_char_boundary(&self.text, range.start);
         let end = clamp_char_boundary(&self.text, range.end).max(start);
         let clean = if self.multiline {
@@ -522,4 +539,36 @@ impl TextInput {
         cx.emit(TextInputEvent::Changed(self.text.clone()));
         cx.notify();
     }
+}
+
+pub(crate) fn apply_cursor_move(
+    text: &str,
+    selected_range: &mut Range<usize>,
+    selection_reversed: &mut bool,
+    marked_range: &mut Option<Range<usize>>,
+    offset: usize,
+    extend: bool,
+) -> (bool, bool) {
+    let prev_range = selected_range.clone();
+    let prev_rev = *selection_reversed;
+    let cleared_marked = marked_range.take().is_some();
+    let clamped = clamp_char_boundary(text, offset);
+    if extend {
+        let sel = clamp_byte_range(text, selected_range.clone());
+        let anchor = if *selection_reversed { sel.end } else { sel.start };
+        if clamped < anchor {
+            *selected_range = clamped..anchor;
+            *selection_reversed = true;
+        } else {
+            *selected_range = anchor..clamped;
+            *selection_reversed = false;
+        }
+    } else {
+        *selected_range = clamped..clamped;
+        *selection_reversed = false;
+    }
+    (
+        *selected_range != prev_range || *selection_reversed != prev_rev,
+        cleared_marked,
+    )
 }

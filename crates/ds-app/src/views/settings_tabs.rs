@@ -1,5 +1,6 @@
 //! Tab body renderers for the Settings modal across all 6 settings sections.
 
+use crate::ai_state::AiUiState;
 use crate::i18n_ui::{UiLocale, UiLocaleExt};
 use crate::state::{AppState, SettingsTab};
 use crate::text_input::TextInput;
@@ -26,6 +27,7 @@ pub fn render_settings_tab_body<T: 'static>(
     state: &AppState,
     active_tab: SettingsTab,
     custom_font_input: Entity<TextInput>,
+    ai_ui: &AiUiState,
     theme: &DsTheme,
     cx: &mut Context<T>,
     on_action: impl Fn(&mut T, SettingsAction, &mut Context<T>) + Clone + 'static,
@@ -39,6 +41,7 @@ pub fn render_settings_tab_body<T: 'static>(
         SettingsTab::ImportExport => render_import_export_tab(state.locale, theme, cx, on_action),
         SettingsTab::Account => render_account_tab(state, theme, cx, on_action),
         SettingsTab::Admin => render_admin_tab(state, theme, cx, on_action),
+        SettingsTab::Ai => crate::views::settings_ai::render_ai_settings_tab(state, ai_ui, theme, cx, on_action),
     }
 }
 

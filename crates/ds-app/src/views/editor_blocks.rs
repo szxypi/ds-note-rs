@@ -168,7 +168,10 @@ pub fn render_rich_block<T: 'static>(
             MouseButton::Left,
             cx.listener({
                 let sel = on_select.clone();
-                move |this, ev: &MouseDownEvent, w, cx| sel(this, idx, None, ev, w, cx)
+                move |this, ev: &MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    sel(this, idx, None, ev, w, cx);
+                }
             }),
         )
         .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {

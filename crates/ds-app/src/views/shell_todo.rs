@@ -39,6 +39,10 @@ impl DsNoteShell {
                 .timer(Duration::from_millis(300))
                 .await;
             let _ = this.update(cx, |shell, cx| {
+                if shell.is_todo_composing(cx) {
+                    shell.schedule_todo_save_flush(cx);
+                    return;
+                }
                 if shell.flush_pending_todo_saves() {
                     shell.schedule_auto_sync(cx);
                     cx.notify();

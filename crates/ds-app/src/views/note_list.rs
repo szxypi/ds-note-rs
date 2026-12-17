@@ -120,6 +120,7 @@ pub struct NoteListCallbacks<T: 'static> {
     pub on_toggle_adv_archive: ClickCb<T>,
     pub on_save_smart: ClickCb<T>,
     pub on_move_selected_notes: ClickCb<T>,
+    pub on_ai_synthesize: ClickCb<T>,
     pub on_clear_selection: ClickCb<T>,
     pub on_start_resize: MouseDownCb<T>,
 }
@@ -236,6 +237,26 @@ pub fn render_note_list<T: 'static>(
                         .flex()
                         .items_center()
                         .gap_1p5()
+                        .child(
+                            div()
+                                .id("batch-ai-synth-btn")
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(theme.primary_border)
+                                .text_color(theme.primary)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .hover(move |s| s.bg(hover_move))
+                                .on_click(cx.listener(cb.on_ai_synthesize))
+                                .child(svg_icon("icons/sparkles.svg", 12.0, theme.primary))
+                                .child(locale.pick("AI Synthesize", "AI 汇总")),
+                        )
                         .child(
                             div()
                                 .id("batch-move-notes-btn")

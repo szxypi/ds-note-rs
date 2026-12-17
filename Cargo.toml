@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/ds-types",
     "crates/ds-core",
+    "crates/ds-ai",
     "crates/ds-sync",
     "crates/ds-storage",
     "crates/ds-cli",
@@ -20,6 +21,7 @@ publish = false
 [workspace.dependencies]
 ds-types = { path = "crates/ds-types" }
 ds-core = { path = "crates/ds-core" }
+ds-ai = { path = "crates/ds-ai" }
 ds-sync = { path = "crates/ds-sync" }
 ds-storage = { path = "crates/ds-storage" }
 

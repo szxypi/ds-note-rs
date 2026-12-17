@@ -1,6 +1,7 @@
 //! Tabbed Settings modal (General, Desktop/Tray, To-Do, Import/Export, Account, Admin)
 //! and shared card/row primitives for settings tab renderers.
 
+use crate::ai_state::{AiAction, AiUiState};
 use crate::i18n_ui::{UiLocale, UiLocaleExt, tr};
 use crate::state::{ActiveModal, AppState, EditorMode, SettingsTab};
 use crate::text_input::TextInput;
@@ -44,6 +45,7 @@ pub enum SettingsAction {
     OpenLogin,
     UnlinkAccount,
     SetShareMode(String),
+    Ai(AiAction),
 }
 
 fn tab_meta(tab: SettingsTab, locale: UiLocale) -> (&'static str, &'static str, &'static str) {
@@ -94,6 +96,14 @@ fn tab_meta(tab: SettingsTab, locale: UiLocale) -> (&'static str, &'static str, 
             locale.pick(
                 "Server-level sharing policy for administrators",
                 "管理员级别的公开共享策略",
+            ),
+        ),
+        SettingsTab::Ai => (
+            "icons/sparkles.svg",
+            locale.pick("AI Assistant", "AI 助手"),
+            locale.pick(
+                "Model providers, API keys, privacy & custom prompts",
+                "模型服务、API Key、隐私与自定义提示词",
             ),
         ),
     }
@@ -164,6 +174,7 @@ pub fn render_settings_modal<T: 'static>(
     state: &AppState,
     active_tab: SettingsTab,
     custom_font_input: Entity<TextInput>,
+    ai_ui: &AiUiState,
     theme: &DsTheme,
     cx: &mut Context<T>,
     on_action: impl Fn(&mut T, SettingsAction, &mut Context<T>) + Clone + 'static,
@@ -175,6 +186,7 @@ pub fn render_settings_modal<T: 'static>(
         ("tab-general", SettingsTab::General),
         ("tab-desktop", SettingsTab::DesktopTray),
         ("tab-todo", SettingsTab::TodoSettings),
+        ("tab-ai", SettingsTab::Ai),
     ];
     let mut data_tabs = vec![
         ("tab-import", SettingsTab::ImportExport),
@@ -360,7 +372,7 @@ pub fn render_settings_modal<T: 'static>(
     let (active_icon, active_title, active_subtitle) = tab_meta(active_tab, locale);
     let close_scrim = on_action.clone();
     let close_btn_cb = on_action.clone();
-    let body = render_settings_tab_body(state, active_tab, custom_font_input, theme, cx, on_action);
+    let body = render_settings_tab_body(state, active_tab, custom_font_input, ai_ui, theme, cx, on_action);
 
     let content_header = div()
         .flex_none()
@@ -572,6 +584,7 @@ pub fn apply_settings_action(state: &mut AppState, action: SettingsAction) -> Op
             state.settings.share_mode = Some(mode);
             let _ = state.note_store.save_settings(&state.settings);
         }
+        SettingsAction::Ai(_) => {}
     }
     None
 }

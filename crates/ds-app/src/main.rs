@@ -4,6 +4,7 @@
 #![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 use ds_app::assets::EmbeddedAssets;
+use ds_app::single_instance::{InstanceAcquire, InstanceCommand, SingleInstanceGuard};
 use ds_app::state::AppState;
 use ds_app::theme::DsTheme;
 use ds_app::tray::{SystemTrayHandle, TrayCommand};
@@ -28,6 +29,8 @@ use std::sync::Arc;
 struct WindowRegistry {
     main_window: Option<AnyWindowHandle>,
     shell_entity: Option<gpui::Entity<DsNoteShell>>,
+    opening_main_window: bool,
+    pending_activate_after_open: bool,
 }
 impl Global for WindowRegistry {}
 
@@ -132,10 +135,31 @@ fn flush_and_cleanup(cx: &mut App, cleanup_previews: bool) {
     }
 }
 
+fn teardown_tray(cx: &mut App) {
+    if let Some(tray) = cx.try_global::<SystemTrayHandle>() {
+        tray.shutdown();
+    }
+}
+
 fn open_main_window(cx: &mut App, preloaded: Option<AppState>) {
     let Some(cfg) = cx.try_global::<LaunchConfig>().cloned() else {
         return;
     };
+    if cx
+        .try_global::<WindowRegistry>()
+        .is_some_and(|r| r.opening_main_window)
+    {
+        cx.global_mut::<WindowRegistry>().pending_activate_after_open = true;
+        return;
+    }
+    let activate_on_ready = preloaded.is_none();
+    if cx.try_global::<WindowRegistry>().is_some() {
+        let reg = cx.global_mut::<WindowRegistry>();
+        reg.opening_main_window = true;
+        if activate_on_ready {
+            reg.pending_activate_after_open = true;
+        }
+    }
     let state = preloaded.unwrap_or_else(|| {
         AppState::open_local(&cfg.data_dir).unwrap_or_else(|err| {
             tracing::warn!("Falling back to in-memory demo store: {err}");
@@ -168,18 +192,51 @@ fn open_main_window(cx: &mut App, preloaded: Option<AppState>) {
             ..Default::default()
         },
         move |window, cx| {
-            cx.global_mut::<WindowRegistry>().main_window = Some(window.window_handle());
+            if cx.try_global::<WindowRegistry>().is_some() {
+                let reg = cx.global_mut::<WindowRegistry>();
+                reg.main_window = Some(window.window_handle());
+                reg.opening_main_window = false;
+            }
             window.on_window_should_close(cx, handle_window_close_request);
             let entity = cx.new(|cx| DsNoteShell::new(state, tray_tx, window, cx));
-            cx.global_mut::<WindowRegistry>().shell_entity = Some(entity.clone());
+            if cx.try_global::<WindowRegistry>().is_some() {
+                cx.global_mut::<WindowRegistry>().shell_entity = Some(entity.clone());
+            }
             entity
         },
     );
 
     cx.spawn(async move |cx| {
-        if let Err(err) = opening.await {
-            tracing::error!("Failed to open ds-note-rs window: {err:#}");
-            cx.update(|cx| cx.quit());
+        match opening.await {
+            Ok(handle) => {
+                cx.update(|cx| {
+                    let should_activate = if cx.try_global::<WindowRegistry>().is_some() {
+                        let reg = cx.global_mut::<WindowRegistry>();
+                        reg.opening_main_window = false;
+                        std::mem::take(&mut reg.pending_activate_after_open)
+                    } else {
+                        false
+                    };
+                    if should_activate {
+                        cx.activate(true);
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.activate_window();
+                        });
+                    }
+                });
+            }
+            Err(err) => {
+                tracing::error!("Failed to open ds-note-rs window: {err:#}");
+                cx.update(|cx| {
+                    if cx.try_global::<WindowRegistry>().is_some() {
+                        let reg = cx.global_mut::<WindowRegistry>();
+                        reg.opening_main_window = false;
+                        reg.pending_activate_after_open = false;
+                    }
+                    teardown_tray(cx);
+                    cx.quit();
+                });
+            }
         }
     })
     .detach();
@@ -188,16 +245,20 @@ fn open_main_window(cx: &mut App, preloaded: Option<AppState>) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShowMainAction {
     ActivateExisting,
+    WaitOpening,
     OpenNew,
 }
 
 fn decide_show_main_action(
     main_win_present: bool,
     main_win_alive: bool,
+    opening_in_flight: bool,
     _other_windows_count: usize,
 ) -> ShowMainAction {
     if main_win_present && main_win_alive {
         ShowMainAction::ActivateExisting
+    } else if opening_in_flight {
+        ShowMainAction::WaitOpening
     } else {
         ShowMainAction::OpenNew
     }
@@ -297,9 +358,9 @@ fn run_tray_background_sync(data_dir: &Path) -> Result<bool, String> {
 
 fn show_main_window(cx: &mut App) {
     cx.activate(true);
-    let main_win = cx
+    let (main_win, opening_in_flight) = cx
         .try_global::<WindowRegistry>()
-        .and_then(|reg| reg.main_window);
+        .map_or((None, false), |reg| (reg.main_window, reg.opening_main_window));
     let alive = main_win.is_some_and(|handle| {
         handle
             .update(cx, |_, window, _| {
@@ -307,12 +368,21 @@ fn show_main_window(cx: &mut App) {
             })
             .is_ok()
     });
-    if decide_show_main_action(main_win.is_some(), alive, 0) == ShowMainAction::OpenNew {
-        if cx.try_global::<WindowRegistry>().is_some() {
-            cx.global_mut::<WindowRegistry>().main_window = None;
-            cx.global_mut::<WindowRegistry>().shell_entity = None;
+    match decide_show_main_action(main_win.is_some(), alive, opening_in_flight, 0) {
+        ShowMainAction::ActivateExisting => {}
+        ShowMainAction::WaitOpening => {
+            if cx.try_global::<WindowRegistry>().is_some() {
+                cx.global_mut::<WindowRegistry>().pending_activate_after_open = true;
+            }
         }
-        open_main_window(cx, None);
+        ShowMainAction::OpenNew => {
+            if cx.try_global::<WindowRegistry>().is_some() {
+                let reg = cx.global_mut::<WindowRegistry>();
+                reg.main_window = None;
+                reg.shell_entity = None;
+            }
+            open_main_window(cx, None);
+        }
     }
 }
 
@@ -332,14 +402,15 @@ fn handle_window_close_request(window: &mut Window, cx: &mut App) -> bool {
         .is_some_and(|s| s.0);
     if close_to_tray {
         flush_and_cleanup(cx, false);
-        if let Some(reg) = cx.try_global::<WindowRegistry>() {
-            let _ = reg;
-            cx.global_mut::<WindowRegistry>().main_window = None;
-            cx.global_mut::<WindowRegistry>().shell_entity = None;
+        if cx.try_global::<WindowRegistry>().is_some() {
+            let reg = cx.global_mut::<WindowRegistry>();
+            reg.main_window = None;
+            reg.shell_entity = None;
         }
         true
     } else {
         flush_and_cleanup(cx, true);
+        teardown_tray(cx);
         cx.quit();
         true
     }
@@ -350,14 +421,31 @@ fn main() {
     install_panic_hook();
     log::info!("Starting ds-note-rs GPUI shell");
 
+    let data_dir = resolve_data_dir();
+    let (instance_guard, instance_rx) = match SingleInstanceGuard::acquire(&data_dir) {
+        Ok(InstanceAcquire::Primary { guard, rx }) => (Some(Arc::new(guard)), Some(rx)),
+        Ok(InstanceAcquire::SecondaryNotified) => {
+            log::info!("Activated existing ds-note-rs instance; exiting secondary launch");
+            return;
+        }
+        Ok(InstanceAcquire::SecondaryBusy) => {
+            log::warn!("Another ds-note-rs instance is active; exiting secondary launch");
+            return;
+        }
+        Err(err) => {
+            log::warn!("Single-instance guard unavailable ({err}); continuing without lock");
+            (None, None)
+        }
+    };
+
     let app = gpui_platform::application()
         .with_assets(EmbeddedAssets)
         .with_quit_mode(QuitMode::Explicit);
 
     app.on_reopen(show_main_window);
 
-    app.run(|cx: &mut App| {
-        let data_dir = resolve_data_dir();
+    let guard_for_quit = instance_guard.clone();
+    app.run(move |cx: &mut App| {
         let initial_state = AppState::open_local(&data_dir).unwrap_or_else(|err| {
             tracing::warn!("Falling back to in-memory demo store: {err}");
             AppState::with_demo_store()
@@ -376,11 +464,31 @@ fn main() {
 
         open_main_window(cx, Some(initial_state));
 
-        cx.on_app_quit(|cx| {
+        cx.on_app_quit(move |cx| {
             flush_and_cleanup(cx, true);
+            teardown_tray(cx);
+            if let Some(guard) = &guard_for_quit {
+                guard.stop_ipc();
+            }
             async {}
         })
         .detach();
+
+        if let Some(instance_rx) = instance_rx {
+            cx.spawn(async move |cx| {
+                while let Ok(cmd) = instance_rx.recv_async().await {
+                    cx.update(|cx| match cmd {
+                        InstanceCommand::Activate => show_main_window(cx),
+                        InstanceCommand::Quit => {
+                            flush_and_cleanup(cx, true);
+                            teardown_tray(cx);
+                            cx.quit();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
 
         cx.spawn(async move |cx| {
             while let Ok(cmd) = tray_rx.recv_async().await {
@@ -421,6 +529,7 @@ fn main() {
                     }
                     TrayCommand::Quit => {
                         flush_and_cleanup(cx, true);
+                        teardown_tray(cx);
                         cx.quit();
                     }
                 });
@@ -443,15 +552,23 @@ mod tests {
     #[test]
     fn show_main_action_reopens_main_even_when_popout_window_is_open() {
         assert_eq!(
-            decide_show_main_action(false, false, 1),
+            decide_show_main_action(false, false, false, 1),
             ShowMainAction::OpenNew
         );
         assert_eq!(
-            decide_show_main_action(true, false, 1),
+            decide_show_main_action(true, false, false, 1),
             ShowMainAction::OpenNew
         );
         assert_eq!(
-            decide_show_main_action(true, true, 1),
+            decide_show_main_action(false, false, true, 1),
+            ShowMainAction::WaitOpening
+        );
+        assert_eq!(
+            decide_show_main_action(true, false, true, 1),
+            ShowMainAction::WaitOpening
+        );
+        assert_eq!(
+            decide_show_main_action(true, true, false, 1),
             ShowMainAction::ActivateExisting
         );
     }

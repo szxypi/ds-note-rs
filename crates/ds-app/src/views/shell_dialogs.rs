@@ -152,11 +152,17 @@ impl DsNoteShell {
 
     pub(crate) fn handle_dialog_action(&mut self, action: DialogAction, cx: &mut Context<Self>) {
         match action {
+            DialogAction::Ai(action) => {
+                self.handle_ai_action(action, cx);
+                return;
+            }
             DialogAction::Close => {
                 self.state.active_modal = None;
                 self.dialog_ui.clear_sensitive_inputs(cx);
             }
             DialogAction::ResolveConflict(info, res) => {
+                self.ai_ui.session.conflict = crate::ai_state::AiTask::Idle;
+                self.ai_ui.session.conflict_note_id = None;
                 self.state.resolve_conflict(&info, res);
                 self.sync_editor_inputs_to_active_note(cx);
                 self.show_toast(self.state.locale.pick("Conflict resolved", "冲突已解决"), false, cx);
@@ -426,6 +432,7 @@ impl DsNoteShell {
                         }
                     }
                     NewItemKind::SmartNotebook => self.state.save_current_search_as_smart(&name),
+                    NewItemKind::AiSmartNotebook => {}
                 }
                 self.schedule_auto_sync(cx);
             }

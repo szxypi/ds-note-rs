@@ -27,6 +27,7 @@ fn run_ok_stdin(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Value {
     match run_cli(&argv, stdin).expect("CLI should succeed") {
         (CliOutput::Json(v), _) => v,
         (CliOutput::Raw(s), _) => Value::String(s),
+        (CliOutput::Silent, _) => Value::Null,
     }
 }
 

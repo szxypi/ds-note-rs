@@ -158,12 +158,38 @@ pub(crate) fn render_sidebar_row<T: 'static>(
                 "nav-sec-smart" => Some(("sidebar-add-smart", NewItemKind::SmartNotebook)),
                 _ => None,
             };
+            let add_action_present = add_action.is_some();
+            let mut btns = div().flex().items_center().gap_1();
+            if *id == "nav-sec-smart" {
+                let (ve, f) = (c.view_entity.clone(), c.new_cb.clone());
+                let hover_bg = theme.sidebar_hover;
+                btns = btns.child(
+                    div()
+                        .id("sidebar-ai-smart")
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .tooltip(hint("AI smart notebook / AI 智能记事本"))
+                        .on_click(move |_, _, cx: &mut App| {
+                            ve.update(cx, |this, cx| f(this, NewItemKind::AiSmartNotebook, cx));
+                        })
+                        .child(svg_icon("icons/sparkles.svg", 14.0, theme.primary)),
+                );
+            }
             if let Some((btn_id, kind)) = add_action {
                 let (ve, f) = (c.view_entity.clone(), c.new_cb.clone());
-                hdr = hdr.child(section_header_add_btn(btn_id, theme, move |_, _, cx: &mut App| {
+                btns = btns.child(section_header_add_btn(btn_id, theme, move |_, _, cx: &mut App| {
                     let k = kind.clone();
                     ve.update(cx, |this, cx| f(this, k, cx));
                 }));
+            }
+            if add_action_present {
+                hdr = hdr.child(btns);
             }
             hdr.into_any_element()
         }

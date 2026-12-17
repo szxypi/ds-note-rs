@@ -1,5 +1,6 @@
 //! To-do, search query, sorting, versioning, and settings domain models.
 
+use crate::ai_models::AiSettings;
 use crate::id::{ObjectId, StackId};
 use serde::{Deserialize, Serialize};
 
@@ -305,6 +306,9 @@ pub struct UserSetting {
     /// Persisted custom sidebar stack order (stack names).
     #[serde(default)]
     pub stack_order: Vec<String>,
+    /// Persisted AI provider profiles, prompt templates, and privacy exclusions (never API keys).
+    #[serde(default)]
+    pub ai: AiSettings,
 }
 
 impl Default for UserSetting {
@@ -343,6 +347,7 @@ impl Default for UserSetting {
             md_auto_pair: true,
             notebook_order: Vec::new(),
             stack_order: Vec::new(),
+            ai: AiSettings::default(),
         }
     }
 }
@@ -388,6 +393,7 @@ impl UserSetting {
         let mut seen_stacks = std::collections::HashSet::with_capacity(self.stack_order.len());
         self.stack_order
             .retain(|name| !name.trim().is_empty() && seen_stacks.insert(name.clone()));
+        self.ai.sanitize();
     }
 }
 
@@ -605,5 +611,26 @@ mod tests {
         dirty.sanitize();
         assert_eq!(dirty.title_list_width, 420.0);
         assert_eq!(dirty.list_mode.as_deref(), Some("card"));
+    }
+
+    #[test]
+    fn ai_settings_defaults_round_trip_and_never_serialize_api_key() {
+        let legacy_json = r#"{"font_size":16,"copy_delete_orig":false,"search_attachment":true,"todo_show_badge":true,"todo_purge_months":null,"todo_priority":"None","todo_reminder_offset":null,"close_to_tray":true,"dark_mode":false,"locale":"zh_CN","default_stack":null}"#;
+        let parsed: UserSetting = serde_json::from_str(legacy_json).expect("deserialize legacy JSON");
+        assert!(!parsed.ai.enabled);
+        assert!(!parsed.ai.local_only);
+        assert!(parsed.ai.profiles.is_empty());
+
+        let mut original = UserSetting::default();
+        original.ai.enabled = true;
+        original.ai.local_only = true;
+        original
+            .ai
+            .upsert_profile(crate::ai_models::AiProviderProfile::default_ollama(), true);
+        let json = serde_json::to_string(&original).expect("serialize UserSetting");
+        assert!(!json.contains("api_key"));
+        let mut restored: UserSetting = serde_json::from_str(&json).expect("deserialize UserSetting");
+        restored.sanitize();
+        assert_eq!(restored, original);
     }
 }

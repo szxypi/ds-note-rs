@@ -571,7 +571,7 @@ fn read_body_input(ctx: &CliCtx, args: &mut Args) -> Result<Option<String>, CliE
         ));
     }
     if let Some(val) = md {
-        let raw = if val == "-" { ctx.read_stdin_string()? } else { val };
+        let raw = if ctx.allow_stdin_dash && val == "-" { ctx.read_stdin_string()? } else { val };
         return Ok(Some(markdown_to_note_html(&raw)));
     }
     if let Some(path) = md_file {
@@ -580,7 +580,7 @@ fn read_body_input(ctx: &CliCtx, args: &mut Args) -> Result<Option<String>, CliE
         return Ok(Some(markdown_to_note_html(&raw)));
     }
     if let Some(val) = html {
-        let raw = if val == "-" { ctx.read_stdin_string()? } else { val };
+        let raw = if ctx.allow_stdin_dash && val == "-" { ctx.read_stdin_string()? } else { val };
         return Ok(Some(sanitize_and_guard_html(&raw)?));
     }
     if let Some(path) = html_file {
@@ -589,7 +589,7 @@ fn read_body_input(ctx: &CliCtx, args: &mut Args) -> Result<Option<String>, CliE
         return Ok(Some(sanitize_and_guard_html(&raw)?));
     }
     if let Some(val) = text {
-        let raw = if val == "-" { ctx.read_stdin_string()? } else { val };
+        let raw = if ctx.allow_stdin_dash && val == "-" { ctx.read_stdin_string()? } else { val };
         return Ok(Some(plain_text_to_note_html(&raw)));
     }
     Ok(None)
@@ -636,7 +636,7 @@ fn read_text_source(ctx: &CliCtx, path: &str) -> Result<String, CliError> {
     }
 }
 
-fn validate_title(raw: &str) -> Result<String, CliError> {
+pub(crate) fn validate_title(raw: &str) -> Result<String, CliError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CliError::usage("note title must not be empty"));
@@ -658,7 +658,7 @@ fn normalize_tags(raw: Vec<String>) -> Result<Vec<String>, CliError> {
     Ok(out)
 }
 
-fn note_created_json(note: &Note) -> serde_json::Value {
+pub(crate) fn note_created_json(note: &Note) -> serde_json::Value {
     json!({
         "object_id": note.object_id,
         "parent_id": note.parent_id,

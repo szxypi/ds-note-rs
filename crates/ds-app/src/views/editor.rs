@@ -272,8 +272,14 @@ pub fn render_editor_pane<T: 'static>(
         state.editor_mode,
         EditorMode::MarkdownEdit | EditorMode::MarkdownPreview | EditorMode::MarkdownSplit
     );
+    let win_active = window.is_window_active();
+    let modal_open = state.active_modal.is_some();
+    let block_input_focused = win_active
+        && !modal_open
+        && ui.block_input.read(cx).focus_handle.is_focused(window);
     let show_floating_sel = !is_md_mode
         && editable
+        && block_input_focused
         && ui.active_table_cell.is_none()
         && ui.rich_selection.is_none()
         && ui.rich_drag_anchor.is_none()
@@ -320,9 +326,15 @@ pub fn render_editor_pane<T: 'static>(
             if ui.block_list_state.item_count() != total_items {
                 ui.block_list_state.reset(total_items);
             }
-            let title_focused = ui.title_input.read(cx).focus_handle.is_focused(window);
-            let body_focused = ui.body_focus.is_focused(window)
-                || ui.block_input.read(cx).focus_handle.is_focused(window);
+            let title_focused = win_active
+                && !modal_open
+                && ui.title_input.read(cx).focus_handle.is_focused(window);
+            let body_focused = is_rich_body_edit_active(
+                win_active,
+                modal_open,
+                ui.body_focus.is_focused(window),
+                ui.block_input.read(cx).focus_handle.is_focused(window),
+            );
             let base_font_size = f32::from(state.settings.font_size.clamp(12, 32));
             let base_font_family = state.settings.editor_font_family.clone();
             let reading_width = theme.reading_width(state.settings.font_size);
@@ -441,7 +453,7 @@ pub fn render_editor_pane<T: 'static>(
                                     .filter(|o| o.block_idx == block_idx)
                                     .and_then(|o| o.table_cell),
                                 multi_selected,
-                                focus_dimmed: rich_focus_dim && active_block_idx != block_idx && !multi_selected,
+                                focus_dimmed: body_focused && rich_focus_dim && active_block_idx != block_idx && !multi_selected,
                                 show_gutter: true,
                             },
                             active_table_cell.filter(|_| active_block_idx == block_idx),
@@ -642,4 +654,29 @@ pub fn render_editor_pane<T: 'static>(
         ));
     }
     root.children(menu).into_any_element()
+}
+
+pub(crate) fn is_rich_body_edit_active(
+    window_active: bool,
+    modal_open: bool,
+    body_focused: bool,
+    block_input_focused: bool,
+) -> bool {
+    window_active && !modal_open && (body_focused || block_input_focused)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_rich_body_edit_active;
+
+    #[test]
+    fn rich_body_edit_requires_active_window_no_modal_and_focus() {
+        assert!(is_rich_body_edit_active(true, false, true, false));
+        assert!(is_rich_body_edit_active(true, false, false, true));
+        assert!(is_rich_body_edit_active(true, false, true, true));
+
+        assert!(!is_rich_body_edit_active(false, false, true, true));
+        assert!(!is_rich_body_edit_active(true, true, true, true));
+        assert!(!is_rich_body_edit_active(true, false, false, false));
+    }
 }

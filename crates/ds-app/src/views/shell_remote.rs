@@ -2,7 +2,7 @@
 
 use crate::error_ui::classify_sync_error;
 use crate::i18n_ui::UiLocaleExt;
-use crate::state::ActiveModal;
+use crate::state::{ActiveModal, AppState};
 use crate::views::shell::DsNoteShell;
 use crate::views::shell_sync::ArcVaultPinStore;
 use ds_sync::api::SynoClient;
@@ -12,7 +12,7 @@ use ds_sync::engine::PullOutcome;
 use ds_sync::recovery::{SyncRunOptions, SyncRunOutcome, SyncRunResult, sync_with_recovery};
 use ds_sync::tls::TofuCertVerifier;
 use ds_types::id::ObjectId;
-use ds_types::models::{PermissionLevel, ShareSettings};
+use ds_types::models::{Note, PermissionLevel, ShareSettings};
 use ds_types::sync_types::{LoginState, SyncStatus, TlsPinRecord};
 use ds_types::{BlobStore, NoteStore, ProtocolError, VaultStore};
 use gpui::{Context, WeakEntity};
@@ -475,10 +475,14 @@ impl DsNoteShell {
             }
             return;
         }
-        self.flush_pending_todo_saves();
-        self.md_preview_debounce_task = None;
-        if self.state.editor_dirty && self.state.is_active_note_editable() {
-            let _ = self.state.save_active_note();
+        if !self.is_todo_composing(cx) {
+            self.flush_pending_todo_saves();
+        }
+        if !self.is_editor_composing(cx) {
+            self.md_preview_debounce_task = None;
+            if self.state.editor_dirty && self.state.is_active_note_editable() {
+                let _ = self.state.save_active_note();
+            }
         }
         if self.state.offline_demo_mode || self.state.server_info.is_none() {
             self.state.sync_status = SyncStatus::Synced {
@@ -825,27 +829,45 @@ impl DsNoteShell {
             self.state.nav = crate::state::SidebarNav::AllNotes;
             self.state.refresh_note_list();
         }
-        let active_id = self.state.active_note.as_ref().map(|n| n.object_id.clone());
-        let active_exists = active_id
-            .as_ref()
-            .is_some_and(|id| self.state.note_store.get_note(id).is_ok());
-        if active_exists {
-            if !self.state.editor_dirty
-                && let Some(id) = active_id
-            {
-                self.state.open_note(&id);
+        let composing = self.is_editor_composing(cx);
+        match decide_post_pull_active_action(&self.state, composing) {
+            PostPullActiveAction::KeepEditor { sync_meta_only } => {
+                if sync_meta_only
+                    && let Some(id) = self.state.active_note.as_ref().map(|n| n.object_id.clone())
+                    && let Ok(stored) = self.state.note_store.get_note(&id)
+                    && let Some(active) = self.state.active_note.as_mut()
+                {
+                    active.ver = stored.ver;
+                    active.mtime = stored.mtime;
+                    active.brief = stored.brief;
+                    active.remote_object_id = stored.remote_object_id;
+                    active.commit_msg = stored.commit_msg;
+                    active.acl = stored.acl;
+                    active.owner = stored.owner;
+                    active.individual_joined = stored.individual_joined;
+                    active.individual_shared = stored.individual_shared;
+                }
             }
-        } else if let Some(first) = self
-            .state
-            .note_summaries
-            .first()
-            .map(|s| s.object_id.clone())
-        {
-            self.state.open_note(&first);
-        } else {
-            self.state.clear_active_note();
+            PostPullActiveAction::ReloadActive => {
+                if let Some(id) = self.state.active_note.as_ref().map(|n| n.object_id.clone()) {
+                    self.state.open_note(&id);
+                }
+                self.sync_editor_inputs_to_active_note(cx);
+            }
+            PostPullActiveAction::RebindOrClear => {
+                if let Some(first) = self
+                    .state
+                    .note_summaries
+                    .first()
+                    .map(|s| s.object_id.clone())
+                {
+                    self.state.open_note(&first);
+                } else {
+                    self.state.clear_active_note();
+                }
+                self.sync_editor_inputs_to_active_note(cx);
+            }
         }
-        self.sync_editor_inputs_to_active_note(cx);
     }
 
     /// Decrypts `Salted__` attachments locally or downloads decrypted plaintext attachments
@@ -1191,11 +1213,72 @@ pub(crate) fn create_copied_version_note(
     Ok(new_id)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PostPullActiveAction {
+    KeepEditor { sync_meta_only: bool },
+    ReloadActive,
+    RebindOrClear,
+}
+
+fn stored_note_differs_from_active(state: &AppState, active: &Note, stored: &Note) -> bool {
+    if active.title != stored.title
+        || active.encrypt != stored.encrypt
+        || active.recycle != stored.recycle
+        || active.archive != stored.archive
+        || active.perm != stored.perm
+        || active.parent_id != stored.parent_id
+        || active.tags != stored.tags
+        || active.source_url != stored.source_url
+        || active.location != stored.location
+        || active.attachments != stored.attachments
+    {
+        return true;
+    }
+    if stored.encrypt {
+        return active.content != stored.content;
+    }
+    let stored_html = state
+        .blob_store
+        .get_note_content(&stored.object_id)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| stored.content.clone());
+    if !active.content.is_empty() || !stored.content.is_empty() {
+        active.content != stored_html
+    } else {
+        active.ver != stored.ver || active.mtime != stored.mtime
+    }
+}
+
+pub(crate) fn decide_post_pull_active_action(
+    state: &AppState,
+    is_composing: bool,
+) -> PostPullActiveAction {
+    let Some(active) = state.active_note.as_ref() else {
+        return PostPullActiveAction::RebindOrClear;
+    };
+    let Ok(stored) = state.note_store.get_note(&active.object_id) else {
+        return PostPullActiveAction::RebindOrClear;
+    };
+    if state.editor_dirty || is_composing {
+        return PostPullActiveAction::KeepEditor {
+            sync_meta_only: false,
+        };
+    }
+    if stored_note_differs_from_active(state, active, &stored) {
+        PostPullActiveAction::ReloadActive
+    } else {
+        PostPullActiveAction::KeepEditor {
+            sync_meta_only: true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::AppState;
-    use ds_types::models::{Note, OwnerInfo};
+    use ds_types::models::OwnerInfo;
 
     #[test]
     fn characterization_share_settings_commits_on_ok() {
@@ -1334,5 +1417,54 @@ mod tests {
         assert!(ds_core::crypto::is_salted_ciphertext(&copy.content));
         let decrypted = ds_core::crypto::decrypt_note_html(&copy.content, "pw123").unwrap();
         assert!(decrypted.contains("v1 encrypted body"));
+    }
+
+    #[test]
+    fn post_pull_action_keeps_unchanged_or_composing_note_and_reloads_remote_changes() {
+        let mut s = AppState::with_demo_store();
+        let id = s.create_new_note(false);
+        s.editor_title = "Original".to_owned();
+        s.editor_doc = crate::rich_model::RichDocument::from_html("<div>Hello world</div>");
+        s.save_active_note().unwrap();
+
+        assert_eq!(
+            decide_post_pull_active_action(&s, false),
+            PostPullActiveAction::KeepEditor {
+                sync_meta_only: true,
+            }
+        );
+
+        let mut remote = s.note_store.get_note(&id).unwrap();
+        remote.content = "<div>Updated remotely</div>".to_owned();
+        remote.ver = "2".to_owned();
+        s.note_store.save_note(&remote, false).unwrap();
+        let _ = s.blob_store.put_note_content(&id, remote.content.as_bytes());
+
+        assert_eq!(
+            decide_post_pull_active_action(&s, true),
+            PostPullActiveAction::KeepEditor {
+                sync_meta_only: false,
+            }
+        );
+
+        s.editor_dirty = true;
+        assert_eq!(
+            decide_post_pull_active_action(&s, false),
+            PostPullActiveAction::KeepEditor {
+                sync_meta_only: false,
+            }
+        );
+
+        s.editor_dirty = false;
+        assert_eq!(
+            decide_post_pull_active_action(&s, false),
+            PostPullActiveAction::ReloadActive
+        );
+
+        s.note_store.delete_note(&id, true, false).unwrap();
+        assert_eq!(
+            decide_post_pull_active_action(&s, false),
+            PostPullActiveAction::RebindOrClear
+        );
     }
 }

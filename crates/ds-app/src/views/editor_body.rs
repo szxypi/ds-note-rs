@@ -325,7 +325,10 @@ pub(crate) fn render_editor_header<T: 'static>(
                     .flex().items_center().gap_1().px_1().rounded(px(6.0))
                     .border_1().border_color(gpui::transparent_black())
                     .cursor_text().hover(|s| s.bg(theme.input_bg).border_color(theme.divider))
-                    .on_mouse_down(gpui::MouseButton::Left, move |_, w, cx| tag_focus.focus(w, cx))
+                    .on_mouse_down(gpui::MouseButton::Left, move |_, w, cx| {
+                        cx.stop_propagation();
+                        tag_focus.focus(w, cx);
+                    })
                     .child(svg_icon("icons/plus.svg", 14.0, theme.muted))
                     .child(div().flex_1().min_w_0().child(tag_input)),
             );

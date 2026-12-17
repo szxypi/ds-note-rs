@@ -216,6 +216,13 @@ impl DsNoteShell {
         action: SettingsAction,
         cx: &mut Context<Self>,
     ) {
+        if let SettingsAction::Ai(ai_action) = action {
+            self.handle_ai_action(ai_action, cx);
+            return;
+        }
+        if matches!(action, SettingsAction::SelectTab(crate::state::SettingsTab::Ai)) {
+            self.ai_refresh_key_status();
+        }
         if matches!(action, SettingsAction::ApplyCustomFontFamily) {
             self.apply_custom_font_from_input(cx);
             return;
@@ -308,6 +315,7 @@ impl DsNoteShell {
             return;
         }
 
+        let is_close = matches!(action, SettingsAction::Close);
         let is_tray = matches!(action, SettingsAction::ToggleCloseToTray);
         let is_locale = matches!(action, SettingsAction::SetLocale(_));
         let is_font = matches!(
@@ -337,6 +345,9 @@ impl DsNoteShell {
             self.theme = DsTheme::shared(new_mode);
             cx.set_global(DsTheme::from_mode(new_mode));
             self.editor_ui.block_list_state.remeasure();
+        }
+        if is_close {
+            self.ai_ui.clear_sensitive_inputs(cx);
         }
         if is_unlink {
             crate::views::note_popout::close_all_popouts(cx);
@@ -439,6 +450,7 @@ impl DsNoteShell {
                 cx,
             );
         });
+        self.ai_ui.sync_placeholders(loc, cx);
     }
 
     pub(crate) fn sync_custom_font_input(&mut self, cx: &mut Context<Self>) {

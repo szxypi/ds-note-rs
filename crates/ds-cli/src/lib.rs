@@ -2,9 +2,12 @@
 
 #![forbid(unsafe_code)]
 
+mod cmd_ai;
 mod cmd_io;
 mod cmd_note;
 mod cmd_org;
+mod mcp;
+mod mcp_tools;
 
 use ds_core::crypto::{is_encrypted_attachment_blob, is_salted_ciphertext};
 use ds_storage::{CredentialVault, FsBlobStore, SqliteNoteStore};
@@ -28,6 +31,8 @@ pub enum CliOutput {
     Json(Value),
     /// Raw text output (e.g. `note get --raw`, `export note` without `--out`).
     Raw(String),
+    /// Command already wrote directly to stdout (e.g. interactive stdio `mcp` server).
+    Silent,
 }
 
 /// Structured CLI error with deterministic exit code.
@@ -97,16 +102,26 @@ const VALUE_FLAGS: &[&str] = &[
     "to", "date-field", "format", "md", "md-file", "html", "html-file", "text", "source-url",
     "location", "add", "remove", "stack", "archive", "query-json", "category", "out", "done",
     "priority", "note", "due", "star", "comment", "add-subtask", "toggle-subtask",
-    "remove-subtask", "max-push",
+    "remove-subtask", "max-push", "id", "kind", "base-url", "model", "name", "api-key",
+    "api-key-env", "temperature", "max-tokens", "timeout-secs", "profile", "template", "system",
+    "description", "scope", "prompt", "action",
 ];
 
 const BOOL_FLAGS: &[&str] = &[
     "local-only", "compact", "help", "version", "include-archived", "include-subtags", "trash",
     "all-tags", "raw", "clear-tags", "clear-stack", "preset", "permanent", "inline", "starred",
-    "star", "include-todos", "force",
+    "star", "include-todos", "force", "activate", "apply", "prepend", "move-notebook", "save",
 ];
 
 impl Args {
+    pub(crate) fn from_parts(
+        pos: Vec<String>,
+        flags: BTreeMap<String, Vec<String>>,
+        bools: BTreeMap<String, bool>,
+    ) -> Self {
+        Self { pos, flags, bools }
+    }
+
     fn parse(raw: &[String]) -> Result<Self, CliError> {
         let mut parsed = Self::default();
         let mut i = 0usize;
@@ -270,6 +285,7 @@ pub(crate) struct CliCtx {
     pub vault: Arc<CredentialVault>,
     pub enqueue_sync: bool,
     pub stdin_override: Option<Vec<u8>>,
+    pub allow_stdin_dash: bool,
 }
 
 impl CliCtx {
@@ -286,6 +302,7 @@ impl CliCtx {
             vault,
             enqueue_sync: !local_only,
             stdin_override: stdin_override.map(ToOwned::to_owned),
+            allow_stdin_dash: true,
         })
     }
 
@@ -555,12 +572,14 @@ pub fn run_cli(raw_args: &[String], stdin_override: Option<&[u8]>) -> Result<(Cl
             | "export"
             | "import"
             | "sync"
+            | "mcp"
+            | "ai"
     ) {
         return Err(CliError::usage(format!("unknown command: {cmd}")));
     }
 
     let data_dir = data_dir_opt.map_or_else(resolve_data_dir, PathBuf::from);
-    let ctx = CliCtx::open(data_dir, local_only, stdin_override)?;
+    let mut ctx = CliCtx::open(data_dir, local_only, stdin_override)?;
 
     let out = match cmd {
         "status" => {
@@ -578,12 +597,29 @@ pub fn run_cli(raw_args: &[String], stdin_override: Option<&[u8]>) -> Result<(Cl
         "export" => cmd_io::handle_export(&ctx, &mut args)?,
         "import" => cmd_io::handle_import(&ctx, &mut args)?,
         "sync" => cmd_io::handle_sync(&ctx, &mut args)?,
+        "ai" => cmd_ai::handle_ai(&ctx, &mut args)?,
+        "mcp" => {
+            args.finish(1)?;
+            ctx.allow_stdin_dash = false;
+            if let Some(input) = ctx.stdin_override.take() {
+                let mut out_buf = Vec::new();
+                mcp::serve_stdio(&ctx, std::io::Cursor::new(input), &mut out_buf)?;
+                let text = String::from_utf8(out_buf)
+                    .map_err(|e| CliError::runtime(format!("MCP output UTF-8: {e}")))?;
+                CliOutput::Raw(text)
+            } else {
+                let stdin = std::io::stdin();
+                let stdout = std::io::stdout();
+                mcp::serve_stdio(&ctx, stdin.lock(), stdout.lock())?;
+                CliOutput::Silent
+            }
+        }
         _ => unreachable!(),
     };
     Ok((out, compact))
 }
 
-fn cmd_status(ctx: &CliCtx) -> Result<CliOutput, CliError> {
+pub(crate) fn cmd_status(ctx: &CliCtx) -> Result<CliOutput, CliError> {
     use ds_types::NoteStore as _;
     let notebooks = ctx.store.list_notebooks()?;
     let (notes_active, notes_trash, notes_encrypted_hidden) = ctx.store.note_status_counts()?;
@@ -639,6 +675,8 @@ COMMANDS:
   export       note|nsx
   import       nsx
   sync         status|run
+  mcp          Start stdio JSON-RPC 2.0 MCP server
+  ai           config|prompt|title|summarize|tag|todos|synthesize|smart-query|batch|run
 "
 }
 
@@ -746,6 +784,21 @@ fn cli_schema() -> Value {
                 "subcommands": {
                     "status": "sync status",
                     "run": "sync run [--force] [--max-push <n>]"
+                }
+            },
+            "mcp": "mcp",
+            "ai": {
+                "subcommands": {
+                    "config": "ai config show | set-provider --id <id> --kind <openai|anthropic|gemini|ollama> --base-url <url> --model <model> [--name <name>] [--api-key <key> | --api-key-env <VAR>] [--temperature <f32>] [--max-tokens <u32>] [--timeout-secs <u64>] [--activate] | set-local-only <true|false> | test [--profile <id>]",
+                    "prompt": "ai prompt list [--scope <selection|note|multi_note|any>] | add <id> --template <text> [--name <name>] [--system <text>] [--description <text>] [--scope <scope>] | delete <id>",
+                    "title": "ai title <note-id> [--apply]",
+                    "summarize": "ai summarize <note-id> [--prepend]",
+                    "tag": "ai tag <note-id> [--apply] [--move-notebook]",
+                    "todos": "ai todos <note-id> [--apply]",
+                    "synthesize": "ai synthesize --note <id> [--note <id>...] [--notebook <nb>] [--prompt <id-or-text>] [--title <t>] [--apply]",
+                    "smart-query": "ai smart-query <natural-language> [--title <t>] [--save]",
+                    "batch": "ai batch --action <title|summarize|tag|todos> [--notebook <nb>] [--tag <tag>] [--include-subtags] [--limit <n>] [--apply]",
+                    "run": "ai run <note-id> --prompt <id-or-text> [--apply]"
                 }
             }
         }

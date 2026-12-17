@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 chrono.workspace = true
+ds-ai.workspace = true
 ds-core.workspace = true
 ds-storage.workspace = true
 ds-sync.workspace = true

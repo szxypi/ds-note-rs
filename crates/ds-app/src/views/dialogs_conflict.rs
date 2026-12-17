@@ -1,25 +1,35 @@
 //! 3-way sync conflict resolution modal with plain-text line diff (`UI-12`).
 
-use crate::i18n_ui::{UiLocale, UiLocaleExt, tr};
+use crate::ai_state::{AiAction, AiTask, AiUiState};
+use crate::i18n_ui::{UiLocaleExt, tr};
+use crate::state::AppState;
 use crate::theme::DsTheme;
 use crate::views::dialogs::DialogAction;
+use crate::views::ai_modals::{AI_ICON, ai_button, caption, diff_counts, diff_view, emit, footer, notice};
 use crate::views::dialogs_extra::modal_shell;
 use crate::views::widgets::ui_button;
 use ds_sync::conflict::{DiffKind, diff_plain_lines};
 use ds_types::sync_types::{ConflictInfo, ConflictResolution};
 use gpui::{
-    Context, FontWeight, InteractiveElement, ParentElement, Stateful, StatefulInteractiveElement,
-    Styled, div, px,
+    Context, Div, FontWeight, InteractiveElement, ParentElement, Stateful,
+    StatefulInteractiveElement, Styled, div, px,
 };
 
 /// Renders the 3-way Conflict resolution card with plain-text line diff (`UI-12`).
 pub fn render_conflict_card<T: 'static>(
     info: &ConflictInfo,
-    locale: UiLocale,
+    state: &AppState,
+    ai: &AiUiState,
     theme: &DsTheme,
     cx: &mut Context<T>,
     on_action: impl Fn(&mut T, DialogAction, &mut Context<T>) + Clone + 'static,
 ) -> Stateful<gpui::Div> {
+    let locale = state.locale;
+    let ai_cb = {
+        let cb = on_action.clone();
+        move |this: &mut T, a: AiAction, cx: &mut Context<T>| cb(this, DialogAction::Ai(a), cx)
+    };
+    let ai_section = render_ai_merge_section(info, state, ai, theme, cx, &ai_cb);
     let (i1, i2, i3) = (info.clone(), info.clone(), info.clone());
     let lines = diff_plain_lines(&info.local_content, &info.server_content);
     let mut diff_rows = div()
@@ -126,6 +136,7 @@ pub fn render_conflict_card<T: 'static>(
             ),
     )
     .child(diff_rows)
+    .children(ai_section)
     .child(
         div()
             .flex()
@@ -146,4 +157,115 @@ pub fn render_conflict_card<T: 'static>(
                 move |this, _, _, cx| cb(this, DialogAction::ResolveConflict(i3.clone(), ConflictResolution::KeepMine), cx)
             }))),
     )
+}
+
+/// Renders the `#14` AI merge suggestion block, or `None` when AI is not configured.
+fn render_ai_merge_section<T: 'static, F>(
+    info: &ConflictInfo,
+    state: &AppState,
+    ai: &AiUiState,
+    theme: &DsTheme,
+    cx: &Context<T>,
+    cb: &F,
+) -> Option<Div>
+where
+    F: Fn(&mut T, AiAction, &mut Context<T>) + Clone + 'static,
+{
+    state.ai_readiness().ok()?;
+    let locale = state.locale;
+    let section = div().flex().flex_col().gap_2().pt_1().border_t_1().border_color(theme.divider);
+    if conflict_ai_blocked(info, state) {
+        return Some(section.child(notice(
+            "icons/lock.svg",
+            locale.pick(
+                "AI merge is unavailable for encrypted notes. Their content never leaves this device.",
+                "加密笔记不支持 AI 合并，其内容不会离开本机。",
+            ),
+            theme.warning,
+            theme.warning_soft,
+        )));
+    }
+    let start = ai_button("conf-ai-merge", Some(AI_ICON), locale.pick("AI Merge Suggestion", "AI 合并建议"), false, true, theme)
+        .on_click(emit(cx, cb, AiAction::ConflictMerge(info.clone())));
+    let task = &ai.session.conflict;
+    if ai.session.conflict_note_id.as_ref() != Some(&info.note_id) {
+        return Some(section.child(footer().child(start)));
+    }
+    Some(match task {
+        AiTask::Idle => section.child(footer().child(start)),
+        AiTask::Loading => section.child(notice(
+            "icons/sync.svg",
+            locale.pick("AI is merging both versions…", "AI 正在合并两个版本…"),
+            theme.primary,
+            theme.primary_soft,
+        )),
+        AiTask::Failed(msg) => section
+            .child(notice("icons/warning.svg", msg.clone(), theme.danger, theme.danger_soft))
+            .child(footer().child(
+                ai_button("conf-ai-retry", Some("icons/redo.svg"), locale.pick("Retry", "重试"), false, true, theme)
+                    .on_click(emit(cx, cb, AiAction::ConflictMerge(info.clone()))),
+            )),
+        AiTask::Ready(merge) => section
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(crate::views::widgets::svg_icon(AI_ICON, 14.0, theme.primary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child(merged_title(info, &merge.merged_title)),
+                    ),
+            )
+            .child(div().text_size(px(13.0)).text_color(theme.text_secondary).child(merge.summary.trim().to_owned()))
+            .child(diff_header(locale.pick("Merged vs Local", "合并结果 vs 本地"), &merge.diff_vs_local, theme))
+            .child(diff_view("conf-ai-diff-local", &merge.diff_vs_local, 160.0, theme))
+            .child(diff_header(locale.pick("Merged vs Server", "合并结果 vs 服务器"), &merge.diff_vs_server, theme))
+            .child(diff_view("conf-ai-diff-server", &merge.diff_vs_server, 160.0, theme))
+            .child(
+                footer()
+                    .child(
+                        ai_button("conf-ai-discard", None, locale.pick("Discard", "放弃"), false, true, theme)
+                            .on_click(emit(cx, cb, AiAction::DismissConflictMerge)),
+                    )
+                    .child(
+                        ai_button("conf-ai-apply", Some("icons/check.svg"), locale.pick("Apply Merged", "应用合并结果"), true, true, theme)
+                            .on_click(emit(cx, cb, AiAction::ApplyConflictMerge(info.clone()))),
+                    ),
+            ),
+    })
+}
+
+fn conflict_ai_blocked(info: &ConflictInfo, state: &AppState) -> bool {
+    if ds_ai::ensure_conflict_not_encrypted(info).is_err() {
+        return true;
+    }
+    let active = state.active_note.as_ref().filter(|n| n.object_id == info.note_id);
+    match active {
+        Some(note) => ds_ai::ensure_note_ai_allowed(note, &state.settings.ai).is_err(),
+        None => state
+            .note_store
+            .get_note(&info.note_id)
+            .is_ok_and(|n| ds_ai::ensure_note_ai_allowed(&n, &state.settings.ai).is_err()),
+    }
+}
+
+fn merged_title(info: &ConflictInfo, title: &str) -> String {
+    let t = title.trim();
+    if t.is_empty() { info.local_title.clone() } else { t.to_owned() }
+}
+
+fn diff_header(label: &'static str, lines: &[ds_ai::TextDiffLine], theme: &DsTheme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(caption(label, theme))
+        .child(diff_counts(lines, theme))
 }
