@@ -35,6 +35,10 @@ pub struct DialogUiState {
     pub share_target_is_group: bool,
     pub nsx_include_todos: bool,
     pub selected_version_id: Option<String>,
+    pub version_history_loading: bool,
+    pub version_history_error: Option<String>,
+    pub version_preview_loading: bool,
+    pub version_preview_error: Option<String>,
 }
 
 impl DialogUiState {
@@ -51,6 +55,10 @@ impl DialogUiState {
             share_target_is_group: false,
             nsx_include_todos: true,
             selected_version_id: None,
+            version_history_loading: false,
+            version_history_error: None,
+            version_preview_loading: false,
+            version_preview_error: None,
         }
     }
 
@@ -129,6 +137,7 @@ pub enum DialogAction {
     RemoveShareAcl(ObjectId, String, bool),
     SaveNoteInfo(ObjectId),
     OpenHistoryFromInfo(ObjectId),
+    RefreshVersions(ObjectId),
     SelectVersion(String),
     RestoreVersion(ObjectId, String),
     CopyVersionAsNew(ObjectId, String),

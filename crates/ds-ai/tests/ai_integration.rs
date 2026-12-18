@@ -913,3 +913,156 @@ fn prompts_diff_and_json_extractor_edge_cases() {
     assert_eq!(val["n"], 42);
     assert_eq!(val["msg"], "brace } inside string");
 }
+
+#[tokio::test]
+async fn rejects_empty_filtered_or_reasoning_exhausted_responses_and_flags_truncation() {
+    let server = spawn_mock_server(|req| {
+        let body: Value = serde_json::from_str(&req.body).expect("json body");
+        let user_text = body["messages"]
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|m| m["content"].as_str())
+            .or_else(|| body["contents"][0]["parts"][0]["text"].as_str())
+            .unwrap_or_default();
+
+        match req.path.as_str() {
+            "/v1/chat/completions" if user_text.contains("case:content_filter") => (
+                200,
+                json!({
+                    "model": "gpt-4o-mini",
+                    "choices": [{"finish_reason": "content_filter", "message": {"role": "assistant", "content": ""}}]
+                })
+                .to_string(),
+            ),
+            "/v1/chat/completions" if user_text.contains("case:reasoning_exhausted") => (
+                200,
+                json!({
+                    "model": "deepseek-reasoner",
+                    "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": null, "reasoning_content": "thinking..."}}]
+                })
+                .to_string(),
+            ),
+            "/v1/chat/completions" if user_text.contains("case:empty_fence") => (
+                200,
+                json!({
+                    "model": "gpt-4o-mini",
+                    "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "```markdown\n   \n```"}}]
+                })
+                .to_string(),
+            ),
+            "/v1/chat/completions" => (
+                200,
+                json!({
+                    "model": "gpt-4o-mini",
+                    "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "Partial rewritten text"}}]
+                })
+                .to_string(),
+            ),
+            "/api/chat" => (
+                200,
+                json!({
+                    "model": "qwen3:8b",
+                    "done_reason": "length",
+                    "message": {"role": "assistant", "content": "   ", "thinking": "long chain"}
+                })
+                .to_string(),
+            ),
+            "/v1beta/models/gemini-2.5-flash:generateContent" if user_text.contains("case:thought_only") => (
+                200,
+                json!({
+                    "modelVersion": "gemini-2.5-flash",
+                    "candidates": [{
+                        "finishReason": "MAX_TOKENS",
+                        "content": {"parts": [{"thought": true, "text": "internal thought"}]}
+                    }]
+                })
+                .to_string(),
+            ),
+            "/v1beta/models/gemini-2.5-flash:generateContent" => (
+                200,
+                json!({
+                    "modelVersion": "gemini-2.5-flash",
+                    "candidates": [{
+                        "finishReason": "STOP",
+                        "content": {"parts": [
+                            {"thought": true, "text": "hidden reasoning"},
+                            {"text": "Visible answer"}
+                        ]}
+                    }]
+                })
+                .to_string(),
+            ),
+            other => (404, json!({"error": other}).to_string()),
+        }
+    })
+    .await;
+
+    let oa = AiClient::new(openai_profile(&server.base_url), None, true).expect("oa");
+    let err = rewrite_text(&oa, "case:content_filter", "original text", None)
+        .await
+        .expect_err("content_filter empty must fail");
+    assert!(matches!(err, AiError::ProviderResponse(_)));
+    assert!(err.to_string().contains("content_filter"));
+
+    let err = rewrite_text(&oa, "case:reasoning_exhausted", "original text", None)
+        .await
+        .expect_err("null content with reasoning must fail");
+    assert!(matches!(err, AiError::ProviderResponse(_)));
+    assert!(err.to_string().contains("length"));
+
+    let err = rewrite_text(&oa, "case:empty_fence", "original text", None)
+        .await
+        .expect_err("empty markdown fence must fail");
+    assert!(matches!(err, AiError::ProviderResponse(_)));
+
+    let ok_trunc = rewrite_text(&oa, "case:truncated_ok", "original text", None)
+        .await
+        .expect("non-empty truncated reply should succeed with flag");
+    assert_eq!(ok_trunc.proposed, "Partial rewritten text");
+    assert!(ok_trunc.truncated);
+    assert_eq!(ok_trunc.finish_reason.as_deref(), Some("length"));
+
+    let mut ollama_prof = AiProviderProfile::default_ollama();
+    ollama_prof.base_url = server.base_url.clone();
+    let ollama = AiClient::new(ollama_prof, None, true).expect("ollama");
+    let err = ollama
+        .chat(&ChatRequest {
+            messages: vec![ChatMessage::user("hi")],
+            ..ChatRequest::default()
+        })
+        .await
+        .expect_err("ollama empty content must fail");
+    assert!(matches!(err, AiError::ProviderResponse(_)));
+    assert!(err.to_string().contains("reasoning"));
+
+    let gem_prof = AiProviderProfile {
+        id: "gem-t".to_owned(),
+        name: "Gemini".to_owned(),
+        kind: AiProviderKind::Gemini,
+        base_url: server.base_url.clone(),
+        model: "gemini-2.5-flash".to_owned(),
+        temperature: None,
+        max_tokens: None,
+        timeout_secs: 15,
+    };
+    let gem = AiClient::new(gem_prof, Some("gem-key".to_owned()), true).expect("gem");
+    let err = gem
+        .chat(&ChatRequest {
+            messages: vec![ChatMessage::user("case:thought_only")],
+            ..ChatRequest::default()
+        })
+        .await
+        .expect_err("thought-only gemini response must fail");
+    assert!(matches!(err, AiError::ProviderResponse(_)));
+    assert!(err.to_string().contains("MAX_TOKENS"));
+
+    let vis = gem
+        .chat(&ChatRequest {
+            messages: vec![ChatMessage::user("case:thought_plus_text")],
+            ..ChatRequest::default()
+        })
+        .await
+        .expect("visible gemini reply");
+    assert_eq!(vis.content, "Visible answer");
+    assert!(!vis.truncated);
+}

@@ -209,6 +209,10 @@ impl DsNoteShell {
             self.show_toast(AiBlock::Stale.message(loc), true, cx);
             return;
         }
+        if job.result.proposed.trim().is_empty() {
+            self.show_toast(AiBlock::EmptyOutput.message(loc), true, cx);
+            return;
+        }
         match &job.target {
             RewriteTarget::Markdown { range } => {
                 let current = self.editor_ui.md_input.read(cx).text.clone();

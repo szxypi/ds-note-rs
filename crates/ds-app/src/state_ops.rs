@@ -9,6 +9,8 @@ use ds_types::models::{Note, OwnerInfo, PermissionLevel, Shortcut};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+pub(crate) const DEFAULT_EDIT_COMMIT_MSG: &str = r#"{"device":"DS Note RS","listable":true}"#;
+
 impl AppState {
     /// Opens `note_id` into the editor pane (flushing any dirty edits first).
     pub fn open_note(&mut self, note_id: &ObjectId) {
@@ -299,6 +301,7 @@ impl AppState {
         note.title = title.clone();
         self.editor_title = title;
         note.mtime = chrono::Utc::now().timestamp();
+        note.commit_msg = Some(DEFAULT_EDIT_COMMIT_MSG.to_owned());
 
         let html = self.editor_doc.to_html();
         if note.encrypt {
@@ -401,6 +404,23 @@ impl AppState {
             if let Some(v) = self.version_cache.remove(old_id) {
                 self.version_cache.insert(new_id.clone(), v);
                 changed = true;
+            }
+            if let Some(v) = self.local_version_cache.remove(old_id) {
+                self.local_version_cache.insert(new_id.clone(), v);
+                changed = true;
+            }
+            let matching_ver_keys: Vec<(ObjectId, String)> = self
+                .version_content_cache
+                .keys()
+                .filter(|(nid, _)| nid == old_id)
+                .cloned()
+                .collect();
+            for key in matching_ver_keys {
+                if let Some(v) = self.version_content_cache.remove(&key) {
+                    self.version_content_cache
+                        .insert((new_id.clone(), key.1), v);
+                    changed = true;
+                }
             }
             if let Some(v) = self.share_cache.remove(old_id) {
                 self.share_cache.insert(new_id.clone(), v);

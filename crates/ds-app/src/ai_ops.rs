@@ -32,6 +32,7 @@ pub enum AiBlock {
     ReadOnly,
     Excluded(String),
     Stale,
+    EmptyOutput,
 }
 
 impl AiBlock {
@@ -46,6 +47,7 @@ impl AiBlock {
             Self::ReadOnly => locale.pick("This note is read-only or locked.", "此笔记为只读或已锁定。").to_owned(),
             Self::Excluded(why) => format!("{} ({why})", locale.pick("Excluded from AI by privacy settings", "已按隐私设置排除 AI 处理")),
             Self::Stale => locale.pick("The note changed since the AI request. Run it again.", "笔记已在 AI 请求后变更，请重新生成。").to_owned(),
+            Self::EmptyOutput => locale.pick("AI returned empty content; original note was kept.", "AI 返回内容为空，已保留原笔记内容。").to_owned(),
         }
     }
 }
@@ -73,6 +75,9 @@ pub fn apply_rewrite_markdown(
     mode: AiApplyMode,
 ) -> (String, Range<usize>) {
     let text = proposed.trim_end_matches(['\n', '\r']);
+    if text.trim().is_empty() {
+        return (md.to_owned(), 0..0);
+    }
     let range = range.map(|r| clamp_byte_range(md, r)).filter(|r| !r.is_empty());
     match (range, mode) {
         (Some(r), AiApplyMode::Replace) => {
@@ -112,6 +117,25 @@ fn empty_paragraph() -> Arc<RichBlock> {
 
 fn runs_have_text(runs: &[InlineRun]) -> bool {
     runs.iter().any(|r| !r.text.trim().is_empty())
+}
+
+/// Returns `true` when at least one block contains meaningful (non-whitespace) content.
+#[must_use]
+pub(crate) fn rich_blocks_have_content(blocks: &[Arc<RichBlock>]) -> bool {
+    blocks.iter().any(|block| match block.as_ref() {
+        RichBlock::Paragraph { runs, .. }
+        | RichBlock::Heading { runs, .. }
+        | RichBlock::BulletItem { runs, .. }
+        | RichBlock::OrderedItem { runs, .. } => runs_have_text(runs),
+        RichBlock::ChecklistItem { text, .. } | RichBlock::Blockquote { text } => {
+            !text.trim().is_empty()
+        }
+        RichBlock::CodeBlock { code, .. } => !code.trim().is_empty(),
+        RichBlock::Table { rows, .. } => {
+            rows.iter().any(|row| row.iter().any(|cell| !cell.trim().is_empty()))
+        }
+        RichBlock::HorizontalRule | RichBlock::InlineImage { .. } => true,
+    })
 }
 
 impl AppState {
@@ -171,9 +195,13 @@ impl AppState {
 
     /// Writes an accepted rewrite into the RichText document as one undo step; returns the focus block.
     pub fn ai_apply_rewrite_rich(&mut self, target: &RewriteTarget, proposed: &str, mode: AiApplyMode) -> Option<usize> {
-        if self.ai_note_guard(true).is_err() { return None; }
+        if self.ai_note_guard(true).is_err() || proposed.trim().is_empty() {
+            return None;
+        }
         let parsed = markdown_to_rich_doc(proposed.trim_end()).blocks;
-        if parsed.is_empty() { return None; }
+        if parsed.is_empty() || !rich_blocks_have_content(&parsed) {
+            return None;
+        }
         let (old_title, old_blocks) = (self.editor_title.clone(), self.editor_doc.blocks.clone());
         let len = old_blocks.len();
         let focus = match (target, mode) {
@@ -197,6 +225,7 @@ impl AppState {
         self.editor_undo.push_replace_all(old_title.clone(), old_blocks, old_title, new_blocks);
         self.mark_editor_dirty();
         self.editor_markdown = rich_doc_to_markdown(&self.editor_doc);
+        self.editor_markdown_ahead = false;
         Some(focus.min(self.editor_doc.blocks.len() - 1))
     }
 
@@ -414,15 +443,23 @@ impl AppState {
         if ds_ai::ensure_conflict_not_encrypted(info).is_err() {
             return Err(AiBlock::Encrypted);
         }
+        if merge.merged_markdown.trim().is_empty() || merge.merged_html.trim().is_empty() {
+            return Err(AiBlock::EmptyOutput);
+        }
+        let merged_doc = RichDocument::from_html(&merge.merged_html);
+        if !rich_blocks_have_content(&merged_doc.blocks) {
+            return Err(AiBlock::EmptyOutput);
+        }
         if self.active_note.as_ref().is_some_and(|a| a.object_id == info.note_id) {
             self.editor_dirty = false;
         }
         let title = merge.merged_title.trim();
         note.title = if title.is_empty() { info.local_title.clone() } else { title.to_owned() };
         note.content = merge.merged_html.clone();
-        note.brief = RichDocument::from_html(&note.content).plain_brief(ds_core::html_plain::BRIEF_MAX_CHARS);
+        note.brief = merged_doc.plain_brief(ds_core::html_plain::BRIEF_MAX_CHARS);
         note.ver = info.server_ver.clone();
         note.mtime = chrono::Utc::now().timestamp();
+        note.commit_msg = Some(crate::state_ops::DEFAULT_EDIT_COMMIT_MSG.to_owned());
         let _ = self.blob_store.put_note_content(&note.object_id, note.content.as_bytes());
         self.clear_pending_sync_for_note(&info.note_id);
         let _ = self.note_store.save_note(&note, true);

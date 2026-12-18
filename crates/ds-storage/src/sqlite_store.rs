@@ -11,15 +11,18 @@ use crate::search_index::NoteSearchIndex;
 use crate::sqlite_batch::{BatchBlobEffects, apply_blob_cleanup, sync_note_content_blob};
 use crate::sqlite_mappers::{fetch_tags_map_for_notes, row_to_note_summary_with_tags};
 use crate::sqlite_mutations::{enqueue_in_tx, note_sync_action};
-use crate::sqlite_note_ops::{UpsertNoteOutcome, upsert_note_and_fts_in_tx};
+use crate::sqlite_note_ops::{
+    UpsertNoteOutcome, get_local_version_in_conn, list_local_versions_in_conn,
+    snapshot_previous_note_in_tx, upsert_note_and_fts_in_tx,
+};
 use crate::sqlite_search::{
     execute_search_sql, has_any_files_fts, load_search_attachment_flag, order_clause,
     parse_smart_query,
 };
 use crate::sync_queue;
 use ds_types::{
-    BlobStore, Note, NoteSortBy, NoteStore, NoteSummary, Notebook, ObjectId, SearchQuery, Shortcut,
-    SmartNotebook, SortDirection, StorageError, SyncQueueItem,
+    BlobStore, LocalNoteVersion, Note, NoteSortBy, NoteStore, NoteSummary, Notebook, ObjectId,
+    SearchQuery, Shortcut, SmartNotebook, SortDirection, StorageError, SyncQueueItem,
 };
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
@@ -452,6 +455,7 @@ impl SqliteNoteStore {
         let mut conn = self.lock_conn()?;
         let capture = self.has_live_search_index();
         let tx = conn.transaction().map_err(db_err)?;
+        snapshot_previous_note_in_tx(&tx, note)?;
         let outcome = upsert_note_and_fts_in_tx(&tx, note, capture)?;
         let action = note_sync_action(note, outcome.existed);
         let mut payload = serde_json::json!({
@@ -613,6 +617,31 @@ impl SqliteNoteStore {
     /// Returns [`StorageError::NotFound`] if the task does not exist, or [`StorageError::Database`].
     pub fn delete_todo(&self, todo_id: &ObjectId, enqueue_sync: bool) -> Result<(), StorageError> {
         <Self as NoteStore>::delete_todo(self, todo_id, enqueue_sync)
+    }
+
+    /// Lists up to `limit` locally captured pre-edit snapshots for `note_id`, newest first.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Database`] if querying fails.
+    pub fn list_local_note_versions(
+        &self,
+        note_id: &ObjectId,
+        limit: usize,
+    ) -> Result<Vec<LocalNoteVersion>, StorageError> {
+        let conn = self.lock_conn()?;
+        list_local_versions_in_conn(&conn, note_id, limit)
+    }
+
+    /// Loads a single locally captured pre-edit snapshot by row ID.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Database`] if querying fails.
+    pub fn get_local_note_version(
+        &self,
+        version_id: i64,
+    ) -> Result<Option<LocalNoteVersion>, StorageError> {
+        let conn = self.lock_conn()?;
+        get_local_version_in_conn(&conn, version_id)
     }
 
     /// Indexes extracted attachment text into `files_fts` for full-text attachment search.

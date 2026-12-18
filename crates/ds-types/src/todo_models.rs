@@ -153,19 +153,63 @@ pub enum SortDirection {
 /// Historical snapshot metadata for a note (`SYNO.NoteStation.Note.Version`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteVersion {
-    /// Version entry ID.
+    /// Version entry ID (DSM may return either an integer row ID or string).
+    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_string_or_number")]
     pub id: String,
     /// Author username.
+    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_string_or_number")]
     pub author: String,
-    /// Version string/number.
+    /// Version hash/identifier used by `get` (`ver`) and `restore`.
+    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_string_or_number")]
     pub version: String,
-    /// Snapshot timestamp.
+    /// Snapshot timestamp (Unix epoch seconds).
+    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_i64_flexible")]
     pub mtime: i64,
     /// Optional commit message (deserializes from string, JSON object, or null).
     #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_opt_string_or_json")]
     pub commit_msg: Option<String>,
     /// Previous version identifier.
+    #[serde(default, deserialize_with = "crate::serde_helpers::deserialize_opt_string_or_number")]
     pub last_version: Option<String>,
+}
+
+/// Locally persisted pre-edit snapshot of a note stored in SQLite (`note_local_version`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalNoteVersion {
+    /// Auto-increment SQLite snapshot ID.
+    pub id: i64,
+    /// Owning note object ID (remapped automatically when local IDs are assigned remote IDs).
+    pub note_object_id: crate::id::ObjectId,
+    /// Note title at the time of snapshot.
+    pub title: String,
+    /// Raw note body HTML (or CryptoJS `U2FsdGVkX1...` ciphertext if `encrypt == true`).
+    pub content: String,
+    /// Plain-text preview snippet (empty for encrypted notes).
+    pub brief: String,
+    /// Author display name at the time of snapshot.
+    pub author: String,
+    /// Client device label that created/owned the snapshot.
+    pub device: String,
+    /// Snapshot modified timestamp (Unix epoch seconds).
+    pub mtime: i64,
+    /// Whether `content` is AES-256-CBC encrypted ciphertext.
+    pub encrypt: bool,
+}
+
+impl std::fmt::Debug for LocalNoteVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalNoteVersion")
+            .field("id", &self.id)
+            .field("note_object_id", &self.note_object_id)
+            .field("title", &self.title)
+            .field("content", &format!("<{} bytes>", self.content.len()))
+            .field("brief", &self.brief)
+            .field("author", &self.author)
+            .field("device", &self.device)
+            .field("mtime", &self.mtime)
+            .field("encrypt", &self.encrypt)
+            .finish()
+    }
 }
 
 const fn default_sidebar_width() -> f32 {

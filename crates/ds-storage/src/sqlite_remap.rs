@@ -39,6 +39,7 @@ pub(crate) fn remap_all_tables_in_tx(
          WHERE rowid = (SELECT id FROM file WHERE file_id = ?2)",
         "UPDATE files_fts SET parent_id = ?2
          WHERE rowid IN (SELECT id FROM file WHERE parent_id = ?2)",
+        "UPDATE note_local_version SET note_object_id = ?2 WHERE note_object_id = ?1",
     ];
     for (idx, sql) in updates.iter().enumerate() {
         let count = tx

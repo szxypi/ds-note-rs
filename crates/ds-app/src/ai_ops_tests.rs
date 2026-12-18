@@ -231,6 +231,91 @@ fn synth_note_creation_and_ai_settings_keep_api_keys_out_of_settings_json() {
     assert!(!json.contains("sk-secret-value-123456"));
     assert_eq!(s.settings.ai.active_profile_id.as_deref(), Some("oa"));
 
-    let rewrite = AiRewriteResult { original: "a".into(), proposed: "b".into(), diff: vec![], summary: TextDiffSummary::default() };
+    let rewrite = AiRewriteResult {
+        original: "a".into(),
+        proposed: "b".into(),
+        diff: vec![],
+        summary: TextDiffSummary::default(),
+        truncated: false,
+        finish_reason: None,
+    };
     assert_eq!(rewrite.proposed, "b");
+}
+
+#[test]
+fn empty_ai_proposals_never_blank_notes_or_conflicts() {
+    let mut s = ai_ready_state();
+    s.create_new_note(false);
+    set_doc(&mut s, "# 1. 账号\n\n| 说明 | 账号 | 密码 |\n| --- | --- | --- |\n| 窗口 | 33000011 | pw |\n\n保留段落");
+    let before = s.editor_doc.blocks.clone();
+
+    for empty in ["", "   \n\n  ", "\t\r\n"] {
+        assert_eq!(
+            s.ai_apply_rewrite_rich(&RewriteTarget::RichWhole, empty, AiApplyMode::Replace),
+            None
+        );
+        assert_eq!(s.editor_doc.blocks, before);
+        assert_eq!(
+            apply_rewrite_markdown("原 Markdown 内容", None, empty, AiApplyMode::Replace),
+            ("原 Markdown 内容".to_owned(), 0..0)
+        );
+    }
+    assert_eq!(
+        s.ai_apply_rewrite_rich(&RewriteTarget::RichWhole, "```markdown\n```", AiApplyMode::Replace),
+        None
+    );
+    assert_eq!(s.editor_doc.blocks, before);
+
+    let nid = s.active_note.as_ref().unwrap().object_id.clone();
+    let info = ConflictInfo {
+        note_id: nid.clone(),
+        local_title: "Local".into(),
+        local_content: "<div>keep local</div>".into(),
+        local_mtime: 1,
+        server_title: "Server".into(),
+        server_content: "<div>keep server</div>".into(),
+        server_mtime: 2,
+        server_ver: "v9".into(),
+    };
+    let empty_merge = AiConflictMerge {
+        merged_title: "Merged".into(),
+        merged_markdown: "   ".into(),
+        merged_html: "<div>   </div>".into(),
+        summary: String::new(),
+        diff_vs_local: vec![],
+        diff_vs_server: vec![],
+    };
+    assert_eq!(s.ai_apply_conflict_merge(&info, &empty_merge), Err(AiBlock::EmptyOutput));
+    assert_eq!(s.editor_doc.blocks, before);
+}
+
+#[test]
+fn complex_multi_table_note_round_trips_through_ai_rewrite_and_single_undo() {
+    let mut s = ai_ready_state();
+    s.create_new_note(false);
+    let mut md = String::from("# 1. 账号\n\n| 说明 | 账号 | 密码 | 昵称 | 手机号 |\n| --- | --- | --- | --- | --- |\n");
+    for i in 0..40 {
+        md.push_str(&format!("| 部门{i} | 3300{i:04} | x4%2T4G9#x | 用户{i} | 1380000{i:04} |\n"));
+    }
+    md.push_str("\n## 2. 监管部门\n\n| 单位 | 编号 | 备注 |\n| --- | --- | --- |\n");
+    for i in 0..40 {
+        md.push_str(&format!("| 单位{i} | J330{i:04} | 测试备注 |\n"));
+    }
+    for i in 0..80 {
+        md.push_str(&format!("\n\n说明行 {i}"));
+    }
+
+    set_doc(&mut s, &md);
+    assert!(s.editor_doc.blocks.len() > 80);
+    let original_blocks = s.editor_doc.blocks.clone();
+    let exported = rich_doc_to_markdown(&s.editor_doc);
+    let updated_md = exported.replace("测试备注", "已核对");
+
+    let focus = s.ai_apply_rewrite_rich(&RewriteTarget::RichWhole, &updated_md, AiApplyMode::Replace);
+    assert_eq!(focus, Some(0));
+    assert!(!s.editor_markdown_ahead);
+    assert!(s.editor_doc.blocks.len() > 80);
+    assert!(s.editor_doc.plain_text().contains("已核对"));
+    assert!(s.editor_undo());
+    assert_eq!(s.editor_doc.blocks, original_blocks);
 }

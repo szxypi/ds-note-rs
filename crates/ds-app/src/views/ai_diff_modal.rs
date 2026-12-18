@@ -5,7 +5,8 @@ use crate::i18n_ui::UiLocaleExt;
 use crate::state::AppState;
 use crate::theme::DsTheme;
 use crate::views::ai_modals::{
-    AI_ICON, ai_button, ai_chip, caption, diff_counts, diff_view, emit, footer, task_status,
+    AI_ICON, ai_button, ai_chip, caption, diff_counts, diff_view, emit, footer, notice,
+    task_status,
 };
 use ds_types::AiPromptScope;
 use gpui::prelude::FluentBuilder;
@@ -72,7 +73,23 @@ where
 
     if let AiTask::Ready(job) = &session.rewrite {
         let diff = &job.result.diff;
+        let empty_proposal = job.result.proposed.trim().is_empty();
+        let can_apply = ready && !empty_proposal;
         let unchanged = job.result.original.trim() == job.result.proposed.trim();
+        let orig_chars = job.result.original.chars().filter(|c| !c.is_whitespace()).count();
+        let prop_chars = job.result.proposed.chars().filter(|c| !c.is_whitespace()).count();
+        let is_whole_note = matches!(
+            job.target,
+            crate::ai_state::RewriteTarget::RichWhole
+                | crate::ai_state::RewriteTarget::Markdown { range: None }
+        );
+        let is_shorten = session.selected_prompt_id.as_deref() == Some("shorten");
+        let drastic_shrink = !empty_proposal
+            && is_whole_note
+            && !is_shorten
+            && orig_chars >= 200
+            && prop_chars.saturating_mul(5) < orig_chars;
+
         body = body
             .child(div().h(px(1.0)).bg(theme.divider))
             .child(
@@ -93,7 +110,40 @@ where
                     )
                     .child(diff_counts(diff, theme)),
             )
-            .child(diff_view("ai-rw-diff", diff, 300.0, theme))
+            .when(empty_proposal, |el| {
+                el.child(notice(
+                    "icons/warning.svg",
+                    locale.pick(
+                        "AI returned empty content and cannot be applied.",
+                        "AI 返回内容为空，无法应用。",
+                    ),
+                    theme.danger,
+                    theme.danger_soft,
+                ))
+            })
+            .when(!empty_proposal && job.result.truncated, |el| {
+                el.child(notice(
+                    "icons/warning.svg",
+                    locale.pick(
+                        "Output was truncated by the model's token limit. Clear or increase Max Tokens in Settings > AI, or use Insert Below.",
+                        "输出受模型 Max Tokens 上限截断。请在 设置 > AI 中留空或调大 Max Tokens，或改用“插入到下方”。",
+                    ),
+                    theme.warning,
+                    theme.warning_soft,
+                ))
+            })
+            .when(!job.result.truncated && drastic_shrink, |el| {
+                el.child(notice(
+                    "icons/warning.svg",
+                    locale.pick(
+                        "AI output is much shorter than the original note (<20%). Review carefully before replacing.",
+                        "AI 输出比原文大幅缩短（不足 20%），请仔细核对后再替换。",
+                    ),
+                    theme.warning,
+                    theme.warning_soft,
+                ))
+            })
+            .child(diff_view("ai-rw-diff", diff, 300.0, locale, theme))
             .when(unchanged, |el| {
                 el.child(
                     div()
@@ -114,10 +164,10 @@ where
                             Some("icons/plus.svg"),
                             locale.pick("Insert Below", "插入到下方"),
                             false,
-                            ready,
+                            can_apply,
                             theme,
                         )
-                        .when(ready, |el| {
+                        .when(can_apply, |el| {
                             el.on_click(emit(cx, cb, AiAction::ApplyRewrite(AiApplyMode::InsertBelow)))
                         }),
                     )
@@ -127,10 +177,10 @@ where
                             Some("icons/check.svg"),
                             locale.pick("Accept", "接受替换"),
                             true,
-                            ready,
+                            can_apply,
                             theme,
                         )
-                        .when(ready, |el| {
+                        .when(can_apply, |el| {
                             el.on_click(emit(cx, cb, AiAction::ApplyRewrite(AiApplyMode::Replace)))
                         }),
                     ),

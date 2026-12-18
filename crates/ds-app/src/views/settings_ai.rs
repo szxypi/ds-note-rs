@@ -271,6 +271,7 @@ where
         .child(field(locale.pick("Name", "名称"), &ai.profile_name_input, theme))
         .child(field(locale.pick("Base URL", "服务地址"), &ai.profile_url_input, theme))
         .child(field(locale.pick("Model", "模型"), &ai.profile_model_input, theme))
+        .child(field(locale.pick("Max tokens (optional)", "最大输出 Token（可选）"), &ai.profile_max_tokens_input, theme))
         .child(field(locale.pick("API key", "API Key"), &ai.api_key_input, theme))
         .child(div().text_size(px(12.0)).text_color(theme.muted).child(locale.pick(
             "Stored only in the OS credential vault. Leave blank to keep the current key.",

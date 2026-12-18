@@ -245,6 +245,8 @@ impl AppState {
         self.image_cache_sizes.clear();
         self.image_cache_bytes = 0;
         self.version_cache.clear();
+        self.local_version_cache.clear();
+        self.version_content_cache.clear();
         self.share_cache.clear();
         self.pending_tls_pin = None;
         self.pending_tls_mismatch = None;

@@ -10,7 +10,7 @@ use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Default per-request HTTP timeout in seconds for AI provider calls.
-pub const DEFAULT_AI_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_AI_TIMEOUT_SECS: u64 = 120;
 
 /// Minimum allowed HTTP timeout in seconds.
 pub const MIN_AI_TIMEOUT_SECS: u64 = 5;
@@ -217,7 +217,7 @@ impl AiProviderProfile {
             base_url: kind.default_base_url().to_owned(),
             model: kind.default_model().to_owned(),
             temperature: Some(0.3),
-            max_tokens: Some(2048),
+            max_tokens: None,
             timeout_secs: DEFAULT_AI_TIMEOUT_SECS,
         }
     }

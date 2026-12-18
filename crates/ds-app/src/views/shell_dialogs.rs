@@ -285,8 +285,14 @@ impl DsNoteShell {
                 self.state.active_modal = Some(ActiveModal::VersionHistory(nid.clone()));
                 self.fetch_note_versions(nid, cx);
             }
+            DialogAction::RefreshVersions(nid) => {
+                self.fetch_note_versions(nid, cx);
+            }
             DialogAction::SelectVersion(vid) => {
-                self.dialog_ui.selected_version_id = Some(vid);
+                self.dialog_ui.selected_version_id = Some(vid.clone());
+                if let Some(ActiveModal::VersionHistory(nid)) = self.state.active_modal.clone() {
+                    self.fetch_version_preview(nid, vid, cx);
+                }
             }
             DialogAction::RestoreVersion(nid, ver_id) => {
                 self.restore_note_version(nid, ver_id, false, cx);

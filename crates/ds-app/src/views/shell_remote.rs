@@ -112,9 +112,139 @@ async fn run_batched_recovery_sync<S: NoteStore, B: BlobStore>(
 }
 
 impl DsNoteShell {
-    /// Fetches note versions via `SYNO.NoteStation.Note.Version` (`UI-14`).
+    /// Fetches local snapshots from SQLite and (when online & synced) server revisions
+    /// via `SYNO.NoteStation.Note.Version` (`UI-14`).
     pub fn fetch_note_versions(&mut self, note_id: ObjectId, cx: &mut Context<Self>) {
+        let local_snaps = self
+            .state
+            .sqlite_store
+            .as_ref()
+            .and_then(|s| s.list_local_note_versions(&note_id, 30).ok())
+            .unwrap_or_default();
+        let first_local_key = local_snaps.first().map(|s| format!("local:{}", s.id));
+        if local_snaps.is_empty() {
+            self.state.local_version_cache.remove(&note_id);
+        } else {
+            crate::state_nav::insert_bounded_aux(
+                &mut self.state.local_version_cache,
+                note_id.clone(),
+                local_snaps,
+            );
+        }
+
+        self.dialog_ui.selected_version_id = None;
+        self.dialog_ui.version_history_error = None;
+        self.dialog_ui.version_preview_error = None;
+        self.dialog_ui.version_preview_loading = false;
+
+        let note_opt = self.state.note_store.get_note(&note_id).ok();
+        let is_synced_remote = note_opt
+            .as_ref()
+            .is_some_and(|n| n.remote_object_id.is_some() || !n.object_id.is_local());
+        let client = if is_synced_remote && !self.state.offline_demo_mode {
+            self.ensure_sync_client()
+        } else {
+            None
+        };
+        let Some(client) = client else {
+            self.dialog_ui.version_history_loading = false;
+            self.dialog_ui.selected_version_id = first_local_key;
+            cx.notify();
+            return;
+        };
+
+        let remote_id = note_opt
+            .and_then(|n| n.remote_object_id)
+            .unwrap_or_else(|| note_id.clone());
+        self.dialog_ui.version_history_loading = true;
+        cx.notify();
+
+        let rt = self.state.tokio_rt.clone();
+        let bg = cx.background_executor().spawn(async move {
+            rt.block_on(async move {
+                NoteApi
+                    .version_list(&client, remote_id.as_str(), 50)
+                    .await
+                    .map(|r| r.versions)
+                    .map_err(|e| e.to_string())
+            })
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let res = bg.await;
+            let _ = this.update(cx, |shell, cx| {
+                if !matches!(
+                    shell.state.active_modal,
+                    Some(ActiveModal::VersionHistory(ref open_id)) if open_id == &note_id
+                ) {
+                    return;
+                }
+                shell.dialog_ui.version_history_loading = false;
+                match res {
+                    Ok(versions) => {
+                        shell.dialog_ui.version_history_error = None;
+                        let first_remote_key = versions.first().map(|v| {
+                            if v.version.trim().is_empty() {
+                                v.id.clone()
+                            } else {
+                                v.version.clone()
+                            }
+                        });
+                        crate::state_nav::insert_bounded_aux(
+                            &mut shell.state.version_cache,
+                            note_id.clone(),
+                            versions,
+                        );
+                        if let Some(key) = first_remote_key {
+                            shell.dialog_ui.selected_version_id = Some(key.clone());
+                            shell.fetch_version_preview(note_id, key, cx);
+                            return;
+                        }
+                        shell.dialog_ui.selected_version_id = first_local_key;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            note = %note_id,
+                            error = %err,
+                            "failed to fetch DSM note version history"
+                        );
+                        shell.dialog_ui.version_history_error = Some(err);
+                        if shell.dialog_ui.selected_version_id.is_none() {
+                            shell.dialog_ui.selected_version_id = first_local_key;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fetches the content of a specific remote version so the History modal can diff real body text.
+    pub fn fetch_version_preview(
+        &mut self,
+        note_id: ObjectId,
+        ver_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        if ver_key.starts_with("local:") {
+            self.dialog_ui.version_preview_loading = false;
+            self.dialog_ui.version_preview_error = None;
+            cx.notify();
+            return;
+        }
+        if self
+            .state
+            .version_content_cache
+            .contains_key(&(note_id.clone(), ver_key.clone()))
+        {
+            self.dialog_ui.version_preview_loading = false;
+            self.dialog_ui.version_preview_error = None;
+            cx.notify();
+            return;
+        }
         let Some(client) = self.ensure_sync_client() else {
+            self.dialog_ui.version_preview_loading = false;
+            cx.notify();
             return;
         };
         let remote_id = self
@@ -124,35 +254,53 @@ impl DsNoteShell {
             .ok()
             .and_then(|n| n.remote_object_id)
             .unwrap_or_else(|| note_id.clone());
+        self.dialog_ui.version_preview_loading = true;
+        self.dialog_ui.version_preview_error = None;
+        cx.notify();
+
+        let ver_req = ver_key.clone();
         let rt = self.state.tokio_rt.clone();
         let bg = cx.background_executor().spawn(async move {
             rt.block_on(async move {
                 NoteApi
-                    .version_list(&client, remote_id.as_str(), 20)
+                    .get_version(&client, remote_id.as_str(), &ver_req)
                     .await
-                    .map(|r| r.versions)
                     .map_err(|e| e.to_string())
             })
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            if let Ok(versions) = bg.await {
-                let _ = this.update(cx, |shell, cx| {
-                    if let Some(first) = versions.first() {
-                        shell.dialog_ui.selected_version_id = Some(first.id.clone());
+            let res = bg.await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.dialog_ui.selected_version_id.as_deref() != Some(ver_key.as_str()) {
+                    return;
+                }
+                shell.dialog_ui.version_preview_loading = false;
+                match res {
+                    Ok(ver_note) => {
+                        shell.dialog_ui.version_preview_error = None;
+                        crate::state_nav::insert_bounded_aux(
+                            &mut shell.state.version_content_cache,
+                            (note_id, ver_key),
+                            ver_note,
+                        );
                     }
-                    crate::state_nav::insert_bounded_aux(
-                        &mut shell.state.version_cache,
-                        note_id,
-                        versions,
-                    );
-                    cx.notify();
-                });
-            }
+                    Err(err) => {
+                        tracing::warn!(
+                            note = %note_id,
+                            ver = %ver_key,
+                            error = %err,
+                            "failed to fetch remote version content preview"
+                        );
+                        shell.dialog_ui.version_preview_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
 
-    /// Restores or copies a version via `SYNO.NoteStation.Note.Version` (`UI-14`).
+    /// Restores or copies either a local snapshot (`local:<id>`) or a remote DSM version.
     pub fn restore_note_version(
         &mut self,
         note_id: ObjectId,
@@ -160,6 +308,109 @@ impl DsNoteShell {
         as_copy: bool,
         cx: &mut Context<Self>,
     ) {
+        if let Some(raw_snap_id) = ver_id.strip_prefix("local:") {
+            let Ok(snap_id) = raw_snap_id.parse::<i64>() else {
+                self.show_toast(
+                    self.state
+                        .locale
+                        .pick("Invalid local snapshot ID", "无效的本地快照 ID"),
+                    true,
+                    cx,
+                );
+                return;
+            };
+            let snap_opt = self
+                .state
+                .sqlite_store
+                .as_ref()
+                .and_then(|s| s.get_local_note_version(snap_id).ok().flatten())
+                .or_else(|| {
+                    self.state
+                        .local_version_cache
+                        .get(&note_id)
+                        .and_then(|list| list.iter().find(|v| v.id == snap_id).cloned())
+                });
+            let Some(snap) = snap_opt else {
+                self.show_toast(
+                    self.state
+                        .locale
+                        .pick("Local snapshot not found", "未找到该本地快照"),
+                    true,
+                    cx,
+                );
+                return;
+            };
+            if as_copy {
+                let mut src = match self.state.note_store.get_note(&note_id) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        let msg = crate::error_ui::localize_error_with_context(
+                            "Failed to copy snapshot",
+                            "复制本地快照失败",
+                            &e.to_string(),
+                            self.state.locale,
+                        );
+                        self.show_toast(msg, true, cx);
+                        return;
+                    }
+                };
+                src.title = snap.title;
+                src.content = snap.content;
+                src.brief = snap.brief;
+                src.encrypt = snap.encrypt;
+                let label = format!("local-{snap_id}");
+                match create_copied_version_note(&mut self.state, Some(src), &label) {
+                    Ok(_) => {
+                        self.state.active_modal = None;
+                        self.sync_editor_inputs_to_active_note(cx);
+                        self.schedule_auto_sync(cx);
+                        self.show_toast(
+                            self.state
+                                .locale
+                                .pick("Copied local snapshot to new note", "已将本地快照存为新笔记"),
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        let msg = crate::error_ui::localize_error_with_context(
+                            "Failed to copy snapshot",
+                            "复制本地快照失败",
+                            &err,
+                            self.state.locale,
+                        );
+                        self.show_toast_with_detail(msg, true, Some(err), cx);
+                    }
+                }
+            } else {
+                match apply_restored_local_snapshot(&mut self.state, &note_id, &snap) {
+                    Ok(()) => {
+                        crate::views::note_popout::close_popouts_for_note(note_id.as_str(), cx);
+                        self.state.active_modal = None;
+                        self.sync_editor_inputs_to_active_note(cx);
+                        self.schedule_auto_sync(cx);
+                        self.show_toast(
+                            self.state
+                                .locale
+                                .pick("Restored local snapshot", "已恢复本地快照"),
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        let msg = crate::error_ui::localize_error_with_context(
+                            "Failed to restore snapshot",
+                            "恢复本地快照失败",
+                            &err,
+                            self.state.locale,
+                        );
+                        self.show_toast_with_detail(msg, true, Some(err), cx);
+                    }
+                }
+            }
+            return;
+        }
+
         let Some(client) = self.ensure_sync_client() else {
             self.show_toast(
                 self.state.locale.pick(
@@ -180,20 +431,22 @@ impl DsNoteShell {
             .unwrap_or_else(|| note_id.clone());
         let rt = self.state.tokio_rt.clone();
         let ver_clone = ver_id.clone();
+        let short_ver: String = ver_id.chars().take(7).collect();
         if as_copy {
+            let cached = self
+                .state
+                .version_content_cache
+                .get(&(note_id.clone(), ver_id.clone()))
+                .cloned();
             let bg = cx.background_executor().spawn(async move {
+                if let Some(note) = cached {
+                    return Ok(note);
+                }
                 rt.block_on(async move {
-                    let mut params = std::collections::BTreeMap::new();
-                    params.insert(
-                        "object_id".to_owned(),
-                        serde_json::Value::String(remote_id.as_str().to_owned()),
-                    );
-                    params.insert("ver".to_owned(), serde_json::Value::String(ver_clone));
-                    let val: serde_json::Value = client
-                        .call_entry("SYNO.NoteStation.Note.Version", 2, "get", &params)
+                    NoteApi
+                        .get_version(&client, remote_id.as_str(), &ver_clone)
                         .await
-                        .map_err(|e| e.to_string())?;
-                    Ok::<_, String>(ds_sync::endpoints_models::parse_note_value(&val))
+                        .map_err(|e| e.to_string())
                 })
             });
             cx.spawn(async move |this: WeakEntity<Self>, cx| {
@@ -201,11 +454,19 @@ impl DsNoteShell {
                 let _ = this.update(cx, |shell, cx| match res {
                     Ok(mut src) => {
                         src.object_id = note_id.clone();
-                        match create_copied_version_note(&mut shell.state, Some(src), &ver_id) {
-                            Ok(new_id) => {
+                        match create_copied_version_note(&mut shell.state, Some(src), &short_ver) {
+                            Ok(_) => {
                                 shell.state.active_modal = None;
                                 shell.sync_editor_inputs_to_active_note(cx);
-                                shell.show_toast(format!("Copied version {ver_id} to {new_id}"), false, cx);
+                                shell.schedule_auto_sync(cx);
+                                shell.show_toast(
+                                    shell.state.locale.pick(
+                                        "Copied historical version to new note",
+                                        "已将历史版本存为新笔记",
+                                    ),
+                                    false,
+                                    cx,
+                                );
                             }
                             Err(err) => {
                                 let msg = crate::error_ui::localize_error_with_context(
@@ -249,10 +510,19 @@ impl DsNoteShell {
             let _ = this.update(cx, |shell, cx| match res {
                 Ok(server_note) => {
                     apply_restored_server_note(&mut shell.state, &note_id, server_note);
+                    shell.state.version_cache.remove(&note_id);
+                    shell
+                        .state
+                        .version_content_cache
+                        .retain(|(nid, _), _| nid != &note_id);
                     crate::views::note_popout::close_popouts_for_note(note_id.as_str(), cx);
                     shell.state.active_modal = None;
                     shell.sync_editor_inputs_to_active_note(cx);
-                    shell.show_toast(format!("Restored version {ver_id}"), false, cx);
+                    shell.show_toast(
+                        shell.state.locale.pick("Restored historical version", "已恢复历史版本"),
+                        false,
+                        cx,
+                    );
                 }
                 Err(err) => {
                     let msg = crate::error_ui::localize_error_with_context(
@@ -1152,6 +1422,44 @@ pub(crate) fn apply_restored_server_note(
     state.open_note(note_id);
 }
 
+/// Restores a locally captured snapshot into `note_id`, snapshotting current content and queuing sync.
+pub(crate) fn apply_restored_local_snapshot(
+    state: &mut crate::state::AppState,
+    note_id: &ObjectId,
+    snap: &ds_types::models::LocalNoteVersion,
+) -> Result<(), String> {
+    let mut note = state.note_store.get_note(note_id).map_err(|e| e.to_string())?;
+    note.title = snap.title.clone();
+    note.content = snap.content.clone();
+    note.brief = snap.brief.clone();
+    note.encrypt = snap.encrypt;
+    note.mtime = chrono::Utc::now().timestamp();
+    note.commit_msg = Some(crate::state_ops::DEFAULT_EDIT_COMMIT_MSG.to_owned());
+
+    if note.encrypt {
+        state.purge_unlocked_note_state(note_id);
+    } else {
+        let _ = state
+            .blob_store
+            .put_note_content(note_id, note.content.as_bytes());
+    }
+
+    if let Some(sqlite) = &state.sqlite_store {
+        let expected = (!note.ver.is_empty()).then_some(note.ver.as_str());
+        sqlite
+            .save_note_revision(&note, expected)
+            .map_err(|e| e.to_string())?;
+    } else {
+        state
+            .note_store
+            .save_note(&note, true)
+            .map_err(|e| e.to_string())?;
+    }
+    state.refresh_all();
+    state.open_note(note_id);
+    Ok(())
+}
+
 /// Creates a copied note from fetched version content (`SH-4`).
 pub(crate) fn create_copied_version_note(
     state: &mut crate::state::AppState,
@@ -1466,5 +1774,38 @@ mod tests {
             decide_post_pull_active_action(&s, false),
             PostPullActiveAction::RebindOrClear
         );
+    }
+
+    #[test]
+    fn save_active_note_sets_listable_commit_msg_and_local_snapshot_restores_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = AppState::open_local(tmp.path()).unwrap();
+        let id = s.create_new_note(false);
+        if let Some(n) = s.active_note.as_mut() {
+            n.commit_msg = Some(r#"{"device":"PC Client","first_version":true,"listable":false}"#.to_owned());
+        }
+        s.editor_title = "First Rev".to_owned();
+        s.editor_doc = crate::rich_model::RichDocument::from_html("<div>Body V1</div>");
+        s.save_active_note().unwrap();
+
+        let saved = s.note_store.get_note(&id).unwrap();
+        let cm: serde_json::Value =
+            serde_json::from_str(saved.commit_msg.as_deref().unwrap()).unwrap();
+        assert_eq!(cm.get("listable").and_then(|v| v.as_bool()), Some(true));
+        assert!(cm.get("first_version").is_none());
+
+        s.editor_title = "Second Rev".to_owned();
+        s.editor_doc = crate::rich_model::RichDocument::from_html("<div>Body V2</div>");
+        s.save_active_note().unwrap();
+
+        let sqlite = s.sqlite_store.as_ref().unwrap();
+        let snaps = sqlite.list_local_note_versions(&id, 30).unwrap();
+        assert_eq!(snaps.len(), 2);
+        let first_rev = snaps.iter().find(|v| v.title == "First Rev").unwrap().clone();
+
+        apply_restored_local_snapshot(&mut s, &id, &first_rev).unwrap();
+        let restored = s.note_store.get_note(&id).unwrap();
+        assert_eq!(restored.title, "First Rev");
+        assert!(restored.content.contains("Body V1"));
     }
 }

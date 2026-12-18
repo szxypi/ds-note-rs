@@ -2,8 +2,8 @@
 
 use crate::id::{ObjectId, TagId};
 pub use crate::todo_models::{
-    DateField, DefaultEditorMode, NoteSortBy, NoteVersion, SearchQuery, SortDirection, Subtask,
-    Todo, TodoPriority, UserSetting,
+    DateField, DefaultEditorMode, LocalNoteVersion, NoteSortBy, NoteVersion, SearchQuery,
+    SortDirection, Subtask, Todo, TodoPriority, UserSetting,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

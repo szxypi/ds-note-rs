@@ -275,6 +275,25 @@ impl NoteApi {
         Ok(parse_note_value_with_user(&raw, client.username().as_deref()))
     }
 
+    /// Fetches a specific historical revision of a note (`SYNO.NoteStation.Note` v2 `get` with `ver`).
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError`] if fetching fails.
+    pub async fn get_version(
+        &self,
+        client: &SynoClient,
+        object_id: &str,
+        ver: &str,
+    ) -> Result<Note, ProtocolError> {
+        let mut p = BTreeMap::new();
+        p.insert("object_id".into(), Value::String(object_id.to_owned()));
+        p.insert("ver".into(), Value::String(ver.to_owned()));
+        let raw: Value = client
+            .call_entry("SYNO.NoteStation.Note", 2, "get", &p)
+            .await?;
+        Ok(parse_note_value_with_user(&raw, client.username().as_deref()))
+    }
+
     /// Creates a new note (`SYNO.NoteStation.Note` v2 `create`).
     ///
     /// # Errors
@@ -559,6 +578,9 @@ impl NoteApi {
 
     /// Lists historical versions for `object_id` (`SYNO.NoteStation.Note.Version` v2 `list`).
     ///
+    /// Queries with `filter: { "listable": true }` first and falls back to an unfiltered
+    /// query if that returns empty so commits saved by clients omitting `listable` remain recoverable.
+    ///
     /// # Errors
     /// Returns [`ProtocolError`] on failure.
     pub async fn version_list(
@@ -571,9 +593,30 @@ impl NoteApi {
         p.insert("object_id".into(), Value::String(object_id.to_owned()));
         p.insert("limit".into(), Value::from(limit));
         p.insert("filter".into(), serde_json::json!({ "listable": true }));
-        client
+        let resp: VersionListResp = client
             .call_entry("SYNO.NoteStation.Note.Version", 2, "list", &p)
-            .await
+            .await?;
+        if !resp.versions.is_empty() {
+            return Ok(resp);
+        }
+        p.remove("filter");
+        let mut fallback: VersionListResp = client
+            .call_entry("SYNO.NoteStation.Note.Version", 2, "list", &p)
+            .await?;
+        if fallback.versions.is_empty() {
+            return Ok(fallback);
+        }
+        let non_hidden: Vec<_> = fallback
+            .versions
+            .iter()
+            .filter(|v| !commit_msg_marked_non_listable(v.commit_msg.as_deref()))
+            .cloned()
+            .collect();
+        if !non_hidden.is_empty() {
+            fallback.total = non_hidden.len();
+            fallback.versions = non_hidden;
+        }
+        Ok(fallback)
     }
 
     /// Restores a note to version `ver` (`SYNO.NoteStation.Note.Version` v2 `restore`).
@@ -597,4 +640,11 @@ impl NoteApi {
 
 fn file_id_str(s: &str) -> String {
     s.to_owned()
+}
+
+fn commit_msg_marked_non_listable(commit_msg: Option<&str>) -> bool {
+    commit_msg
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.get("listable").and_then(Value::as_bool))
+        == Some(false)
 }

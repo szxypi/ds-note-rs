@@ -5,9 +5,189 @@ use crate::migrations::db_err;
 use crate::search_index::NoteSearchIndex;
 use crate::sqlite_mappers::perm_to_str;
 use crate::sqlite_mutations::{execute_upsert_attachment_stmt, prepare_upsert_attachment_stmt};
-use ds_types::{Note, ObjectId, StorageError};
-use rusqlite::{Transaction, params};
+use ds_types::{LocalNoteVersion, Note, ObjectId, StorageError};
+use rusqlite::{OptionalExtension, Transaction, params};
 use std::collections::HashSet;
+
+const MAX_LOCAL_VERSIONS_PER_NOTE: usize = 30;
+const LOCAL_VERSION_COALESCE_SECS: i64 = 60;
+
+struct ExistingNoteSnapshotRow {
+    title: String,
+    content: String,
+    brief: String,
+    owner_name: String,
+    commit_msg: Option<String>,
+    mtime: i64,
+    encrypt: i64,
+}
+
+pub(crate) fn snapshot_previous_note_in_tx(
+    tx: &Transaction<'_>,
+    next_note: &Note,
+) -> Result<(), StorageError> {
+    let existing: Option<ExistingNoteSnapshotRow> = tx
+        .prepare_cached(
+            "SELECT title, content, brief, owner_name, commit_msg, mtime, encrypt
+             FROM note WHERE object_id = ?1",
+        )
+        .map_err(db_err)?
+        .query_row(params![next_note.object_id.as_str()], |row| {
+            Ok(ExistingNoteSnapshotRow {
+                title: row.get(0)?,
+                content: row.get(1)?,
+                brief: row.get(2)?,
+                owner_name: row.get(3)?,
+                commit_msg: row.get(4)?,
+                mtime: row.get(5)?,
+                encrypt: row.get(6)?,
+            })
+        })
+        .optional()
+        .map_err(db_err)?;
+
+    let Some(old) = existing else {
+        return Ok(());
+    };
+
+    if old.title == next_note.title && old.content == next_note.content {
+        return Ok(());
+    }
+
+    let latest: Option<(i64, String, String)> = tx
+        .prepare_cached(
+            "SELECT mtime, title, content FROM note_local_version
+             WHERE note_object_id = ?1
+             ORDER BY mtime DESC, id DESC LIMIT 1",
+        )
+        .map_err(db_err)?
+        .query_row(params![next_note.object_id.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .optional()
+        .map_err(db_err)?;
+
+    if let Some((latest_mtime, latest_title, latest_content)) = latest {
+        if latest_title == old.title && latest_content == old.content {
+            return Ok(());
+        }
+        if old.title == next_note.title
+            && (old.mtime - latest_mtime).abs() < LOCAL_VERSION_COALESCE_SECS
+        {
+            return Ok(());
+        }
+    }
+
+    let device = extract_device_from_commit_msg(old.commit_msg.as_deref());
+    tx.prepare_cached(
+        "INSERT INTO note_local_version
+            (note_object_id, title, content, brief, author, device, mtime, encrypt)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )
+    .map_err(db_err)?
+    .execute(params![
+        next_note.object_id.as_str(),
+        old.title,
+        old.content,
+        old.brief,
+        old.owner_name,
+        device,
+        old.mtime,
+        old.encrypt,
+    ])
+    .map_err(db_err)?;
+
+    tx.prepare_cached(
+        "DELETE FROM note_local_version
+         WHERE note_object_id = ?1
+           AND id NOT IN (
+               SELECT id FROM note_local_version
+               WHERE note_object_id = ?1
+               ORDER BY mtime DESC, id DESC
+               LIMIT ?2
+           )",
+    )
+    .map_err(db_err)?
+    .execute(params![
+        next_note.object_id.as_str(),
+        i64::try_from(MAX_LOCAL_VERSIONS_PER_NOTE).unwrap_or(30)
+    ])
+    .map_err(db_err)?;
+
+    Ok(())
+}
+
+pub(crate) fn list_local_versions_in_conn(
+    conn: &rusqlite::Connection,
+    note_id: &ObjectId,
+    limit: usize,
+) -> Result<Vec<LocalNoteVersion>, StorageError> {
+    let cap = i64::try_from(limit.clamp(1, MAX_LOCAL_VERSIONS_PER_NOTE)).unwrap_or(30);
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id, note_object_id, title, content, brief, author, device, mtime, encrypt
+             FROM note_local_version
+             WHERE note_object_id = ?1
+             ORDER BY mtime DESC, id DESC
+             LIMIT ?2",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![note_id.as_str(), cap], |row| {
+            Ok(LocalNoteVersion {
+                id: row.get(0)?,
+                note_object_id: ObjectId::from(row.get::<_, String>(1)?),
+                title: row.get(2)?,
+                content: row.get(3)?,
+                brief: row.get(4)?,
+                author: row.get(5)?,
+                device: row.get(6)?,
+                mtime: row.get(7)?,
+                encrypt: row.get::<_, i64>(8)? != 0,
+            })
+        })
+        .map_err(db_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+}
+
+pub(crate) fn get_local_version_in_conn(
+    conn: &rusqlite::Connection,
+    version_id: i64,
+) -> Result<Option<LocalNoteVersion>, StorageError> {
+    conn.prepare_cached(
+        "SELECT id, note_object_id, title, content, brief, author, device, mtime, encrypt
+         FROM note_local_version
+         WHERE id = ?1",
+    )
+    .map_err(db_err)?
+    .query_row(params![version_id], |row| {
+        Ok(LocalNoteVersion {
+            id: row.get(0)?,
+            note_object_id: ObjectId::from(row.get::<_, String>(1)?),
+            title: row.get(2)?,
+            content: row.get(3)?,
+            brief: row.get(4)?,
+            author: row.get(5)?,
+            device: row.get(6)?,
+            mtime: row.get(7)?,
+            encrypt: row.get::<_, i64>(8)? != 0,
+        })
+    })
+    .optional()
+    .map_err(db_err)
+}
+
+fn extract_device_from_commit_msg(raw: Option<&str>) -> String {
+    raw.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|v| {
+            v.get("device")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "DS Note RS".to_owned())
+}
 
 pub(crate) struct UpsertNoteOutcome {
     pub(crate) existed: bool,
@@ -305,6 +485,10 @@ pub(crate) fn delete_note_permanent_in_tx(
         .execute(params![note_id.as_str()])
         .map_err(db_err)?;
     tx.prepare_cached("DELETE FROM shortcut WHERE ref_object_id = ?1")
+        .map_err(db_err)?
+        .execute(params![note_id.as_str()])
+        .map_err(db_err)?;
+    tx.prepare_cached("DELETE FROM note_local_version WHERE note_object_id = ?1")
         .map_err(db_err)?
         .execute(params![note_id.as_str()])
         .map_err(db_err)?;

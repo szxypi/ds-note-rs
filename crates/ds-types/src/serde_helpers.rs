@@ -170,3 +170,84 @@ where
         Some(other) => Ok(Some(other.to_json_string())),
     }
 }
+
+pub(crate) fn deserialize_string_or_number<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<JsonRepr>::deserialize(deserializer)? {
+        None | Some(JsonRepr::Null) => Ok(String::new()),
+        Some(JsonRepr::Str(s)) => Ok(s),
+        Some(JsonRepr::Int(n)) => Ok(n.to_string()),
+        Some(JsonRepr::UInt(n)) => Ok(n.to_string()),
+        Some(JsonRepr::Float(f)) => {
+            if f.is_finite() {
+                if f.fract() == 0.0 {
+                    Ok((f as i64).to_string())
+                } else {
+                    Ok(f.to_string())
+                }
+            } else {
+                Ok(String::new())
+            }
+        }
+        Some(JsonRepr::Bool(b)) => Ok(b.to_string()),
+        Some(JsonRepr::Map(entries)) => {
+            for key in ["display_name", "name", "username"] {
+                if let Some((_, val)) = entries.iter().find(|(k, _)| k == key) {
+                    return match val {
+                        JsonRepr::Str(s) => Ok(s.clone()),
+                        JsonRepr::Int(n) => Ok(n.to_string()),
+                        JsonRepr::UInt(n) => Ok(n.to_string()),
+                        _ => Ok(val.to_json_string()),
+                    };
+                }
+            }
+            Ok(JsonRepr::Map(entries).to_json_string())
+        }
+        Some(other) => Ok(other.to_json_string()),
+    }
+}
+
+pub(crate) fn deserialize_opt_string_or_number<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<JsonRepr>::deserialize(deserializer)? {
+        None | Some(JsonRepr::Null) => Ok(None),
+        Some(JsonRepr::Str(s)) => Ok((!s.is_empty()).then_some(s)),
+        Some(JsonRepr::Int(n)) => Ok(Some(n.to_string())),
+        Some(JsonRepr::UInt(n)) => Ok(Some(n.to_string())),
+        Some(JsonRepr::Float(f)) => {
+            if f.is_finite() {
+                if f.fract() == 0.0 {
+                    Ok(Some((f as i64).to_string()))
+                } else {
+                    Ok(Some(f.to_string()))
+                }
+            } else {
+                Ok(None)
+            }
+        }
+        Some(other) => {
+            let rendered = other.to_json_string();
+            Ok((!rendered.is_empty()).then_some(rendered))
+        }
+    }
+}
+
+pub(crate) fn deserialize_i64_flexible<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<JsonRepr>::deserialize(deserializer)? {
+        None | Some(JsonRepr::Null) => Ok(0),
+        Some(JsonRepr::Int(n)) => Ok(n),
+        Some(JsonRepr::UInt(n)) => Ok(i64::try_from(n).unwrap_or(i64::MAX)),
+        Some(JsonRepr::Float(f)) => Ok(if f.is_finite() { f as i64 } else { 0 }),
+        Some(JsonRepr::Str(s)) => Ok(s.trim().parse::<i64>().unwrap_or(0)),
+        _ => Ok(0),
+    }
+}

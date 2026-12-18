@@ -91,7 +91,11 @@ fn remove_lru_key<V>(map: &mut HashMap<String, V>, order: &mut VecDeque<String>,
     }
 }
 
-pub(crate) fn insert_bounded_aux<V>(map: &mut HashMap<ObjectId, V>, key: ObjectId, val: V) {
+pub(crate) fn insert_bounded_aux<K: Eq + std::hash::Hash + Clone, V>(
+    map: &mut HashMap<K, V>,
+    key: K,
+    val: V,
+) {
     if !map.contains_key(&key)
         && map.len() >= AUX_CACHE_MAX_ENTRIES
         && let Some(evict) = map.keys().next().cloned()

@@ -34,6 +34,12 @@ pub struct AiRewriteResult {
     pub diff: Vec<TextDiffLine>,
     /// Summary counts of added, removed, and unchanged lines.
     pub summary: TextDiffSummary,
+    /// `true` when the provider stopped due to output token limits (`length` / `max_tokens` / `MAX_TOKENS`).
+    #[serde(default)]
+    pub truncated: bool,
+    /// Provider finish/stop reason reported for this completion, if any.
+    #[serde(default)]
+    pub finish_reason: Option<String>,
 }
 
 /// Generated title, TL;DR summary, and key bullet points for a note (`#13`).
@@ -305,6 +311,16 @@ pub async fn run_text_prompt(
         .await?;
 
     let proposed = strip_outer_text_fence(&resp.content);
+    if proposed.trim().is_empty() {
+        let reason = resp
+            .finish_reason
+            .as_deref()
+            .map(|r| format!(" (finish_reason: {r})"))
+            .unwrap_or_default();
+        return Err(AiError::ProviderResponse(format!(
+            "AI returned empty rewrite text{reason}"
+        )));
+    }
     let diff = diff_text_lines(original_text, &proposed);
     let summary = summarize_diff(&diff);
     Ok(AiRewriteResult {
@@ -312,6 +328,8 @@ pub async fn run_text_prompt(
         proposed,
         diff,
         summary,
+        truncated: resp.truncated,
+        finish_reason: resp.finish_reason,
     })
 }
 
@@ -948,6 +966,11 @@ pub async fn merge_conflict(
         .to_owned();
 
     let merged_html = markdown_to_note_html(&merged_markdown);
+    if merged_html.trim().is_empty() {
+        return Err(AiError::ParseStructuredOutput(
+            "merged_markdown rendered to empty HTML".to_owned(),
+        ));
+    }
     let diff_vs_local = diff_text_lines(&local_md, &merged_markdown);
     let diff_vs_server = diff_text_lines(&server_md, &merged_markdown);
 

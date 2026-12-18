@@ -105,6 +105,12 @@ pub struct ChatResponse {
     pub model: String,
     /// Optional token usage metadata.
     pub usage: Option<ChatUsage>,
+    /// Provider finish/stop reason reported for this completion, if any.
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+    /// `true` when the provider stopped due to output token limits.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Diagnostic result returned by [`AiClient::test_connection`].
@@ -418,6 +424,10 @@ impl AiClient {
         }
 
         let json_val = self.post_json(&url, headers, &body).await?;
+        let done_reason = optional_trimmed_str(json_val.get("done_reason"));
+        let truncated = done_reason
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("length"));
         let content = json_val
             .pointer("/message/content")
             .and_then(Value::as_str)
@@ -425,6 +435,17 @@ impl AiClient {
                 AiError::ProviderResponse("missing 'message.content' in Ollama response".to_owned())
             })?
             .to_owned();
+        if content.trim().is_empty() {
+            let has_thinking = json_val
+                .pointer("/message/thinking")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            return Err(AiError::ProviderResponse(empty_reply_diagnostic(
+                "Ollama",
+                done_reason.as_deref(),
+                has_thinking,
+            )));
+        }
         let model = json_val
             .get("model")
             .and_then(Value::as_str)
@@ -448,6 +469,8 @@ impl AiClient {
             content,
             model,
             usage,
+            finish_reason: done_reason,
+            truncated,
         })
     }
 
@@ -484,7 +507,7 @@ impl AiClient {
             ));
         }
 
-        let max_tokens = self.effective_max_tokens(req).unwrap_or(2048);
+        let max_tokens = self.effective_max_tokens(req).unwrap_or(8192);
         let mut body = json!({
             "model": self.profile.model,
             "max_tokens": max_tokens,
@@ -509,6 +532,10 @@ impl AiClient {
         ];
 
         let json_val = self.post_json(&url, headers, &body).await?;
+        let stop_reason = optional_trimmed_str(json_val.get("stop_reason"));
+        let truncated = stop_reason
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("max_tokens"));
         let blocks = json_val
             .get("content")
             .and_then(Value::as_array)
@@ -523,10 +550,12 @@ impl AiClient {
                 text.push_str(part);
             }
         }
-        if text.is_empty() {
-            return Err(AiError::ProviderResponse(
-                "Anthropic response contained no text blocks".to_owned(),
-            ));
+        if text.trim().is_empty() {
+            return Err(AiError::ProviderResponse(empty_reply_diagnostic(
+                "Anthropic",
+                stop_reason.as_deref(),
+                false,
+            )));
         }
         let model = json_val
             .get("model")
@@ -555,6 +584,8 @@ impl AiClient {
             content: text,
             model,
             usage,
+            finish_reason: stop_reason,
+            truncated,
         })
     }
 
@@ -629,24 +660,39 @@ impl AiClient {
         let headers = vec![("x-goog-api-key", api_key.to_owned())];
 
         let json_val = self.post_json(&url, headers, &body).await?;
+        let finish_reason = optional_trimmed_str(json_val.pointer("/candidates/0/finishReason"));
+        let truncated = finish_reason
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("MAX_TOKENS"));
         let parts = json_val
             .pointer("/candidates/0/content/parts")
             .and_then(Value::as_array)
             .ok_or_else(|| {
-                AiError::ProviderResponse(
-                    "missing 'candidates[0].content.parts' in Gemini response".to_owned(),
-                )
+                let suffix = finish_reason
+                    .as_deref()
+                    .map(|r| format!(" (finishReason: {r})"))
+                    .unwrap_or_default();
+                AiError::ProviderResponse(format!(
+                    "missing 'candidates[0].content.parts' in Gemini response{suffix}"
+                ))
             })?;
         let mut text = String::new();
+        let mut has_thought = false;
         for part in parts {
+            if part.get("thought") == Some(&Value::Bool(true)) {
+                has_thought = true;
+                continue;
+            }
             if let Some(t) = part.get("text").and_then(Value::as_str) {
                 text.push_str(t);
             }
         }
-        if text.is_empty() {
-            return Err(AiError::ProviderResponse(
-                "Gemini response contained no text parts".to_owned(),
-            ));
+        if text.trim().is_empty() {
+            return Err(AiError::ProviderResponse(empty_reply_diagnostic(
+                "Gemini",
+                finish_reason.as_deref(),
+                has_thought,
+            )));
         }
         let model = json_val
             .get("modelVersion")
@@ -675,20 +721,62 @@ impl AiClient {
             content: text,
             model,
             usage,
+            finish_reason,
+            truncated,
         })
     }
 }
 
+fn optional_trimmed_str(val: Option<&Value>) -> Option<String> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn empty_reply_diagnostic(provider: &str, reason: Option<&str>, has_reasoning: bool) -> String {
+    let reason_part = reason
+        .map(|r| format!(" (finish_reason: {r})"))
+        .unwrap_or_default();
+    if has_reasoning {
+        format!(
+            "{provider} returned empty content after reasoning tokens{reason_part}; increase or clear Max Tokens"
+        )
+    } else {
+        format!("{provider} returned empty content{reason_part}")
+    }
+}
+
 fn parse_openai_response(json_val: &Value, fallback_model: &str) -> Result<ChatResponse, AiError> {
+    let finish_reason = optional_trimmed_str(json_val.pointer("/choices/0/finish_reason"));
+    let truncated = finish_reason.as_deref().is_some_and(|r| {
+        r.eq_ignore_ascii_case("length") || r.eq_ignore_ascii_case("max_tokens")
+    });
+    let has_reasoning = json_val
+        .pointer("/choices/0/message/reasoning_content")
+        .or_else(|| json_val.pointer("/choices/0/message/reasoning"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+
     let msg_content = json_val
         .pointer("/choices/0/message/content")
         .ok_or_else(|| {
-            AiError::ProviderResponse(
-                "missing 'choices[0].message.content' in OpenAI-compatible response".to_owned(),
-            )
+            let suffix = finish_reason
+                .as_deref()
+                .map(|r| format!(" (finish_reason: {r})"))
+                .unwrap_or_default();
+            AiError::ProviderResponse(format!(
+                "missing 'choices[0].message.content' in OpenAI-compatible response{suffix}"
+            ))
         })?;
 
-    let content = if let Some(s) = msg_content.as_str() {
+    let content = if msg_content.is_null() {
+        return Err(AiError::ProviderResponse(empty_reply_diagnostic(
+            "OpenAI-compatible",
+            finish_reason.as_deref(),
+            has_reasoning,
+        )));
+    } else if let Some(s) = msg_content.as_str() {
         s.to_owned()
     } else if let Some(parts) = msg_content.as_array() {
         let mut joined = String::new();
@@ -697,17 +785,20 @@ fn parse_openai_response(json_val: &Value, fallback_model: &str) -> Result<ChatR
                 joined.push_str(t);
             }
         }
-        if joined.is_empty() {
-            return Err(AiError::ProviderResponse(
-                "OpenAI-compatible content array contained no text".to_owned(),
-            ));
-        }
         joined
     } else {
         return Err(AiError::ProviderResponse(
             "unexpected 'choices[0].message.content' type".to_owned(),
         ));
     };
+
+    if content.trim().is_empty() {
+        return Err(AiError::ProviderResponse(empty_reply_diagnostic(
+            "OpenAI-compatible",
+            finish_reason.as_deref(),
+            has_reasoning,
+        )));
+    }
 
     let model = json_val
         .get("model")
@@ -736,5 +827,7 @@ fn parse_openai_response(json_val: &Value, fallback_model: &str) -> Result<ChatR
         content,
         model,
         usage,
+        finish_reason,
+        truncated,
     })
 }

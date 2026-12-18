@@ -225,9 +225,9 @@ where
             )
             .child(div().text_size(px(13.0)).text_color(theme.text_secondary).child(merge.summary.trim().to_owned()))
             .child(diff_header(locale.pick("Merged vs Local", "合并结果 vs 本地"), &merge.diff_vs_local, theme))
-            .child(diff_view("conf-ai-diff-local", &merge.diff_vs_local, 160.0, theme))
+            .child(diff_view("conf-ai-diff-local", &merge.diff_vs_local, 160.0, locale, theme))
             .child(diff_header(locale.pick("Merged vs Server", "合并结果 vs 服务器"), &merge.diff_vs_server, theme))
-            .child(diff_view("conf-ai-diff-server", &merge.diff_vs_server, 160.0, theme))
+            .child(diff_view("conf-ai-diff-server", &merge.diff_vs_server, 160.0, locale, theme))
             .child(
                 footer()
                     .child(

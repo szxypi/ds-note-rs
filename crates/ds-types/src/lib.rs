@@ -21,9 +21,10 @@ pub use ai_models::{
 pub use error::{AppError, CryptoError, NsxError, ProtocolError, StorageError, SynoErrorCode};
 pub use id::{LocalPrefix, ObjectId, StackId, TagId};
 pub use models::{
-    Attachment, DateField, DefaultEditorMode, Note, NoteSortBy, NoteSummary, NoteVersion, Notebook,
-    OwnerInfo, PermissionLevel, SearchQuery, SharePermissionEntry, ShareSettings, Shortcut,
-    SmartNotebook, SortDirection, Subtask, Tag, Todo, TodoPriority, UserSetting,
+    Attachment, DateField, DefaultEditorMode, LocalNoteVersion, Note, NoteSortBy, NoteSummary,
+    NoteVersion, Notebook, OwnerInfo, PermissionLevel, SearchQuery, SharePermissionEntry,
+    ShareSettings, Shortcut, SmartNotebook, SortDirection, Subtask, Tag, Todo, TodoPriority,
+    UserSetting,
 };
 pub use sync_types::{
     ApiEndpointInfo, ConflictInfo, ConflictResolution, LoginState, ServerInfo, SyncActionKind,

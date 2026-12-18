@@ -646,6 +646,8 @@ impl DsNoteShell {
                         shell.state.image_cache_sizes.clear();
                         shell.state.image_cache_bytes = 0;
                         shell.state.version_cache.clear();
+                        shell.state.local_version_cache.clear();
+                        shell.state.version_content_cache.clear();
                         shell.state.share_cache.clear();
                         shell.state.unlocked_notes.clear();
                         shell.state.unlocked_passphrases.clear();

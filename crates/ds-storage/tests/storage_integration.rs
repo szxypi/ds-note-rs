@@ -59,7 +59,10 @@ fn migrations_are_idempotent_and_enable_wal_and_fk() {
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("notes.db");
     let store = SqliteNoteStore::open(&db_path).unwrap();
-    assert_eq!(store.get_meta("schema_version").unwrap().as_deref(), Some("5"));
+    assert_eq!(
+        store.get_meta("schema_version").unwrap().as_deref(),
+        Some(CURRENT_SCHEMA_VERSION.to_string().as_str())
+    );
 
     let mut conn = Connection::open(&db_path).unwrap();
     assert_eq!(current_schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
@@ -83,6 +86,7 @@ fn migrations_are_idempotent_and_enable_wal_and_fk() {
         "sync",
         "tls_pins",
         "settings",
+        "note_local_version",
         "notes_fts",
         "files_fts",
     ] {
@@ -384,7 +388,7 @@ fn migration_v5_realigns_fts_rowids_and_prunes_orphan_tags_without_full_scan() {
     )
     .unwrap();
 
-    assert_eq!(run_migrations(&mut conn).unwrap(), 5);
+    assert_eq!(run_migrations(&mut conn).unwrap(), CURRENT_SCHEMA_VERSION);
     let fts_rowid: i64 = conn
         .query_row(
             "SELECT rowid FROM notes_fts WHERE ref_object_id = 'n1'",
@@ -414,4 +418,89 @@ fn migration_v5_realigns_fts_rowids_and_prunes_orphan_tags_without_full_scan() {
             .unwrap();
         assert!(!exists, "redundant index {obsolete} should be dropped in V5");
     }
+}
+
+#[test]
+fn local_note_version_snapshots_record_coalesce_cap_remap_and_delete() {
+    let store = SqliteNoteStore::open_in_memory().unwrap();
+    store
+        .save_notebook(
+            &Notebook {
+                object_id: ObjectId::from("nb1"),
+                remote_object_id: None,
+                title: "NB".to_owned(),
+                owner: OwnerInfo {
+                    uid: 1,
+                    display_name: "scott".to_owned(),
+                },
+                acl: None,
+                ver: "1".to_owned(),
+                mtime: 100,
+                ctime: 100,
+                preset: true,
+                stack: None,
+                archive: false,
+                perm: PermissionLevel::Rw,
+                items: 0,
+            },
+            false,
+        )
+        .unwrap();
+
+    let mut note = sample_note("loc_n1", "nb1", "Initial Title", "<p>v0</p>", &[]);
+    note.mtime = 1000;
+    note.commit_msg = Some(r#"{"device":"PC Client","listable":true}"#.to_owned());
+    store.save_note(&note, false).unwrap();
+    assert!(store.list_local_note_versions(&note.object_id, 30).unwrap().is_empty());
+
+    // First revision snapshots v0 with original device attribution.
+    note.content = "<p>v1</p>".to_owned();
+    note.mtime = 1100;
+    store.save_note_revision(&note, Some("1")).unwrap();
+    let snaps = store.list_local_note_versions(&note.object_id, 30).unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].title, "Initial Title");
+    assert_eq!(snaps[0].content, "<p>v0</p>");
+    assert_eq!(snaps[0].device, "PC Client");
+
+    // Rapid second edit (<60s after v1's 1100 baseline) coalesces when existing v1 is within 60s of v0,
+    // wait: v1.mtime (1100) - v0.mtime (1000) == 100 >= 60, so v1 is captured; v2 (1120) shares 1100? Let's test 1120 vs 1140:
+    note.content = "<p>v2</p>".to_owned();
+    note.mtime = 1120;
+    store.save_note_revision(&note, Some("1")).unwrap();
+    assert_eq!(store.list_local_note_versions(&note.object_id, 30).unwrap().len(), 2);
+
+    // Next save while existing DB row is only 20s newer than latest snapshot (1120 - 1100 = 20 < 60) coalesces.
+    note.content = "<p>v3</p>".to_owned();
+    note.mtime = 1140;
+    store.save_note_revision(&note, Some("1")).unwrap();
+    assert_eq!(store.list_local_note_versions(&note.object_id, 30).unwrap().len(), 2);
+
+    // Changing title always records a snapshot regardless of interval.
+    note.title = "Renamed Title".to_owned();
+    note.mtime = 1145;
+    store.save_note_revision(&note, Some("1")).unwrap();
+    let snaps = store.list_local_note_versions(&note.object_id, 30).unwrap();
+    assert_eq!(snaps.len(), 3);
+    assert_eq!(snaps[0].content, "<p>v3</p>");
+
+    // Push past 30 snapshots to verify cap at 30 newest snapshots.
+    for i in 0..35 {
+        note.content = format!("<p>bulk-{i}</p>");
+        note.mtime = 2000 + i * 120;
+        store.save_note_revision(&note, Some("1")).unwrap();
+    }
+    let capped = store.list_local_note_versions(&note.object_id, 50).unwrap();
+    assert_eq!(capped.len(), 30);
+    assert!(store.get_local_note_version(capped[0].id).unwrap().is_some());
+
+    // Local-to-remote ID remap carries local snapshots along.
+    let remote_id = ObjectId::from("1036_REMOTE_1");
+    store.remap_local_id(&note.object_id, &remote_id).unwrap();
+    assert!(store.list_local_note_versions(&note.object_id, 30).unwrap().is_empty());
+    assert_eq!(store.list_local_note_versions(&remote_id, 30).unwrap().len(), 30);
+
+    // Permanent delete removes local snapshots cleanly.
+    store.delete_note(&remote_id, true, false).unwrap();
+    assert!(store.list_local_note_versions(&remote_id, 30).unwrap().is_empty());
 }

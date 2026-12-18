@@ -5,7 +5,9 @@ use crate::sqlite_mutations::{
     enqueue_in_tx, note_sync_action, upsert_notebook_in_tx, upsert_shortcut_in_tx,
     upsert_smart_notebook_in_tx,
 };
-use crate::sqlite_note_ops::{UpsertNoteOutcome, upsert_note_and_fts_in_tx};
+use crate::sqlite_note_ops::{
+    UpsertNoteOutcome, snapshot_previous_note_in_tx, upsert_note_and_fts_in_tx,
+};
 use ds_types::{
     Note, Notebook, ObjectId, Shortcut, SmartNotebook, StorageError, SyncActionKind, UserSetting,
 };
@@ -17,6 +19,9 @@ pub(crate) fn save_note_in_tx(
     enqueue_sync: bool,
     capture_index_fields: bool,
 ) -> Result<UpsertNoteOutcome, StorageError> {
+    if enqueue_sync {
+        snapshot_previous_note_in_tx(tx, note)?;
+    }
     let outcome = upsert_note_and_fts_in_tx(tx, note, capture_index_fields)?;
     if enqueue_sync {
         let action = note_sync_action(note, outcome.existed);

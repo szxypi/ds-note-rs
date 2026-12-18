@@ -27,8 +27,8 @@ use ds_sync::api::SynoClient;
 use ds_types::error::StorageError;
 use ds_types::id::ObjectId;
 use ds_types::models::{
-    Note, NoteSortBy, NoteSummary, NoteVersion, Notebook, SearchQuery, ShareSettings, Shortcut,
-    SmartNotebook, SortDirection, Tag, Todo, TodoPriority, UserSetting,
+    LocalNoteVersion, Note, NoteSortBy, NoteSummary, NoteVersion, Notebook, SearchQuery,
+    ShareSettings, Shortcut, SmartNotebook, SortDirection, Tag, Todo, TodoPriority, UserSetting,
 };
 use ds_types::sync_types::{LoginState, ServerInfo, SyncStatus, TlsPinRecord};
 use ds_types::traits::{BlobStore, NoteStore, VaultStore};
@@ -123,6 +123,8 @@ pub struct AppState {
     pub metadata_expanded: bool,
     pub note_todo_drawer_open: bool,
     pub version_cache: HashMap<ObjectId, Vec<NoteVersion>>,
+    pub local_version_cache: HashMap<ObjectId, Vec<LocalNoteVersion>>,
+    pub version_content_cache: HashMap<(ObjectId, String), Note>,
     pub share_cache: HashMap<ObjectId, ShareSettings>,
 
     // To-Do center
@@ -209,6 +211,25 @@ impl AppState {
                 let _ = sqlite.save_settings(&s);
             }
             let _ = sqlite.set_meta("editor_font_v2", "1");
+        }
+        if sqlite.get_meta("ai_defaults_v2").ok().flatten().is_none() {
+            let mut s = sqlite.load_settings().unwrap_or_default();
+            let mut changed = false;
+            for p in &mut s.ai.profiles {
+                if p.max_tokens == Some(2048) {
+                    p.max_tokens = None;
+                    changed = true;
+                }
+                if p.timeout_secs == 60 {
+                    p.timeout_secs = ds_types::ai_models::DEFAULT_AI_TIMEOUT_SECS;
+                    changed = true;
+                }
+            }
+            if changed {
+                s.sanitize();
+                let _ = sqlite.save_settings(&s);
+            }
+            let _ = sqlite.set_meta("ai_defaults_v2", "1");
         }
 
         let mut state = Self::from_stores(
@@ -357,6 +378,8 @@ impl AppState {
             metadata_expanded: true,
             note_todo_drawer_open: false,
             version_cache: HashMap::new(),
+            local_version_cache: HashMap::new(),
+            version_content_cache: HashMap::new(),
             share_cache: HashMap::new(),
             todo_view_mode: TodoViewMode::Day,
             selected_todo_id: None,

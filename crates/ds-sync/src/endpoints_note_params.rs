@@ -20,6 +20,7 @@ pub(crate) fn build_note_create_params(note: &Note) -> BTreeMap<String, Value> {
     );
     p.insert("mtime".into(), Value::from(note.mtime));
     p.insert("ctime".into(), Value::from(note.ctime));
+    p.insert("commit_msg".into(), build_create_commit_msg(note));
     insert_optional_note_meta(&mut p, note);
     p
 }
@@ -51,6 +52,10 @@ pub(crate) fn build_note_set_params(note: &Note, check_conflict: bool) -> BTreeM
         Value::Array(note.tags.iter().map(|t| Value::String(t.clone())).collect()),
     );
     p.insert("mtime".into(), Value::from(note.mtime));
+    p.insert(
+        "commit_msg".into(),
+        build_set_commit_msg(note.commit_msg.as_deref()),
+    );
     insert_optional_note_meta(&mut p, note);
     p
 }
@@ -71,13 +76,47 @@ fn insert_optional_note_meta(p: &mut BTreeMap<String, Value>, note: &Note) {
     if let Some(tok) = note.token.as_ref().filter(|s| !s.is_empty()) {
         p.insert("token".into(), Value::String(tok.clone()));
     }
-    if let Some(cm) = &note.commit_msg {
-        let val = match serde_json::from_str::<Value>(cm) {
-            Ok(v) if v.is_object() => v,
-            _ => serde_json::json!({ "device": "desktop" }),
-        };
-        p.insert("commit_msg".into(), val);
+}
+
+fn parse_commit_msg_object(raw: Option<&str>) -> serde_json::Map<String, Value> {
+    raw.and_then(|cm| serde_json::from_str::<Value>(cm).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn ensure_commit_device(map: &mut serde_json::Map<String, Value>) {
+    let has_device = map
+        .get("device")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_device {
+        map.insert("device".into(), Value::String("DS Note RS".to_owned()));
     }
+}
+
+fn build_create_commit_msg(note: &Note) -> Value {
+    let mut map = parse_commit_msg_object(note.commit_msg.as_deref());
+    ensure_commit_device(&mut map);
+    if !map.contains_key("listable") {
+        let trimmed = note.content.trim();
+        let is_blank = trimmed.is_empty() || trimmed == "<div></div>";
+        if is_blank {
+            map.entry("first_version")
+                .or_insert_with(|| Value::Bool(true));
+            map.insert("listable".into(), Value::Bool(false));
+        } else {
+            map.insert("listable".into(), Value::Bool(true));
+        }
+    }
+    Value::Object(map)
+}
+
+fn build_set_commit_msg(existing: Option<&str>) -> Value {
+    let mut map = parse_commit_msg_object(existing);
+    map.remove("first_version");
+    map.insert("listable".into(), Value::Bool(true));
+    ensure_commit_device(&mut map);
+    Value::Object(map)
 }
 
 pub(crate) fn build_attachment_upload_meta(

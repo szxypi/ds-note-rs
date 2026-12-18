@@ -18,12 +18,19 @@
 - **多模式笔记编辑器**：
   - **富文本 / Markdown 编辑 / 实时预览 / 分屏模式**自由切换；
   - 支持表格编辑与列对齐调整、标题/块级/Markdown 撤销重做、跨块选区删除/剪切与全平台快捷键（Windows / Linux / macOS）。
+- **内置 AI 工作流与隐私保护**：
+  - 统一模型底座（支持 OpenAI Compatible / Ollama / Anthropic / Gemini）、Diff 预览与单步撤销（含空响应/截断/内容大幅缩水保护）；
+  - 支持提取待办、自动打标与归类建议、标题/摘要生成、多选笔记碎片汇总、自定义 Prompt 模板、1064 冲突 AI 辅助合并、自然语言智能记事本；
+  - 加密笔记与排除标签内容永不外发，支持仅本机回环端点模式。
+- **完整历史版本与本地快照**：
+  - 支持 Synology DSM 服务器历史版本列表、版本内容差异对比、一键恢复与存为新笔记；
+  - 编辑自动附带 `listable: true` 提交元数据，并在本地 SQLite 自动保留修改前快照（离线与未同步笔记同样可回溯）。
 - **高效笔记管理与待办中心**：
   - 笔记本拖拽移动与笔记快速归档/移动到指定笔记本；
   - 支持标准列表、紧凑单行仅标题列表、网格卡片三种视图切换与虚拟化平滑滚动；
   - 内置待办事项（To-Do）与子任务管理。
 - **导入导出与安全策略**：支持 `.nsx`、Markdown、HTML 导入导出；安全识别加密笔记/附件（CLI 默认禁止访问加密内容以防止明文泄露）。
-- **JSON-first 自动化 CLI（`ds-note-cli`）**：便于脚本与 AI Agent 非交互操作本地笔记库与触发同步（详见 [`docs/CLI_API.md`](docs/CLI_API.md)）。
+- **JSON-first CLI 与内置 MCP Server（`ds-note-cli`）**：支持非交互式笔记管理、AI 批处理以及标准 stdio MCP Server 供 AI Agent 调用（详见 [`docs/CLI_API.md`](docs/CLI_API.md)）。
 
 ## 工作区结构
 
@@ -31,7 +38,8 @@
 | --- | --- |
 | `crates/ds-types` | 核心领域模型、强类型 ID、错误枚举与 trait 定义 |
 | `crates/ds-core` | HTML/Markdown 转换、导出、NSX 导入导出、加密笔记加解密与检索内核 |
-| `crates/ds-storage` | SQLite 存储、FTS5 检索、迁移、同步队列、本地 Blob 与凭据库 |
+| `crates/ds-ai` | 统一 AI Provider 客户端（OpenAI Compatible / Ollama / Anthropic / Gemini）、Prompt 模板、Diff 引擎与结构化笔记任务，严格隔离加密笔记 |
+| `crates/ds-storage` | SQLite 存储、FTS5 检索、迁移、同步队列、本地版本快照、本地 Blob 与凭据库 |
 | `crates/ds-sync` | Synology DSM API 客户端、QuickConnect 解析、TLS TOFU 校验与同步引擎 |
 | `crates/ds-cli` | 非交互式 JSON 命令行工具 `ds-note-cli` |
 | `crates/ds-app` | GPUI 0.3.0 原生桌面客户端 `ds-note-rs` |

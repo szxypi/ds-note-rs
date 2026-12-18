@@ -197,6 +197,7 @@ pub struct AiUiState {
     pub profile_name_input: Entity<TextInput>,
     pub profile_url_input: Entity<TextInput>,
     pub profile_model_input: Entity<TextInput>,
+    pub profile_max_tokens_input: Entity<TextInput>,
     /// Masked API key field; the value is written only to `CredentialVault`.
     pub api_key_input: Entity<TextInput>,
     pub prompt_name_input: Entity<TextInput>,
@@ -226,6 +227,7 @@ impl AiUiState {
             profile_name_input: line(cx, "Profile name"),
             profile_url_input: line(cx, "Base URL"),
             profile_model_input: line(cx, "Model"),
+            profile_max_tokens_input: line(cx, "Max tokens (blank = model default)"),
             api_key_input: cx.new(|cx| {
                 TextInput::new(cx)
                     .with_placeholder("API key (stored in credential vault)")
@@ -255,6 +257,12 @@ impl AiUiState {
         set(&self.profile_name_input, "Profile name", "配置名称", cx);
         set(&self.profile_url_input, "Base URL", "服务地址", cx);
         set(&self.profile_model_input, "Model", "模型名称", cx);
+        set(
+            &self.profile_max_tokens_input,
+            "Max tokens (blank = model default)",
+            "最大输出 Token（留空为模型默认）",
+            cx,
+        );
         set(&self.api_key_input, "API key (stored in credential vault)", "API Key（保存在系统凭据库）", cx);
         set(&self.prompt_name_input, "Prompt name", "提示词名称", cx);
         set(&self.prompt_system_input, "System prompt (optional)", "系统提示词（可选）", cx);

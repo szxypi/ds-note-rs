@@ -9,7 +9,7 @@ use ds_types::StorageError;
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// Latest SQLite schema version applied by [`run_migrations`].
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -262,12 +262,29 @@ WHERE NOT EXISTS (SELECT 1 FROM file f WHERE f.file_id = t.file_id);
 DROP TABLE _tmp_files_fts;
 "#;
 
-const MIGRATIONS: [(u32, &str); 5] = [
+const MIGRATION_V6: &str = r#"
+CREATE TABLE IF NOT EXISTS note_local_version (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_object_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    brief TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    device TEXT NOT NULL DEFAULT 'DS Note RS',
+    mtime INTEGER NOT NULL DEFAULT 0,
+    encrypt INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_note_local_version_note_mtime
+    ON note_local_version(note_object_id, mtime DESC, id DESC);
+"#;
+
+const MIGRATIONS: [(u32, &str); 6] = [
     (1, MIGRATION_V1),
     (2, MIGRATION_V2),
     (3, MIGRATION_V3),
     (4, MIGRATION_V4),
     (5, MIGRATION_V5),
+    (6, MIGRATION_V6),
 ];
 
 /// Maps a `rusqlite::Error` into [`StorageError::Database`].

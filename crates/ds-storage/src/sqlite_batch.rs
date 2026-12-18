@@ -478,6 +478,7 @@ pub(crate) fn clear_account_data_in_tx(
 
     for sql in [
         "DELETE FROM sync",
+        "DELETE FROM note_local_version",
         "DELETE FROM notes_fts",
         "DELETE FROM files_fts",
         "DELETE FROM mapper_tag_note",

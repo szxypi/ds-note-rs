@@ -306,11 +306,14 @@ pub(crate) fn diff_counts(lines: &[TextDiffLine], theme: &DsTheme) -> Div {
         .child(pill_badge(format!("−{}", sum.removed), theme.danger, theme.danger_soft))
 }
 
-/// Renders a scrollable line diff (Equal muted, Removed danger, Added success).
+const MAX_DIFF_PREVIEW_LINES: usize = 400;
+
+/// Renders a scrollable line diff (Equal muted, Removed danger, Added success), capped for large notes.
 pub(crate) fn diff_view(
     id: impl Into<ElementId>,
     lines: &[TextDiffLine],
     max_h: f32,
+    locale: UiLocale,
     theme: &DsTheme,
 ) -> Stateful<Div> {
     let mut rows = div()
@@ -329,7 +332,7 @@ pub(crate) fn diff_view(
     if lines.is_empty() {
         return rows.child(div().text_size(px(12.5)).text_color(theme.muted).child("—"));
     }
-    for line in lines {
+    for line in lines.iter().take(MAX_DIFF_PREVIEW_LINES) {
         let (mark, bg, fg) = match line.kind {
             TextDiffKind::Equal => (" ", gpui::transparent_black(), theme.muted),
             TextDiffKind::Removed => ("−", theme.danger_soft, theme.danger),
@@ -354,6 +357,22 @@ pub(crate) fn diff_view(
                         .text_color(if line.kind == TextDiffKind::Equal { theme.text_secondary } else { theme.text })
                         .child(text),
                 ),
+        );
+    }
+    if lines.len() > MAX_DIFF_PREVIEW_LINES {
+        let omitted = lines.len() - MAX_DIFF_PREVIEW_LINES;
+        let msg = if locale.is_cjk_zh() {
+            format!("… 其余 {omitted} 行已省略预览")
+        } else {
+            format!("… {omitted} more lines omitted in preview")
+        };
+        rows = rows.child(
+            div()
+                .px_2()
+                .pt_1()
+                .text_size(px(12.0))
+                .text_color(theme.muted)
+                .child(msg),
         );
     }
     rows

@@ -13,7 +13,7 @@ use ds_sync::quickconnect::{
     QuickConnectResolver, build_direct_candidates, detect_cn_region, probe_direct_candidates,
 };
 use ds_sync::tls::{MemoryPinStore, TofuCertVerifier, build_standard_http_client};
-use ds_types::{ProtocolError, SynoErrorCode};
+use ds_types::{Note, ObjectId, OwnerInfo, PermissionLevel, ProtocolError, SynoErrorCode};
 use rsa::traits::PublicKeyParts as _;
 use rsa::{Pkcs1v15Encrypt, RsaPrivateKey};
 use serde_json::Value;
@@ -641,4 +641,144 @@ async fn sy5_quickconnect_with_probe_client_separates_direct_probe_from_director
     let ep = resolver.resolve("qc_srv", false, false).await.unwrap();
     assert_eq!(ep.base_url, format!("http://127.0.0.1:{checked_port}"));
     assert!(*seen_probe_hdr.lock().unwrap(), "direct pingpong probe must use probe_client");
+}
+
+#[tokio::test]
+async fn note_version_deserializes_numeric_ids_and_recovers_unlisted_revisions() {
+    // Real Synology DSM returns numeric `id` (e.g. 1, 2) and optional/null `last_version`.
+    let raw = r#"{
+        "total": 2,
+        "versions": [
+            {"id": 1, "author": "scott", "version": "abcdef1234567890abcdef1234567890abcdef12", "mtime": 1797557700, "commit_msg": {"device": "DS Note RS", "listable": true}, "last_version": null},
+            {"id": 2, "version": 42, "mtime": "1797557600", "commit_msg": null}
+        ]
+    }"#;
+    let parsed: VersionListResp = serde_json::from_str(raw).unwrap();
+    assert_eq!(parsed.versions.len(), 2);
+    assert_eq!(parsed.versions[0].id, "1");
+    assert_eq!(
+        parsed.versions[0].version,
+        "abcdef1234567890abcdef1234567890abcdef12"
+    );
+    assert_eq!(parsed.versions[0].last_version, None);
+    assert_eq!(parsed.versions[1].id, "2");
+    assert_eq!(parsed.versions[1].version, "42");
+    assert_eq!(parsed.versions[1].author, "");
+    assert_eq!(parsed.versions[1].mtime, 1797557600);
+
+    let seen_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sc = seen_calls.clone();
+    let base = spawn_http_mock(move |req| {
+        sc.lock().unwrap().push(req.to_owned());
+        if req.contains("SYNO.NoteStation.Note.Version") && req.contains("method=list") {
+            if req.contains("listable") {
+                (
+                    "Content-Type: application/json\r\n",
+                    r#"{"success":true,"data":{"total":0,"versions":[]}}"#.to_owned(),
+                )
+            } else {
+                (
+                    "Content-Type: application/json\r\n",
+                    r#"{"success":true,"data":{"total":2,"versions":[
+                        {"id":2,"author":"scott","version":"sha_prev_2","mtime":200,"commit_msg":{"device":"DS Note RS"}},
+                        {"id":1,"author":"scott","version":"sha_init_1","mtime":100,"commit_msg":{"device":"PC Client","first_version":true,"listable":false}}
+                    ]}}"#
+                        .to_owned(),
+                )
+            }
+        } else if req.contains("SYNO.NoteStation.Note") && req.contains("method=get") {
+            (
+                "Content-Type: application/json\r\n",
+                r#"{"success":true,"data":{"object_id":"n_ver_1","parent_id":"nb1","title":"Old Rev","content":"<div>From Ver</div>","ver":"sha_prev_2"}}"#
+                    .to_owned(),
+            )
+        } else {
+            (
+                "Content-Type: application/json\r\n",
+                r#"{"success":true,"data":[{"object_id":"n_ver_1","ver":"sha_new_3"}]}"#.to_owned(),
+            )
+        }
+    })
+    .await;
+
+    let verifier = Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None));
+    let client = SynoClient::new(base, verifier).unwrap();
+    client.set_sid(Some("sid_1".into()));
+
+    let resp = NoteApi.version_list(&client, "n_ver_1", 20).await.unwrap();
+    assert_eq!(resp.versions.len(), 1);
+    assert_eq!(resp.versions[0].version, "sha_prev_2");
+
+    let fetched = NoteApi
+        .get_version(&client, "n_ver_1", "sha_prev_2")
+        .await
+        .unwrap();
+    assert_eq!(fetched.title, "Old Rev");
+    assert_eq!(fetched.content, "<div>From Ver</div>");
+
+    let mut note = Note {
+        object_id: ObjectId::from("n_ver_1"),
+        remote_object_id: Some(ObjectId::from("n_ver_1")),
+        parent_id: ObjectId::from("nb1"),
+        title: "Updated".into(),
+        brief: "Body".into(),
+        content: "<div>Body</div>".into(),
+        thumb: None,
+        thumb_path: None,
+        thumb_url: None,
+        source_url: None,
+        latitude: None,
+        longitude: None,
+        location: None,
+        owner: OwnerInfo::default(),
+        commit_msg: Some(r#"{"device":"PC Client","first_version":true,"listable":false}"#.into()),
+        acl: None,
+        perm: PermissionLevel::Rw,
+        ver: "sha_prev_2".into(),
+        mtime: 300,
+        ctime: 100,
+        recycle: false,
+        encrypt: false,
+        token: None,
+        individual_joined: false,
+        individual_shared: false,
+        archive: false,
+        empty: false,
+        tags: vec![],
+        attachments: BTreeMap::new(),
+    };
+    NoteApi.set(&client, &note, true).await.unwrap();
+    note.commit_msg = None;
+    NoteApi.set(&client, &note, true).await.unwrap();
+
+    let calls = seen_calls.lock().unwrap();
+    let set_calls: Vec<&String> = calls
+        .iter()
+        .filter(|r| r.contains("SYNO.NoteStation.Note") && r.contains("method=set"))
+        .collect();
+    assert_eq!(set_calls.len(), 2);
+    for req in set_calls {
+        let decoded = req
+            .replace("%22", "\"")
+            .replace("%3A", ":")
+            .replace("%2C", ",")
+            .replace("%7B", "{")
+            .replace("%7D", "}")
+            .replace('+', " ");
+        assert!(decoded.contains("commit_msg"), "set request missing commit_msg: {decoded}");
+        assert!(
+            decoded.contains("\"listable\":true"),
+            "set request must force listable:true: {decoded}"
+        );
+        assert!(
+            !decoded.contains("first_version"),
+            "set request must strip stale first_version: {decoded}"
+        );
+    }
+    assert!(
+        calls
+            .iter()
+            .any(|r| r.contains("method=get") && r.contains("sha_prev_2")),
+        "get_version must pass ver parameter"
+    );
 }

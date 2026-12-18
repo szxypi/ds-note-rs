@@ -195,6 +195,8 @@ impl DsNoteShell {
         self.ai_ui.profile_name_input.update(cx, |inp, cx| inp.set_text(profile.name, cx));
         self.ai_ui.profile_url_input.update(cx, |inp, cx| inp.set_text(profile.base_url, cx));
         self.ai_ui.profile_model_input.update(cx, |inp, cx| inp.set_text(profile.model, cx));
+        let max_toks = profile.max_tokens.map(|v| v.to_string()).unwrap_or_default();
+        self.ai_ui.profile_max_tokens_input.update(cx, |inp, cx| inp.set_text(max_toks, cx));
         self.ai_ui.api_key_input.update(cx, |inp, cx| inp.clear(cx));
     }
 
@@ -208,6 +210,24 @@ impl DsNoteShell {
         let model = self.ai_ui.profile_model_input.read(cx).text.trim().to_owned();
         if model.is_empty() || model == prev.default_model() {
             self.ai_ui.profile_model_input.update(cx, |inp, cx| inp.set_text(kind.default_model(), cx));
+        }
+    }
+
+    fn ai_parse_max_tokens(&self, cx: &Context<Self>) -> Result<Option<u32>, String> {
+        let raw = self.ai_ui.profile_max_tokens_input.read(cx).text.trim().to_owned();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        match raw.parse::<u32>() {
+            Ok(v) if v > 0 => Ok(Some(v)),
+            _ => Err(self
+                .state
+                .locale
+                .pick(
+                    "Max tokens must be a positive integer (or blank for model default).",
+                    "最大输出 Token 必须是正整数（或留空使用模型默认）。",
+                )
+                .to_owned()),
         }
     }
 
@@ -225,11 +245,18 @@ impl DsNoteShell {
         profile.name = self.ai_ui.profile_name_input.read(cx).text.trim().to_owned();
         profile.base_url = self.ai_ui.profile_url_input.read(cx).text.trim().to_owned();
         profile.model = self.ai_ui.profile_model_input.read(cx).text.trim().to_owned();
+        if let Ok(max_tokens) = self.ai_parse_max_tokens(cx) {
+            profile.max_tokens = max_tokens;
+        }
         profile.sanitize();
         Some(profile)
     }
 
     fn ai_save_profile(&mut self, cx: &mut Context<Self>) {
+        if let Err(msg) = self.ai_parse_max_tokens(cx) {
+            self.ai_ui.session.test_connection = AiTask::Failed(msg);
+            return;
+        }
         let Some(profile) = self.ai_form_profile(cx) else {
             return;
         };
