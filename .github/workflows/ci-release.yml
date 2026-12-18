@@ -182,9 +182,9 @@ jobs:
 
           $cliSmokeDir = Join-Path $env:RUNNER_TEMP "ds-note-cli-smoke"
           if (Test-Path $cliSmokeDir) { Remove-Item -Recurse -Force $cliSmokeDir }
-          & $cliExe --data-dir $cliSmokeDir notebook create --title "CI Smoke" | Out-Null
+          & $cliExe --data-dir $cliSmokeDir notebook create "CI Smoke" | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "CLI smoke notebook create failed" }
-          & $cliExe --data-dir $cliSmokeDir note create --notebook "CI Smoke" --title "Ping" --markdown "ok" | Out-Null
+          & $cliExe --data-dir $cliSmokeDir note create "Ping" --notebook "CI Smoke" --md "ok" | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "CLI smoke note create failed" }
           & $cliExe --data-dir $cliSmokeDir note list --notebook "CI Smoke" | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "CLI smoke note list failed" }
@@ -226,8 +226,8 @@ jobs:
 
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
-          target/release/ds-note-cli --data-dir "$SMOKE_DIR" notebook create --title "CI Smoke" >/dev/null
-          target/release/ds-note-cli --data-dir "$SMOKE_DIR" note create --notebook "CI Smoke" --title "Ping" --markdown "ok" >/dev/null
+          target/release/ds-note-cli --data-dir "$SMOKE_DIR" notebook create "CI Smoke" >/dev/null
+          target/release/ds-note-cli --data-dir "$SMOKE_DIR" note create "Ping" --notebook "CI Smoke" --md "ok" >/dev/null
           target/release/ds-note-cli --data-dir "$SMOKE_DIR" note list --notebook "CI Smoke" >/dev/null
           target/release/ds-note-cli --data-dir "$SMOKE_DIR" status >/dev/null
 
@@ -251,8 +251,8 @@ jobs:
 
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
-          target/release/ds-note-cli --data-dir "$SMOKE_DIR" notebook create --title "CI Smoke" >/dev/null
-          target/release/ds-note-cli --data-dir "$SMOKE_DIR" note create --notebook "CI Smoke" --title "Ping" --markdown "ok" >/dev/null
+          target/release/ds-note-cli --data-dir "$SMOKE_DIR" notebook create "CI Smoke" >/dev/null
+          target/release/ds-note-cli --data-dir "$SMOKE_DIR" note create "Ping" --notebook "CI Smoke" --md "ok" >/dev/null
           target/release/ds-note-cli --data-dir "$SMOKE_DIR" note list --notebook "CI Smoke" >/dev/null
           target/release/ds-note-cli --data-dir "$SMOKE_DIR" status >/dev/null
 

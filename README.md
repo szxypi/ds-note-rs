@@ -96,8 +96,8 @@ bash scripts/package-macos.sh
 ds-note-cli --data-dir /tmp/ds-note-demo status
 
 # 创建笔记本与笔记
-ds-note-cli --data-dir /tmp/ds-note-demo notebook create --title "工作笔记"
-ds-note-cli --data-dir /tmp/ds-note-demo note create --notebook "工作笔记" --title "Hello" --markdown "# Hi DS Note RS"
+ds-note-cli --data-dir /tmp/ds-note-demo notebook create "工作笔记"
+ds-note-cli --data-dir /tmp/ds-note-demo note create "Hello" --notebook "工作笔记" --md "# Hi DS Note RS"
 ds-note-cli --data-dir /tmp/ds-note-demo note list --notebook "工作笔记"
 ```
 
