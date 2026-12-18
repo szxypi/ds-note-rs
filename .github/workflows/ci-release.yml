@@ -171,13 +171,13 @@ jobs:
           $setupBuilt = "target/x86_64-pc-windows-msvc/release/ds-note-rs-setup.exe"
           $smokeDir = Join-Path $env:RUNNER_TEMP "ds-note-rs-smoke-install"
           if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
-          & $setupBuilt --silent --install-dir $smokeDir --no-shortcuts --no-registry
-          if ($LASTEXITCODE -ne 0) { throw "Installer silent install failed" }
+          $installProc = Start-Process -FilePath $setupBuilt -ArgumentList @("--silent", "--install-dir", $smokeDir, "--no-shortcuts", "--no-registry") -Wait -PassThru
+          if ($installProc.ExitCode -ne 0) { throw "Installer silent install failed (exit code $($installProc.ExitCode))" }
           if (-not (Test-Path (Join-Path $smokeDir "ds-note-rs.exe"))) {
             throw "Installed ds-note-rs.exe missing in $smokeDir"
           }
-          & $setupBuilt --uninstall --silent --install-dir $smokeDir --no-shortcuts --no-registry
-          if ($LASTEXITCODE -ne 0) { throw "Installer silent uninstall failed" }
+          $uninstallProc = Start-Process -FilePath $setupBuilt -ArgumentList @("--uninstall", "--silent", "--install-dir", $smokeDir, "--no-shortcuts", "--no-registry") -Wait -PassThru
+          if ($uninstallProc.ExitCode -ne 0) { throw "Installer silent uninstall failed (exit code $($uninstallProc.ExitCode))" }
           if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
 
           $cliSmokeDir = Join-Path $env:RUNNER_TEMP "ds-note-cli-smoke"
