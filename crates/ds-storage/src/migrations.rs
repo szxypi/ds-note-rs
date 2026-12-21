@@ -9,7 +9,7 @@ use ds_types::StorageError;
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// Latest SQLite schema version applied by [`run_migrations`].
-pub const CURRENT_SCHEMA_VERSION: u32 = 6;
+pub const CURRENT_SCHEMA_VERSION: u32 = 8;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -278,13 +278,54 @@ CREATE INDEX IF NOT EXISTS idx_note_local_version_note_mtime
     ON note_local_version(note_object_id, mtime DESC, id DESC);
 "#;
 
-const MIGRATIONS: [(u32, &str); 6] = [
+const MIGRATION_V7: &str = r#"
+CREATE TABLE IF NOT EXISTS ai_note_state (
+    note_object_id TEXT NOT NULL,
+    task_kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    note_mtime INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (note_object_id, task_kind)
+);
+CREATE TABLE IF NOT EXISTS ai_job_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    note_object_id TEXT NOT NULL,
+    task_kind TEXT NOT NULL,
+    target_lang TEXT NOT NULL DEFAULT '',
+    overwrite_target INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'queued',
+    error_msg TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_job_active_unique
+    ON ai_job_queue(note_object_id, task_kind, target_lang)
+    WHERE status IN ('queued', 'running');
+CREATE INDEX IF NOT EXISTS idx_ai_job_status_created
+    ON ai_job_queue(status, created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_ai_job_status_updated
+    ON ai_job_queue(status, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_ai_job_note_id
+    ON ai_job_queue(note_object_id);
+"#;
+
+const MIGRATION_V8: &str = r#"
+DROP INDEX IF EXISTS idx_ai_job_active_unique;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_job_active_unique
+    ON ai_job_queue(note_object_id, task_kind, target_lang, prompt_id, custom_instruction, overwrite_target)
+    WHERE status IN ('queued', 'running');
+"#;
+
+const MIGRATIONS: [(u32, &str); 8] = [
     (1, MIGRATION_V1),
     (2, MIGRATION_V2),
     (3, MIGRATION_V3),
     (4, MIGRATION_V4),
     (5, MIGRATION_V5),
     (6, MIGRATION_V6),
+    (7, MIGRATION_V7),
+    (8, MIGRATION_V8),
 ];
 
 /// Maps a `rusqlite::Error` into [`StorageError::Database`].
@@ -349,6 +390,10 @@ pub fn run_migrations(conn: &mut Connection) -> Result<u32, StorageError> {
     for (target_ver, sql) in MIGRATIONS {
         if version < target_ver {
             let tx = conn.transaction().map_err(db_err)?;
+            if target_ver == 8 {
+                ensure_ai_job_queue_column(&tx, "prompt_id", "TEXT NOT NULL DEFAULT ''")?;
+                ensure_ai_job_queue_column(&tx, "custom_instruction", "TEXT NOT NULL DEFAULT ''")?;
+            }
             tx.execute_batch(sql).map_err(db_err)?;
             tx.execute(
                 "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
@@ -363,4 +408,25 @@ pub fn run_migrations(conn: &mut Connection) -> Result<u32, StorageError> {
         }
     }
     Ok(version)
+}
+
+fn ensure_ai_job_queue_column(
+    tx: &rusqlite::Transaction<'_>,
+    column_name: &str,
+    column_def: &str,
+) -> Result<(), StorageError> {
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_job_queue') WHERE name = ?1)",
+            params![column_name],
+            |row| row.get(0),
+        )
+        .map_err(db_err)?;
+    if !exists {
+        tx.execute_batch(&format!(
+            "ALTER TABLE ai_job_queue ADD COLUMN {column_name} {column_def};"
+        ))
+        .map_err(db_err)?;
+    }
+    Ok(())
 }

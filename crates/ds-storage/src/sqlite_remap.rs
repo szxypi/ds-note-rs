@@ -40,6 +40,8 @@ pub(crate) fn remap_all_tables_in_tx(
         "UPDATE files_fts SET parent_id = ?2
          WHERE rowid IN (SELECT id FROM file WHERE parent_id = ?2)",
         "UPDATE note_local_version SET note_object_id = ?2 WHERE note_object_id = ?1",
+        "UPDATE OR IGNORE ai_note_state SET note_object_id = ?2 WHERE note_object_id = ?1",
+        "UPDATE OR IGNORE ai_job_queue SET note_object_id = ?2 WHERE note_object_id = ?1",
     ];
     for (idx, sql) in updates.iter().enumerate() {
         let count = tx
@@ -54,6 +56,16 @@ pub(crate) fn remap_all_tables_in_tx(
             file_remapped = true;
         }
         changed += count;
+    }
+    for del_sql in [
+        "DELETE FROM ai_note_state WHERE note_object_id = ?1",
+        "DELETE FROM ai_job_queue WHERE note_object_id = ?1",
+    ] {
+        changed += tx
+            .prepare_cached(del_sql)
+            .map_err(db_err)?
+            .execute(params![local])
+            .map_err(db_err)?;
     }
 
     let old_thumb = format!("blobs/thumbs/{local}.png");

@@ -1,5 +1,8 @@
 //! Cross-crate storage, blob, vault, and sync boundary traits.
 
+use crate::ai_models::{
+    AiBackgroundJob, AiBackgroundJobDraft, AiBgTaskKind, AiJobQueueCounts, AiNoteTaskState,
+};
 use crate::error::StorageError;
 use crate::id::ObjectId;
 use crate::models::{
@@ -373,6 +376,142 @@ pub trait NoteStore: Send + Sync {
     fn reset_sync_backoff(&self) -> Result<usize, StorageError> {
         Ok(0)
     }
+
+    /// Enqueues persistent background AI jobs (deduplicated per active `(note_id, kind, target_lang)`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if persistence fails.
+    fn enqueue_ai_jobs(&self, _jobs: &[AiBackgroundJobDraft]) -> Result<usize, StorageError> {
+        Ok(0)
+    }
+
+    /// Lists recent background AI jobs ordered with active/queued jobs first.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if querying fails.
+    fn list_ai_jobs(&self, _limit: usize) -> Result<Vec<AiBackgroundJob>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Atomically claims the oldest queued background AI job and marks it `running`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if querying or updating fails.
+    fn claim_next_ai_job(&self) -> Result<Option<AiBackgroundJob>, StorageError> {
+        Ok(None)
+    }
+
+    /// Resets any `running` background AI jobs left open by an interrupted session back to `queued`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if updating fails.
+    fn reset_running_ai_jobs(&self) -> Result<usize, StorageError> {
+        Ok(0)
+    }
+
+    /// Records completion or failure of a background AI job and updates per-note AI state.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if updating fails.
+    fn complete_ai_job(
+        &self,
+        _job_id: i64,
+        _note_id: &ObjectId,
+        _kind: AiBgTaskKind,
+        _note_mtime: i64,
+        _error_msg: Option<&str>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Marks per-note AI processing status directly (e.g. after single-note UI AI actions).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if updating fails.
+    fn set_ai_note_state(
+        &self,
+        _note_id: &ObjectId,
+        _kind: AiBgTaskKind,
+        _note_mtime: i64,
+        _error_msg: Option<&str>,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Re-queues failed background AI jobs (optionally filtered to `kind`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if updating fails.
+    fn retry_failed_ai_jobs(&self, _kind: Option<AiBgTaskKind>) -> Result<usize, StorageError> {
+        Ok(0)
+    }
+
+    /// Removes completed/failed history rows from the background AI queue.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if deleting fails.
+    fn clear_finished_ai_jobs(&self) -> Result<usize, StorageError> {
+        Ok(0)
+    }
+
+    /// Cancels queued (waiting) background AI jobs (optionally filtered to `kind`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if deleting fails.
+    fn cancel_queued_ai_jobs(&self, _kind: Option<AiBgTaskKind>) -> Result<usize, StorageError> {
+        Ok(0)
+    }
+
+    /// Lists all persisted per-note AI task states.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if querying fails.
+    fn list_ai_note_states(&self) -> Result<Vec<AiNoteTaskState>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Returns exact row counts grouped by job status across the entire AI job queue.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if querying fails.
+    fn ai_job_queue_counts(&self) -> Result<AiJobQueueCounts, StorageError> {
+        Ok(AiJobQueueCounts::default())
+    }
+
+    /// Lists distinct note IDs that have a failed background job for `kind`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if querying fails.
+    fn list_failed_ai_job_note_ids(
+        &self,
+        _kind: AiBgTaskKind,
+    ) -> Result<std::collections::HashSet<ObjectId>, StorageError> {
+        Ok(std::collections::HashSet::new())
+    }
+
+    /// Carries forward `succeeded` per-note AI states that were fresh at `prev_mtime`
+    /// to `new_mtime` when an automated AI write-back advances the note's `mtime`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if updating fails.
+    fn advance_fresh_ai_note_states(
+        &self,
+        _note_id: &ObjectId,
+        _prev_mtime: i64,
+        _new_mtime: i64,
+    ) -> Result<usize, StorageError> {
+        Ok(0)
+    }
+
+    /// Returns IDs of notes that are read-only, recycled, archived, or encrypted.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if querying fails.
+    fn list_non_writable_or_encrypted_note_ids(
+        &self,
+    ) -> Result<std::collections::HashSet<ObjectId>, StorageError> {
+        Ok(std::collections::HashSet::new())
+    }
 }
 
 /// Atomic local filesystem storage for note HTML, thumbnails, and attachments.
@@ -576,20 +715,7 @@ mod tests {
                 .notes
                 .values()
                 .filter(|n| n.recycle == recycle)
-                .map(|n| NoteSummary {
-                    object_id: n.object_id.clone(),
-                    parent_id: n.parent_id.clone(),
-                    title: n.title.clone(),
-                    brief: n.brief.clone(),
-                    thumb_path: n.thumb_path.clone(),
-                    mtime: n.mtime,
-                    ctime: n.ctime,
-                    recycle: n.recycle,
-                    encrypt: n.encrypt,
-                    archive: n.archive,
-                    tags: n.tags.clone(),
-                    attachment_count: n.attachments.len(),
-                })
+                .map(Note::to_summary)
                 .collect())
         }
 

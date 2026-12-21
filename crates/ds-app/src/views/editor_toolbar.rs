@@ -1,5 +1,6 @@
 //! Editor top action bar delegating formatting controls to `editor_fmt`.
 
+use crate::ai_i18n::{AiText, ai_t};
 use crate::ai_state::AiAction;
 use crate::i18n_ui::{UiLocaleExt, tr};
 use crate::rich_model::BlockAlign;
@@ -338,18 +339,18 @@ fn render_ai_menu<T: 'static>(
             .child(
                 div().p_2().rounded(px(6.0)).bg(theme.warning_soft).flex().items_start().gap_2()
                     .child(svg_icon("icons/lock.svg", 14.0, theme.warning))
-                    .child(div().flex_1().text_size(px(12.5)).text_color(theme.warning).child(loc.pick(
-                        "AI is disabled for encrypted notes. Their content never leaves this device.",
-                        "加密笔记已禁用 AI，其内容不会离开本机。",
-                    ))),
+                    .child(div().flex_1().text_size(px(12.5)).text_color(theme.warning).child(
+                        ai_t(loc, AiText::EncryptedNoteBanner),
+                    )),
             )
             .into_any_element();
     }
     let items = [
-        ("ed-ai-rewrite", "icons/sparkles.svg", loc.pick("Rewrite / custom prompt…", "改写 / 自定义提示词…"), AiAction::OpenRewrite),
-        ("ed-ai-title", "icons/type.svg", loc.pick("Title & summary", "生成标题与摘要"), AiAction::OpenTitleSummary),
-        ("ed-ai-todos", "icons/todo.svg", loc.pick("Extract to-dos", "提取待办"), AiAction::OpenExtractTodos),
-        ("ed-ai-tags", "icons/tag.svg", loc.pick("Suggest tags & notebook", "推荐标签与笔记本"), AiAction::OpenAutoTag),
+        ("ed-ai-rewrite", "icons/sparkles.svg", ai_t(loc, AiText::MenuRewrite), AiAction::OpenRewrite),
+        ("ed-ai-translate", "icons/globe.svg", ai_t(loc, AiText::MenuTranslate), AiAction::OpenTranslate),
+        ("ed-ai-title", "icons/type.svg", ai_t(loc, AiText::MenuTitleSummary), AiAction::OpenTitleSummary),
+        ("ed-ai-todos", "icons/todo.svg", ai_t(loc, AiText::MenuExtractTodos), AiAction::OpenExtractTodos),
+        ("ed-ai-tags", "icons/tag.svg", ai_t(loc, AiText::MenuAutoTag), AiAction::OpenAutoTag),
     ];
     for (key, path, label, action) in items {
         let cb = on_action.clone();

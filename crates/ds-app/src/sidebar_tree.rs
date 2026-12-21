@@ -66,12 +66,19 @@ pub enum SidebarRow {
         label: SharedString,
         count: SharedString,
     },
+    TagsHeader {
+        label: SharedString,
+        count: SharedString,
+        collapsed: bool,
+    },
     Tag {
         row_key: usize,
         full_path: SharedString,
         label: SharedString,
         count: Option<SharedString>,
         indent: usize,
+        has_children: bool,
+        collapsed: bool,
     },
     RecycleBin {
         label: SharedString,
@@ -103,6 +110,7 @@ pub struct CachedTagNode {
     pub label: SharedString,
     pub count: Option<SharedString>,
     pub indent: usize,
+    pub has_children: bool,
 }
 
 /// Level 1 grouped sidebar snapshot rebuilt only on data/user/overdue-minute changes.
@@ -114,6 +122,7 @@ pub struct SidebarGroupedData {
     pub joined_by_owner: Vec<(String, usize)>,
     pub smart_notebooks: Vec<CachedSmartNotebookItem>,
     pub tag_nodes: Vec<CachedTagNode>,
+    pub total_tags: usize,
     pub active_todos: usize,
     pub starred_todos: usize,
     pub overdue_todos: usize,
@@ -137,6 +146,8 @@ pub struct SidebarTreeInput<'a> {
     pub total_active_notes: usize,
     pub trash_notes: usize,
     pub collapsed_stacks: &'a HashSet<String>,
+    pub tags_section_collapsed: bool,
+    pub collapsed_tags: &'a HashSet<String>,
     pub notebook_order: &'a [ObjectId],
     pub stack_order: &'a [String],
 }
@@ -158,6 +169,7 @@ pub struct SidebarTreeCache {
     l2_view_revision: u64,
     l2_locale: Option<UiLocale>,
     l2_todo_show_badge: bool,
+    l2_tags_section_collapsed: bool,
     rows: Arc<Vec<SidebarRow>>,
 
     l1_rebuilds: u64,
@@ -203,7 +215,8 @@ impl SidebarTreeCache {
             || self.l2_l1_generation != self.l1_generation
             || self.l2_view_revision != input.view_revision
             || self.l2_locale != Some(input.locale)
-            || self.l2_todo_show_badge != input.todo_show_badge;
+            || self.l2_todo_show_badge != input.todo_show_badge
+            || self.l2_tags_section_collapsed != input.tags_section_collapsed;
 
         if need_l2 {
             self.rows = Arc::new(build_sidebar_rows(
@@ -211,12 +224,15 @@ impl SidebarTreeCache {
                 input.locale,
                 input.todo_show_badge,
                 input.collapsed_stacks,
+                input.tags_section_collapsed,
+                input.collapsed_tags,
             ));
             self.l2_valid = true;
             self.l2_l1_generation = self.l1_generation;
             self.l2_view_revision = input.view_revision;
             self.l2_locale = Some(input.locale);
             self.l2_todo_show_badge = input.todo_show_badge;
+            self.l2_tags_section_collapsed = input.tags_section_collapsed;
             self.l2_rebuilds += 1;
         }
 
@@ -327,6 +343,7 @@ mod tests {
             mk_todo("t3", true, true, Some(100)),
         ];
         let mut collapsed = HashSet::new();
+        let empty_collapsed_tags = HashSet::new();
         let mut cache = SidebarTreeCache::default();
         macro_rules! mk_input {
             ($data_rev:expr, $view_rev:expr, $locale:expr, $badge:expr, $col:expr) => {
@@ -344,6 +361,8 @@ mod tests {
                     total_active_notes: 42,
                     trash_notes: 3,
                     collapsed_stacks: $col,
+                    tags_section_collapsed: false,
+                    collapsed_tags: &empty_collapsed_tags,
                     notebook_order: &[],
                     stack_order: &[],
                 }
@@ -431,6 +450,8 @@ mod tests {
                 total_active_notes: 12,
                 trash_notes: 0,
                 collapsed_stacks: &collapsed,
+                tags_section_collapsed: false,
+                collapsed_tags: &collapsed,
                 notebook_order: &[],
                 stack_order: &[],
             },
@@ -465,6 +486,8 @@ mod tests {
                 total_active_notes: 1,
                 trash_notes: 0,
                 collapsed_stacks: &collapsed,
+                tags_section_collapsed: false,
+                collapsed_tags: &collapsed,
                 notebook_order: &[],
                 stack_order: &[],
             },
@@ -490,6 +513,8 @@ mod tests {
                 total_active_notes: 1,
                 trash_notes: 0,
                 collapsed_stacks: &collapsed,
+                tags_section_collapsed: false,
+                collapsed_tags: &collapsed,
                 notebook_order: &[],
                 stack_order: &[],
             },
@@ -536,6 +561,8 @@ mod tests {
                 total_active_notes: 8,
                 trash_notes: 0,
                 collapsed_stacks: &collapsed,
+                tags_section_collapsed: false,
+                collapsed_tags: &collapsed,
                 notebook_order: &notebook_order,
                 stack_order: &stack_order,
             },
@@ -571,5 +598,133 @@ mod tests {
                 "nb_u3",
             ]
         );
+    }
+
+    #[test]
+    fn collapsing_tags_section_and_nested_parent_tags_uses_level2_only() {
+        // Deliberately unsorted so parent-child detection is verified regardless of input order.
+        let tags = vec![
+            mk_tag("a/b/c", 3),
+            mk_tag("a/x", 2),
+            mk_tag("a", 5),
+            mk_tag("ab/y", 1),
+        ];
+        let empty_stacks = HashSet::new();
+        let mut collapsed_tags = HashSet::new();
+        let mut cache = SidebarTreeCache::default();
+
+        let expanded = cache.ensure_at(
+            &SidebarTreeInput {
+                data_revision: 1,
+                view_revision: 0,
+                current_user: "scott",
+                locale: UiLocale::En,
+                todo_show_badge: false,
+                notebooks: &[],
+                smart_notebooks: &[],
+                tags: &tags,
+                shortcuts_count: 0,
+                todos: &[],
+                total_active_notes: 0,
+                trash_notes: 0,
+                collapsed_stacks: &empty_stacks,
+                tags_section_collapsed: false,
+                collapsed_tags: &collapsed_tags,
+                notebook_order: &[],
+                stack_order: &[],
+            },
+            100,
+        );
+        assert_eq!((cache.level1_rebuilds(), cache.level2_rebuilds()), (1, 1));
+        assert!(expanded.iter().any(|r| matches!(
+            r,
+            SidebarRow::TagsHeader { count, collapsed: false, .. } if count.as_ref() == "4"
+        )));
+        let node_flags: Vec<(&str, bool, bool)> = expanded
+            .iter()
+            .filter_map(|r| match r {
+                SidebarRow::Tag { full_path, has_children, collapsed, .. } => {
+                    Some((full_path.as_ref(), *has_children, *collapsed))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            node_flags,
+            vec![
+                ("a", true, false),
+                ("a/b", true, false),
+                ("a/b/c", false, false),
+                ("a/x", false, false),
+                ("ab", true, false),
+                ("ab/y", false, false),
+            ]
+        );
+
+        // Collapsing "a" hides "a/b", "a/b/c", "a/x" but keeps "a", "ab", and "ab/y".
+        collapsed_tags.insert("a".to_owned());
+        let nested_col = cache.ensure_at(
+            &SidebarTreeInput {
+                data_revision: 1,
+                view_revision: 1,
+                current_user: "scott",
+                locale: UiLocale::En,
+                todo_show_badge: false,
+                notebooks: &[],
+                smart_notebooks: &[],
+                tags: &tags,
+                shortcuts_count: 0,
+                todos: &[],
+                total_active_notes: 0,
+                trash_notes: 0,
+                collapsed_stacks: &empty_stacks,
+                tags_section_collapsed: false,
+                collapsed_tags: &collapsed_tags,
+                notebook_order: &[],
+                stack_order: &[],
+            },
+            100,
+        );
+        assert_eq!((cache.level1_rebuilds(), cache.level2_rebuilds()), (1, 2));
+        let visible_paths: Vec<(&str, bool)> = nested_col
+            .iter()
+            .filter_map(|r| match r {
+                SidebarRow::Tag { full_path, collapsed, .. } => {
+                    Some((full_path.as_ref(), *collapsed))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(visible_paths, vec![("a", true), ("ab", false), ("ab/y", false)]);
+
+        // Collapsing entire Tags section hides all Tag rows while keeping TagsHeader count = 4.
+        let sec_col = cache.ensure_at(
+            &SidebarTreeInput {
+                data_revision: 1,
+                view_revision: 1,
+                current_user: "scott",
+                locale: UiLocale::En,
+                todo_show_badge: false,
+                notebooks: &[],
+                smart_notebooks: &[],
+                tags: &tags,
+                shortcuts_count: 0,
+                todos: &[],
+                total_active_notes: 0,
+                trash_notes: 0,
+                collapsed_stacks: &empty_stacks,
+                tags_section_collapsed: true,
+                collapsed_tags: &collapsed_tags,
+                notebook_order: &[],
+                stack_order: &[],
+            },
+            100,
+        );
+        assert_eq!((cache.level1_rebuilds(), cache.level2_rebuilds()), (1, 3));
+        assert!(sec_col.iter().any(|r| matches!(
+            r,
+            SidebarRow::TagsHeader { count, collapsed: true, .. } if count.as_ref() == "4"
+        )));
+        assert!(!sec_col.iter().any(|r| matches!(r, SidebarRow::Tag { .. })));
     }
 }

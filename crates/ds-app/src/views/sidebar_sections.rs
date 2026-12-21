@@ -1,5 +1,6 @@
 //! Virtualized sidebar row rendering for [`SidebarRow`] items inside `uniform_list`.
 
+use crate::i18n_ui::{UiLocale, UiLocaleExt};
 use crate::sidebar_tree::{SIDEBAR_ROW_HEIGHT, SidebarRow};
 use crate::state::{NewItemKind, SidebarContextTarget, SidebarNav};
 use crate::theme::DsTheme;
@@ -19,6 +20,7 @@ use gpui::{
 use std::rc::Rc;
 
 pub(crate) type RcRefArgCb<T, A> = Rc<dyn Fn(&mut T, &A, &mut Context<T>)>;
+pub(crate) type RcVoidCb<T> = Rc<dyn Fn(&mut T, &mut Context<T>)>;
 pub(crate) type RcReorderNbCb<T> =
     Rc<dyn Fn(&mut T, &DraggedNotebookId, ObjectId, bool, &mut Context<T>)>;
 pub(crate) type RcReorderStackCb<T> =
@@ -47,12 +49,15 @@ impl gpui::Render for StackDragPreviewView {
 }
 
 pub(crate) struct SidebarRowContext<'a, T: 'static> {
+    pub locale: UiLocale,
     pub active_nav: &'a SidebarNav,
     pub drop_indicator: Option<&'a SidebarDropIndicator>,
     pub theme: &'a DsTheme,
     pub view_entity: &'a Entity<T>,
     pub sel_nav: &'a RcArgCb<T, SidebarNav>,
     pub tog_stack: &'a RcArgCb<T, String>,
+    pub tog_tags_section: &'a RcVoidCb<T>,
+    pub tog_tag: &'a RcArgCb<T, String>,
     pub new_cb: &'a RcArgCb<T, NewItemKind>,
     pub ctx_cb: &'a RcArgRefCb<T, SidebarContextTarget, MouseDownEvent>,
     pub drag_hover: &'a RcArgCb<T, Option<SidebarDropIndicator>>,
@@ -154,7 +159,6 @@ pub(crate) fn render_sidebar_row<T: 'static>(
         SidebarRow::SectionHeader { id, label } => {
             let mut hdr = attach_clear_hover(section_header(id, label.clone(), theme), c);
             let add_action = match *id {
-                "nav-sec-tags" => Some(("sidebar-add-tag", NewItemKind::Tag)),
                 "nav-sec-smart" => Some(("sidebar-add-smart", NewItemKind::SmartNotebook)),
                 _ => None,
             };
@@ -660,24 +664,169 @@ pub(crate) fn render_sidebar_row<T: 'static>(
             );
             wrap_row(item, None, None, theme.primary)
         }
-        SidebarRow::Tag { row_key, full_path, label, count, indent } => {
-            let active = matches!(c.active_nav, SidebarNav::Tag(t) if t == full_path.as_ref());
-            let (t_nav, t_ctx, t_drop) = (full_path.clone(), full_path.clone(), full_path.clone());
-            let (ve_clk, ve_ctx, ve_drop) = (c.view_entity.clone(), c.view_entity.clone(), c.view_entity.clone());
-            let (f_sel, f_ctx, f_drop) = (c.sel_nav.clone(), c.ctx_cb.clone(), c.drop_tag.clone());
-            let (primary_soft, primary) = (theme.primary_soft, theme.primary);
-            let item = attach_clear_hover(
-                nav_row(
-                    ("nav-tag", *row_key),
-                    label.clone(),
-                    "icons/tag.svg",
-                    count.clone(),
-                    active,
-                    *indent,
-                    NavRowStyle::default(),
-                    theme,
-                    move |_, _, cx: &mut App| ve_clk.update(cx, |this, cx| f_sel(this, SidebarNav::Tag(t_nav.to_string()), cx)),
+        SidebarRow::TagsHeader { label, count, collapsed } => {
+            let (ve_tog, ve_add, f_tog, f_add) = (
+                c.view_entity.clone(),
+                c.view_entity.clone(),
+                c.tog_tags_section.clone(),
+                c.new_cb.clone(),
+            );
+            let chev = if *collapsed { "icons/chevron-right.svg" } else { "icons/chevron-down.svg" };
+            let tip = if *collapsed {
+                c.locale.pick("Expand tags", "展开标签")
+            } else {
+                c.locale.pick("Collapse tags", "折叠标签")
+            };
+            let hover_bg = theme.sidebar_hover;
+            let mut right = div().flex().items_center().gap_1().flex_none();
+            if let Some(pill) = count_pill(count.clone(), false, false, theme) {
+                right = right.child(pill);
+            }
+            right = right.child(section_header_add_btn(
+                "sidebar-add-tag",
+                theme,
+                move |_, _, cx: &mut App| {
+                    cx.stop_propagation();
+                    ve_add.update(cx, |this, cx| f_add(this, NewItemKind::Tag, cx));
+                },
+            ));
+            let row = div()
+                .id("nav-sec-tags")
+                .w_full()
+                .h(px(28.0))
+                .px_2()
+                .rounded(px(8.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .cursor_pointer()
+                .tooltip(hint(tip))
+                .hover(move |s| s.bg(hover_bg))
+                .active(|s| s.bg(theme.sidebar_active))
+                .on_click(move |_, _, cx: &mut App| {
+                    ve_tog.update(cx, |this, cx| f_tog(this, cx));
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_none()
+                                .child(svg_icon(chev, 13.0, theme.muted)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.muted)
+                                .child(label.clone()),
+                        ),
                 )
+                .child(right);
+            attach_clear_hover(
+                div()
+                    .w_full()
+                    .h(px(SIDEBAR_ROW_HEIGHT))
+                    .px_2()
+                    .pt_2()
+                    .flex()
+                    .items_center()
+                    .child(row),
+                c,
+            )
+            .into_any_element()
+        }
+        SidebarRow::Tag { row_key, full_path, label, count, indent, has_children, collapsed } => {
+            let active = matches!(c.active_nav, SidebarNav::Tag(t) if t == full_path.as_ref());
+            let (t_nav, t_tog, t_tog_btn, t_ctx, t_drop) = (
+                full_path.clone(),
+                full_path.clone(),
+                full_path.clone(),
+                full_path.clone(),
+                full_path.clone(),
+            );
+            let (ve_clk, ve_tog, ve_ctx, ve_drop) = (
+                c.view_entity.clone(),
+                c.view_entity.clone(),
+                c.view_entity.clone(),
+                c.view_entity.clone(),
+            );
+            let (f_sel, f_tog, f_tog_btn, f_ctx, f_drop) = (
+                c.sel_nav.clone(),
+                c.tog_tag.clone(),
+                c.tog_tag.clone(),
+                c.ctx_cb.clone(),
+                c.drop_tag.clone(),
+            );
+            let (primary_soft, primary) = (theme.primary_soft, theme.primary);
+            let left_pad = (8.0 + (*indent as f32 * 16.0)).min(56.0);
+            let icon_color = if active { theme.primary } else { theme.text_secondary };
+            let text_color = if active { theme.primary } else { theme.text };
+            let hover_bg = if active { theme.sidebar_active } else { theme.sidebar_hover };
+            let is_parent = *has_children;
+            let chev_slot = if is_parent {
+                let chev = if *collapsed { "icons/chevron-right.svg" } else { "icons/chevron-down.svg" };
+                let tip = if *collapsed {
+                    c.locale.pick("Expand subtags", "展开子标签")
+                } else {
+                    c.locale.pick("Collapse subtags", "折叠子标签")
+                };
+                div()
+                    .id(("nav-tag-chev", *row_key))
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_none()
+                    .tooltip(hint(tip))
+                    .hover(|s| s.bg(theme.control_hover_bg))
+                    .on_click(move |_, _, cx: &mut App| {
+                        cx.stop_propagation();
+                        ve_tog.update(cx, |this, cx| f_tog_btn(this, t_tog_btn.to_string(), cx));
+                    })
+                    .child(svg_icon(chev, 12.5, theme.muted))
+                    .into_any_element()
+            } else {
+                div().w(px(18.0)).h(px(18.0)).flex_none().into_any_element()
+            };
+            let mut tag_row = div()
+                .id(("nav-tag", *row_key))
+                .w_full()
+                .h(px(34.0))
+                .pl(px(left_pad))
+                .pr_3()
+                .rounded(px(8.0))
+                .tooltip(hint(label.clone()))
+                .tooltip_show_delay(std::time::Duration::from_millis(750))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .cursor_pointer()
+                .bg(if active { theme.sidebar_active } else { gpui::transparent_black() })
+                .hover(move |s| s.bg(hover_bg))
+                .active(|s| s.bg(theme.sidebar_active))
+                .on_click(move |ev: &ClickEvent, _, cx: &mut App| {
+                    if is_parent && ev.click_count() >= 2 {
+                        ve_clk.update(cx, |this, cx| f_tog(this, t_tog.to_string(), cx));
+                    } else {
+                        ve_clk.update(cx, |this, cx| f_sel(this, SidebarNav::Tag(t_nav.to_string()), cx));
+                    }
+                })
                 .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, _, cx: &mut App| {
                     ve_ctx.update(cx, |this, cx| f_ctx(this, SidebarContextTarget::Tag(t_ctx.to_string()), ev, cx));
                 })
@@ -691,9 +840,32 @@ pub(crate) fn render_sidebar_row<T: 'static>(
                 })
                 .on_drop(move |payload: &DraggedNoteIds, _, cx: &mut App| {
                     ve_drop.update(cx, |this, cx| f_drop(this, payload, t_drop.to_string(), cx));
-                }),
-                c,
-            );
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .min_w_0()
+                        .flex_1()
+                        .child(chev_slot)
+                        .child(svg_icon("icons/tag.svg", 16.0, icon_color))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .pl_1()
+                                .text_size(px(14.0))
+                                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                .text_color(text_color)
+                                .child(label.clone()),
+                        ),
+                );
+            if let Some(pill) = count.clone().and_then(|n| count_pill(n, active, false, theme)) {
+                tag_row = tag_row.child(pill);
+            }
+            let item = attach_clear_hover(tag_row, c);
             wrap_row(item, None, None, theme.primary)
         }
         SidebarRow::RecycleBin { label, count } => {

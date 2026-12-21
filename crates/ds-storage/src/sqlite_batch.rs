@@ -478,6 +478,8 @@ pub(crate) fn clear_account_data_in_tx(
 
     for sql in [
         "DELETE FROM sync",
+        "DELETE FROM ai_job_queue",
+        "DELETE FROM ai_note_state",
         "DELETE FROM note_local_version",
         "DELETE FROM notes_fts",
         "DELETE FROM files_fts",

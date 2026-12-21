@@ -200,6 +200,27 @@ impl std::fmt::Debug for Note {
     }
 }
 
+impl Note {
+    /// Projects this full note into a lightweight [`NoteSummary`] row.
+    #[must_use]
+    pub fn to_summary(&self) -> NoteSummary {
+        NoteSummary {
+            object_id: self.object_id.clone(),
+            parent_id: self.parent_id.clone(),
+            title: self.title.clone(),
+            brief: self.brief.clone(),
+            thumb_path: self.thumb_path.clone(),
+            mtime: self.mtime,
+            ctime: self.ctime,
+            recycle: self.recycle,
+            encrypt: self.encrypt,
+            archive: self.archive,
+            tags: self.tags.clone(),
+            attachment_count: self.attachments.len(),
+        }
+    }
+}
+
 /// Lightweight note list row used by Snippet and Card views.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NoteSummary {

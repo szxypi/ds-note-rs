@@ -113,6 +113,7 @@ pub(crate) fn build_grouped_data(
         .collect();
 
     let mut seen_paths: HashSet<&str> = HashSet::with_capacity(input.tags.len().saturating_mul(2));
+    let mut parent_paths: HashSet<&str> = HashSet::with_capacity(input.tags.len());
     let mut tag_nodes = Vec::with_capacity(input.tags.len().saturating_mul(2));
     for tag in input.tags {
         let title = tag.title.as_str();
@@ -120,12 +121,14 @@ pub(crate) fn build_grouped_data(
         let mut depth = 0usize;
         for slash in memchr::memchr_iter(b'/', title.as_bytes()) {
             let prefix_path = &title[..slash];
+            parent_paths.insert(prefix_path);
             if seen_paths.insert(prefix_path) {
                 tag_nodes.push(CachedTagNode {
                     full_path: SharedString::from(prefix_path.to_owned()),
                     label: SharedString::from(title[start..slash].to_owned()),
                     count: None,
                     indent: depth.min(3),
+                    has_children: true,
                 });
             }
             start = slash + 1;
@@ -137,7 +140,13 @@ pub(crate) fn build_grouped_data(
                 label: SharedString::from(title[start..].to_owned()),
                 count: Some(SharedString::from(tag.item_count.to_string())),
                 indent: depth.min(3),
+                has_children: false,
             });
+        }
+    }
+    for node in &mut tag_nodes {
+        if !node.has_children && parent_paths.contains(node.full_path.as_ref()) {
+            node.has_children = true;
         }
     }
 
@@ -170,6 +179,7 @@ pub(crate) fn build_grouped_data(
         joined_by_owner: joined_map.into_iter().collect(),
         smart_notebooks,
         tag_nodes,
+        total_tags: input.tags.len(),
         active_todos,
         starred_todos,
         overdue_todos,
@@ -179,17 +189,32 @@ pub(crate) fn build_grouped_data(
     }
 }
 
+fn has_collapsed_ancestor(path: &str, collapsed_tags: &HashSet<String>) -> bool {
+    if collapsed_tags.is_empty() {
+        return false;
+    }
+    memchr::memchr_iter(b'/', path.as_bytes())
+        .any(|slash| collapsed_tags.contains(&path[..slash]))
+}
+
 pub(crate) fn build_sidebar_rows(
     g: &SidebarGroupedData,
     locale: UiLocale,
     show_badge: bool,
     collapsed_stacks: &HashSet<String>,
+    tags_section_collapsed: bool,
+    collapsed_tags: &HashSet<String>,
 ) -> Vec<SidebarRow> {
     let stack_rows: usize = g
         .stack_groups
         .iter()
         .map(|(name, nbs)| 1 + if collapsed_stacks.contains(name) { 0 } else { nbs.len() })
         .sum();
+    let tag_rows_cap = if tags_section_collapsed {
+        0
+    } else {
+        g.tag_nodes.len()
+    };
     let exact_cap = 9
         + stack_rows
         + g.unstacked.len()
@@ -209,7 +234,7 @@ pub(crate) fn build_sidebar_rows(
             1 + g.joined_by_owner.len()
         }
         + 1
-        + g.tag_nodes.len()
+        + tag_rows_cap
         + 1;
     let mut rows = Vec::with_capacity(exact_cap);
 
@@ -364,15 +389,27 @@ pub(crate) fn build_sidebar_rows(
         }
     }
 
-    push_hdr(&mut rows, "nav-sec-tags", "tags");
-    for (idx, node) in g.tag_nodes.iter().enumerate() {
-        rows.push(SidebarRow::Tag {
-            row_key: idx + 1,
-            full_path: node.full_path.clone(),
-            label: node.label.clone(),
-            count: node.count.clone(),
-            indent: node.indent,
-        });
+    rows.push(SidebarRow::TagsHeader {
+        label: SharedString::from(tr(locale, "tags").to_uppercase()),
+        count: SharedString::from(g.total_tags.to_string()),
+        collapsed: tags_section_collapsed,
+    });
+    if !tags_section_collapsed {
+        for (idx, node) in g.tag_nodes.iter().enumerate() {
+            if has_collapsed_ancestor(node.full_path.as_ref(), collapsed_tags) {
+                continue;
+            }
+            let collapsed = node.has_children && collapsed_tags.contains(node.full_path.as_ref());
+            rows.push(SidebarRow::Tag {
+                row_key: idx + 1,
+                full_path: node.full_path.clone(),
+                label: node.label.clone(),
+                count: node.count.clone(),
+                indent: node.indent,
+                has_children: node.has_children,
+                collapsed,
+            });
+        }
     }
     rows.push(SidebarRow::RecycleBin {
         label: SharedString::from(tr(locale, "recycle_bin")),

@@ -770,6 +770,7 @@ fn cli_ai_batch_skips_encrypted_and_direct_commands_reject_with_exit_3() {
         vec!["ai", "tag", "enc_flag_1"],
         vec!["ai", "todos", "enc_flag_1"],
         vec!["ai", "run", "enc_flag_1", "--prompt", "rewrite_polish"],
+        vec!["ai", "translate", "enc_flag_1", "--to", "ja"],
         vec!["ai", "synthesize", "--note", &p1_id, "--note", "enc_flag_1"],
     ] {
         let err = run_err(dir, &args);
@@ -865,4 +866,500 @@ fn cli_ai_batch_skips_encrypted_and_direct_commands_reject_with_exit_3() {
         run_ok(dir, &["todo", "list"])["todos"].as_array().unwrap().len(),
         1
     );
+}
+
+#[test]
+fn cli_ai_batch_rewrite_loads_builtin_and_custom_templates() {
+    let server = MockAiServer::start(|req| {
+        if req.body.contains("CUSTOM_EXEC_MARKER") {
+            "Executive rewritten content.".to_owned()
+        } else {
+            "Polished rewritten content.".to_owned()
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    run_ok(
+        dir,
+        &[
+            "ai",
+            "config",
+            "set-provider",
+            "--id",
+            "mock-rw",
+            "--kind",
+            "openai",
+            "--base-url",
+            &server.base_url,
+            "--model",
+            "mock-gpt",
+            "--api-key",
+            "sk-rw-test",
+            "--activate",
+        ],
+    );
+    run_ok(dir, &["notebook", "create", "RewriteVault"]);
+    let n1 = run_ok(
+        dir,
+        &[
+            "note",
+            "create",
+            "Original One",
+            "--notebook",
+            "RewriteVault",
+            "--md",
+            "Rough draft one",
+        ],
+    );
+    let n1_id = n1["object_id"].as_str().unwrap().to_owned();
+    let _n2 = run_ok(
+        dir,
+        &[
+            "note",
+            "create",
+            "Original Two",
+            "--notebook",
+            "RewriteVault",
+            "--md",
+            "Rough draft two",
+        ],
+    );
+
+    // Register a custom prompt template.
+    run_ok(
+        dir,
+        &[
+            "ai",
+            "prompt",
+            "add",
+            "exec_polish",
+            "--name",
+            "Executive Polish",
+            "--template",
+            "CUSTOM_EXEC_MARKER\n{{content}}",
+            "--scope",
+            "note",
+        ],
+    );
+
+    // Default batch rewrite uses built-in rewrite_polish and saves new copies with --create-note.
+    let res_builtin = run_ok(
+        dir,
+        &[
+            "ai",
+            "batch",
+            "--action",
+            "rewrite",
+            "--notebook",
+            "RewriteVault",
+            "--limit",
+            "1",
+            "--create-note",
+            "--apply",
+        ],
+    );
+    assert_eq!(res_builtin["action"], "rewrite");
+    assert_eq!(res_builtin["processed"], 1);
+    assert_eq!(res_builtin["failed"], 0);
+    let created_id = res_builtin["results"][0]["result"]["created_note"]["object_id"]
+        .as_str()
+        .unwrap();
+    let created_note = run_ok(dir, &["note", "get", created_id]);
+    assert!(created_note["title"].as_str().unwrap().contains("Polish & Rewrite"));
+    assert!(created_note["content"].as_str().unwrap().contains("Polished rewritten content."));
+
+    // Custom template batch rewrite updates target note in place with --apply.
+    let res_custom = run_ok(
+        dir,
+        &[
+            "ai",
+            "batch",
+            "--action",
+            "rewrite",
+            "--notebook",
+            "RewriteVault",
+            "--prompt",
+            "exec_polish",
+            "--limit",
+            "1",
+            "--apply",
+        ],
+    );
+    assert_eq!(res_custom["processed"], 1);
+    assert_eq!(res_custom["results"][0]["result"]["prompt"], "Executive Polish");
+    let target_id = res_custom["results"][0]["note_id"].as_str().unwrap();
+    let updated_note = run_ok(dir, &["note", "get", target_id]);
+    assert!(updated_note["content"].as_str().unwrap().contains("Executive rewritten content."));
+    assert_ne!(n1_id, created_id);
+}
+
+#[test]
+fn cli_ai_multilingual_config_translate_and_privacy_controls() {
+    let server = MockAiServer::start(|req| {
+        if req.body.contains("Suggest a single concise title") {
+            json!({ "title": "Architecture Tokio" }).to_string()
+        } else if req.body.contains("TL;DR summary") {
+            json!({
+                "title": "异步架构",
+                "summary": "总结并发模型与运行时配置。",
+                "key_points": ["限制并发队列", "保护主线程"]
+            })
+            .to_string()
+        } else if req.body.contains("editorial translator") {
+            "# アーキテクチャノート\n\nNote Station の非同期処理設計。".to_owned()
+        } else {
+            "OK".to_owned()
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    run_ok(
+        dir,
+        &[
+            "ai",
+            "config",
+            "set-provider",
+            "--id",
+            "mock-ml",
+            "--kind",
+            "openai",
+            "--base-url",
+            &server.base_url,
+            "--model",
+            "mock-gpt",
+            "--activate",
+        ],
+    );
+
+    // Output language policy configuration
+    let lang_follow = run_ok(dir, &["ai", "config", "set-output-language", "follow"]);
+    assert_eq!(lang_follow["output_language"]["mode"], "follow_app_locale");
+    let lang_ja = run_ok(dir, &["ai", "config", "set-output-language", "ja"]);
+    assert_eq!(lang_ja["output_language"]["mode"], "specific");
+    assert_eq!(lang_ja["output_language"]["code"], "ja");
+    let shown = run_ok(dir, &["ai", "config", "show"]);
+    assert_eq!(shown["output_language"]["code"], "ja");
+    run_ok(dir, &["ai", "config", "set-output-language", "match"]);
+
+    // Localized built-in prompts
+    let prompts_ja = run_ok(dir, &["ai", "prompt", "list", "--locale", "ja"]);
+    assert_eq!(prompts_ja["locale"], "ja");
+    let polish_ja = prompts_ja["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "rewrite_polish")
+        .unwrap();
+    assert_ne!(polish_ja["name"], "Polish & Clarity");
+
+    // Notebooks & notes + privacy exclusion controls
+    let nb = run_ok(dir, &["notebook", "create", "Multilingual"]);
+    let nb_id = nb["object_id"].as_str().unwrap().to_owned();
+    let note = run_ok(
+        dir,
+        &[
+            "note",
+            "create",
+            "Async Architecture",
+            "--notebook",
+            &nb_id,
+            "--md",
+            "# Architecture Note\n\nAsync runtime design in Note Station.",
+            "--tag",
+            "Engineering/Rust",
+        ],
+    );
+    let note_id = note["object_id"].as_str().unwrap().to_owned();
+
+    // Exclude notebook -> blocks AI before hitting HTTP
+    run_ok(dir, &["ai", "config", "exclude-notebook", "Multilingual"]);
+    let _ = server.take_requests();
+    let blocked_nb = run_err(dir, &["ai", "title", &note_id]);
+    assert_eq!(blocked_nb.code, "AI_PRIVACY_EXCLUDED");
+    assert!(server.take_requests().is_empty());
+    run_ok(dir, &["ai", "config", "unexclude-notebook", "Multilingual"]);
+
+    // Exclude tag (Unicode case-insensitive check) -> blocks AI before hitting HTTP
+    run_ok(dir, &["ai", "config", "exclude-tag", "engineering/rust"]);
+    let blocked_tag = run_err(dir, &["ai", "summarize", &note_id]);
+    assert_eq!(blocked_tag.code, "AI_PRIVACY_EXCLUDED");
+    assert!(server.take_requests().is_empty());
+    run_ok(dir, &["ai", "config", "unexclude-tag", "Engineering/Rust"]);
+
+    // `--lang fr` forwards French directive in system prompt
+    let titled = run_ok(dir, &["ai", "title", &note_id, "--lang", "fr"]);
+    assert_eq!(titled["suggested_title"], "Architecture Tokio");
+    let title_reqs = server.take_requests();
+    assert_eq!(title_reqs.len(), 1);
+    assert!(title_reqs[0].body.contains("French"));
+
+    // `--lang zh-CN` + `--prepend` inserts localized heading `**摘要**`
+    let sum = run_ok(dir, &["ai", "summarize", &note_id, "--lang", "zh-CN", "--prepend"]);
+    assert_eq!(sum["prepended"], true);
+    let after_sum = run_ok(dir, &["note", "get", &note_id, "--format", "md"]);
+    assert!(after_sum["content"].as_str().unwrap().contains("**摘要**"));
+    let _ = server.take_requests();
+
+    // `ai translate --to ja --bilingual --glossary ... --create-note`
+    let tr_copy = run_ok(
+        dir,
+        &[
+            "ai",
+            "translate",
+            &note_id,
+            "--to",
+            "ja",
+            "--bilingual",
+            "--glossary",
+            "Note Station",
+            "--create-note",
+        ],
+    );
+    assert_eq!(tr_copy["target_language"], "ja");
+    assert_eq!(tr_copy["bilingual"], true);
+    assert_eq!(tr_copy["preserve_formatting"], true);
+    assert!(tr_copy["proposed"].as_str().unwrap().contains("非同期処理設計"));
+    assert!(tr_copy["created_note"]["object_id"].as_str().is_some());
+    assert!(tr_copy["created_note"]["title"].as_str().unwrap().contains("日本語"));
+    let tr_reqs = server.take_requests();
+    assert_eq!(tr_reqs.len(), 1);
+    assert!(tr_reqs[0].body.contains("Japanese"));
+    assert!(tr_reqs[0].body.contains("bilingual") || tr_reqs[0].body.contains("Bilingual"));
+    assert!(tr_reqs[0].body.contains("Note Station"));
+
+    // `ai translate --to ja --plain --apply` updates original note in place
+    let tr_apply = run_ok(
+        dir,
+        &["ai", "translate", &note_id, "--to", "ja", "--plain", "--apply"],
+    );
+    assert_eq!(tr_apply["preserve_formatting"], false);
+    assert_eq!(tr_apply["applied"], true);
+    let updated = run_ok(dir, &["note", "get", &note_id, "--format", "md"]);
+    assert!(updated["content"].as_str().unwrap().contains("非同期処理設計"));
+
+    // Encrypted notes blocked on translate too (exit 3)
+    seed_encrypted_note(dir, &ObjectId::from(nb_id.as_str()), "enc_tr_1", "Encrypted", true);
+    let _ = server.take_requests();
+    let enc_err = run_err(dir, &["ai", "translate", "enc_tr_1", "--to", "ja"]);
+    assert_eq!(enc_err.code, "ENCRYPTED_NOTE_FORBIDDEN");
+    assert_eq!(enc_err.exit_code, 3);
+    assert!(server.take_requests().is_empty());
+
+    // Schema lists translate & output-language commands
+    let schema = run_ok(dir, &["schema"]);
+    let ai_cmds = &schema["commands"]["ai"]["subcommands"];
+    assert!(ai_cmds["translate"].as_str().unwrap().contains("ai translate"));
+    assert!(ai_cmds["config"].as_str().unwrap().contains("set-output-language"));
+}
+
+fn spawn_finish_reason_server(reply: &'static str, finish_reason: &'static str) -> MockAiServer {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let reqs_bg = requests.clone();
+    let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let join = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("mock runtime");
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            addr_tx.send(listener.local_addr().unwrap()).unwrap();
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accept_res = listener.accept() => {
+                        let Ok((mut stream, _)) = accept_res else { break };
+                        let reqs_clone = reqs_bg.clone();
+                        tokio::spawn(async move {
+                            let Some(req) = read_http_request(&mut stream).await else { return };
+                            reqs_clone.lock().unwrap().push(req);
+                            let payload = json!({
+                                "id": "chatcmpl-trunc",
+                                "model": "mock-gpt",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": { "role": "assistant", "content": reply },
+                                    "finish_reason": finish_reason
+                                }]
+                            })
+                            .to_string();
+                            let http_resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = stream.write_all(http_resp.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+    });
+
+    let addr = addr_rx.recv().unwrap();
+    MockAiServer {
+        base_url: format!("http://{addr}/v1"),
+        requests,
+        shutdown_tx: Some(shutdown_tx),
+        join: Some(join),
+    }
+}
+
+#[test]
+fn cli_blocks_truncated_apply_snapshots_local_only_and_clones_copy_attachments() {
+    use ds_types::models::Attachment;
+    use ds_types::traits::BlobStore as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let trunc_server = spawn_finish_reason_server("Partial output", "length");
+
+    run_ok(
+        dir,
+        &[
+            "ai",
+            "config",
+            "set-provider",
+            "--id",
+            "trunc-oa",
+            "--name",
+            "Trunc",
+            "--kind",
+            "openai",
+            "--base-url",
+            &trunc_server.base_url,
+            "--model",
+            "mock-gpt",
+            "--activate",
+        ],
+    );
+    let nb = run_ok(dir, &["notebook", "create", "Safety"]);
+    let nb_id = nb["object_id"].as_str().unwrap().to_owned();
+    let note = run_ok(
+        dir,
+        &[
+            "note",
+            "create",
+            "Original Safe",
+            "--notebook",
+            &nb_id,
+            "--md",
+            "Full body that must never be truncated.",
+        ],
+    );
+    let note_id = note["object_id"].as_str().unwrap().to_owned();
+
+    // 1. Output-truncated translate --apply, --create-note, and run --apply must fail without mutating.
+    let err_tr_apply = run_err(dir, &["ai", "translate", &note_id, "--to", "en", "--apply"]);
+    assert_eq!(err_tr_apply.code, "AI_OUTPUT_TRUNCATED");
+    let err_tr_copy = run_err(dir, &["ai", "translate", &note_id, "--to", "en", "--create-note"]);
+    assert_eq!(err_tr_copy.code, "AI_OUTPUT_TRUNCATED");
+    let err_run_apply = run_err(
+        dir,
+        &["ai", "run", &note_id, "--prompt", "rewrite_polish", "--apply"],
+    );
+    assert_eq!(err_run_apply.code, "AI_OUTPUT_TRUNCATED");
+    let after_blocked = run_ok(dir, &["note", "get", &note_id, "--format", "md"]);
+    assert!(
+        after_blocked["content"]
+            .as_str()
+            .unwrap()
+            .contains("Full body that must never be truncated.")
+    );
+    drop(trunc_server);
+
+    // 2. Non-truncated server + huge >32,000-char note triggers input_truncated -> refused!
+    let ok_server = spawn_finish_reason_server("Clean translated text", "stop");
+    run_ok(
+        dir,
+        &[
+            "ai",
+            "config",
+            "set-provider",
+            "--id",
+            "ok-oa",
+            "--name",
+            "Ok",
+            "--kind",
+            "openai",
+            "--base-url",
+            &ok_server.base_url,
+            "--model",
+            "mock-gpt",
+            "--activate",
+        ],
+    );
+    let huge_md = "Y".repeat(33_000);
+    let huge_note = run_ok(
+        dir,
+        &["note", "create", "Huge CLI", "--notebook", &nb_id, "--md", &huge_md],
+    );
+    let huge_id = huge_note["object_id"].as_str().unwrap().to_owned();
+    let err_huge = run_err(dir, &["ai", "translate", &huge_id, "--to", "en", "--apply"]);
+    assert_eq!(err_huge.code, "AI_OUTPUT_TRUNCATED");
+
+    // 3. --local-only apply creates a local version snapshot without enqueueing sync.
+    let store = SqliteNoteStore::open(dir.join("notestation.db")).unwrap();
+    let before_vers = store
+        .list_local_note_versions(&ObjectId::from(note_id.as_str()), 10)
+        .unwrap()
+        .len();
+    // Attach a blob to verify translate --create-note clones attachments & blobs too!
+    let blobs = FsBlobStore::new(dir).unwrap();
+    let att_id = ObjectId::from("loc_file_cli_img");
+    let att_path = blobs.put_attachment(&att_id, b"CLI_IMG_BYTES").unwrap();
+    let mut with_att = store.get_note(&ObjectId::from(note_id.as_str())).unwrap();
+    with_att.attachments.insert(
+        att_id.as_str().to_owned(),
+        Attachment {
+            file_id: att_id.clone(),
+            remote_file_id: None,
+            parent_id: with_att.object_id.clone(),
+            md5: ds_core::md5::md5_hex(b"CLI_IMG_BYTES"),
+            path: att_path,
+            filename: "diagram.png".to_owned(),
+            size: 13,
+            width: 10,
+            height: 10,
+            mime_type: "image/png".to_owned(),
+            ctime: 1,
+            ref_id: Some("ref_cli_img".to_owned()),
+            pdf_ref: None,
+            url: None,
+            progress: 100,
+            encrypt: false,
+            extra: None,
+        },
+    );
+    store.save_note(&with_att, false).unwrap();
+    drop(store);
+
+    let copy_out = run_ok(
+        dir,
+        &["ai", "translate", &note_id, "--to", "ja", "--create-note", "--local-only"],
+    );
+    let copy_id = copy_out["created_note"]["object_id"].as_str().unwrap().to_owned();
+    let store = SqliteNoteStore::open(dir.join("notestation.db")).unwrap();
+    let copy_note = store.get_note(&ObjectId::from(copy_id.as_str())).unwrap();
+    assert_eq!(copy_note.attachments.len(), 1);
+    let cloned_att = copy_note.attachments.values().next().unwrap();
+    assert_ne!(cloned_att.file_id, att_id);
+    assert_eq!(blobs.get_attachment(&cloned_att.file_id).unwrap(), b"CLI_IMG_BYTES");
+    drop(store);
+
+    run_ok(
+        dir,
+        &["ai", "translate", &note_id, "--to", "en", "--apply", "--local-only"],
+    );
+    let store = SqliteNoteStore::open(dir.join("notestation.db")).unwrap();
+    let after_vers = store
+        .list_local_note_versions(&ObjectId::from(note_id.as_str()), 10)
+        .unwrap()
+        .len();
+    assert!(after_vers > before_vers, "local-only apply must record a local version snapshot");
 }

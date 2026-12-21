@@ -10,6 +10,10 @@ use ds_types::models::{
 };
 use ds_types::sync_types::{ServerInfo, SyncQueueItem, TlsPinRecord};
 use ds_types::traits::NoteStore;
+use ds_types::{
+    AiBackgroundJob, AiBackgroundJobDraft, AiBgTaskKind, AiJobQueueCounts, AiJobStatus,
+    AiNoteTaskState, AiNoteTaskStatus,
+};
 use parking_lot::RwLock;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -21,6 +25,8 @@ pub struct MemoryDemoStore {
     smart_notebooks: RwLock<Vec<SmartNotebook>>,
     todos: RwLock<Vec<Todo>>,
     sync_queue: RwLock<Vec<SyncQueueItem>>,
+    ai_jobs: RwLock<Vec<AiBackgroundJob>>,
+    ai_states: RwLock<HashMap<(ObjectId, AiBgTaskKind), AiNoteTaskState>>,
     settings: RwLock<UserSetting>,
     pub(crate) note_blobs: RwLock<HashMap<ObjectId, Vec<u8>>>,
     pub(crate) thumb_blobs: RwLock<HashMap<ObjectId, Vec<u8>>>,
@@ -52,6 +58,8 @@ impl MemoryDemoStore {
             smart_notebooks: RwLock::new(seed.smart_notebooks),
             todos: RwLock::new(seed.todos),
             sync_queue: RwLock::new(Vec::new()),
+            ai_jobs: RwLock::new(Vec::new()),
+            ai_states: RwLock::new(HashMap::new()),
             settings: RwLock::new(UserSetting::default()),
             note_blobs: RwLock::new(HashMap::new()),
             thumb_blobs: RwLock::new(HashMap::new()),
@@ -112,23 +120,6 @@ impl MemoryDemoStore {
     }
 }
 
-fn to_summary(note: &Note) -> NoteSummary {
-    NoteSummary {
-        object_id: note.object_id.clone(),
-        parent_id: note.parent_id.clone(),
-        title: note.title.clone(),
-        brief: note.brief.clone(),
-        thumb_path: note.thumb_path.clone(),
-        mtime: note.mtime,
-        ctime: note.ctime,
-        recycle: note.recycle,
-        encrypt: note.encrypt,
-        archive: note.archive,
-        tags: note.tags.clone(),
-        attachment_count: note.attachments.len(),
-    }
-}
-
 fn sort_summaries(list: &mut [NoteSummary], sort_by: NoteSortBy, direction: SortDirection) {
     list.sort_by(|a, b| {
         let ord = match sort_by {
@@ -170,7 +161,7 @@ impl NoteStore for MemoryDemoStore {
             .values()
             .filter(|n| n.recycle == recycle)
             .filter(|n| notebook_id.is_none_or(|id| &n.parent_id == id))
-            .map(to_summary)
+            .map(Note::to_summary)
             .collect();
         sort_summaries(&mut list, sort_by, direction);
         Ok(list)
@@ -213,7 +204,7 @@ impl NoteStore for MemoryDemoStore {
     }
 
     fn search_notes(&self, query: &SearchQuery) -> Result<Vec<NoteSummary>, StorageError> {
-        search_demo_notes(self, query, to_summary, sort_summaries)
+        search_demo_notes(self, query, Note::to_summary, sort_summaries)
     }
 
     fn list_tags(&self) -> Result<Vec<Tag>, StorageError> {
@@ -417,5 +408,329 @@ impl NoteStore for MemoryDemoStore {
             }
         }
         Ok(reset)
+    }
+
+    fn enqueue_ai_jobs(&self, jobs: &[AiBackgroundJobDraft]) -> Result<usize, StorageError> {
+        let mut guard = self.ai_jobs.write();
+        let now = chrono::Utc::now().timestamp();
+        let mut next_id = guard.iter().map(|j| j.id).max().unwrap_or(0) + 1;
+        let mut added = 0usize;
+        for draft in jobs {
+            let lang = draft
+                .target_lang
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let prompt_id = draft
+                .prompt_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let custom_instruction = draft
+                .custom_instruction
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let exists_active = guard.iter().any(|j| {
+                j.note_id == draft.note_id
+                    && j.kind == draft.kind
+                    && j.target_lang == lang
+                    && j.prompt_id == prompt_id
+                    && j.custom_instruction == custom_instruction
+                    && j.overwrite_target == draft.overwrite_target
+                    && matches!(j.status, AiJobStatus::Queued | AiJobStatus::Running)
+            });
+            if !exists_active {
+                guard.push(AiBackgroundJob {
+                    id: next_id,
+                    note_id: draft.note_id.clone(),
+                    kind: draft.kind,
+                    target_lang: lang,
+                    overwrite_target: draft.overwrite_target,
+                    prompt_id,
+                    custom_instruction,
+                    status: AiJobStatus::Queued,
+                    error_msg: String::new(),
+                    created_at: now,
+                    updated_at: now,
+                });
+                next_id += 1;
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
+
+    fn list_ai_jobs(&self, limit: usize) -> Result<Vec<AiBackgroundJob>, StorageError> {
+        let mut items = self.ai_jobs.read().clone();
+        items.sort_by_key(|j| match j.status {
+            AiJobStatus::Running => (0, j.id),
+            AiJobStatus::Queued => (1, j.id),
+            AiJobStatus::Failed => (2, -j.id),
+            AiJobStatus::Completed => (3, -j.id),
+        });
+        items.truncate(limit.max(1));
+        Ok(items)
+    }
+
+    fn claim_next_ai_job(&self) -> Result<Option<AiBackgroundJob>, StorageError> {
+        let mut guard = self.ai_jobs.write();
+        let now = chrono::Utc::now().timestamp();
+        if let Some(job) = guard
+            .iter_mut()
+            .filter(|j| j.status == AiJobStatus::Queued)
+            .min_by_key(|j| (j.created_at, j.id))
+        {
+            job.status = AiJobStatus::Running;
+            job.updated_at = now;
+            return Ok(Some(job.clone()));
+        }
+        Ok(None)
+    }
+
+    fn reset_running_ai_jobs(&self) -> Result<usize, StorageError> {
+        let mut guard = self.ai_jobs.write();
+        let now = chrono::Utc::now().timestamp();
+        let mut active_keys: HashSet<_> = guard
+            .iter()
+            .filter(|j| j.status == AiJobStatus::Queued)
+            .map(|j| {
+                (
+                    j.note_id.clone(),
+                    j.kind,
+                    j.target_lang.clone(),
+                    j.prompt_id.clone(),
+                    j.custom_instruction.clone(),
+                    j.overwrite_target,
+                )
+            })
+            .collect();
+        let mut count = 0usize;
+        let mut drop_ids = HashSet::new();
+        for j in guard.iter_mut() {
+            if j.status == AiJobStatus::Running {
+                let key = (
+                    j.note_id.clone(),
+                    j.kind,
+                    j.target_lang.clone(),
+                    j.prompt_id.clone(),
+                    j.custom_instruction.clone(),
+                    j.overwrite_target,
+                );
+                if active_keys.insert(key) {
+                    j.status = AiJobStatus::Queued;
+                    j.updated_at = now;
+                    count += 1;
+                } else {
+                    drop_ids.insert(j.id);
+                }
+            }
+        }
+        if !drop_ids.is_empty() {
+            guard.retain(|j| !drop_ids.contains(&j.id));
+        }
+        Ok(count)
+    }
+
+    fn complete_ai_job(
+        &self,
+        job_id: i64,
+        note_id: &ObjectId,
+        kind: AiBgTaskKind,
+        note_mtime: i64,
+        error_msg: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let now = chrono::Utc::now().timestamp();
+        let mut jobs = self.ai_jobs.write();
+        if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
+            match error_msg {
+                Some(err) => {
+                    job.status = AiJobStatus::Failed;
+                    job.error_msg = err.trim().to_owned();
+                }
+                None => {
+                    job.status = AiJobStatus::Completed;
+                    job.error_msg.clear();
+                }
+            }
+            job.updated_at = now;
+        }
+        if error_msg.is_none() {
+            const MAX_COMPLETED: usize = 2_000;
+            let mut completed_idx: Vec<(i64, i64, usize)> = jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| j.status == AiJobStatus::Completed)
+                .map(|(idx, j)| (j.updated_at, j.id, idx))
+                .collect();
+            if completed_idx.len() > MAX_COMPLETED {
+                completed_idx.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                let drop_ids: HashSet<i64> = completed_idx
+                    .into_iter()
+                    .skip(MAX_COMPLETED)
+                    .map(|(_, id, _)| id)
+                    .collect();
+                jobs.retain(|j| !(j.status == AiJobStatus::Completed && drop_ids.contains(&j.id)));
+            }
+        }
+        drop(jobs);
+        self.set_ai_note_state(note_id, kind, note_mtime, error_msg)
+    }
+
+    fn set_ai_note_state(
+        &self,
+        note_id: &ObjectId,
+        kind: AiBgTaskKind,
+        note_mtime: i64,
+        error_msg: Option<&str>,
+    ) -> Result<(), StorageError> {
+        if !kind.tracks_note_state() {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().timestamp();
+        let (status, last_error) = match error_msg {
+            Some(err) => (AiNoteTaskStatus::Failed, err.trim().to_owned()),
+            None => (AiNoteTaskStatus::Succeeded, String::new()),
+        };
+        self.ai_states.write().insert(
+            (note_id.clone(), kind),
+            AiNoteTaskState {
+                note_id: note_id.clone(),
+                kind,
+                status,
+                note_mtime,
+                last_error,
+                updated_at: now,
+            },
+        );
+        Ok(())
+    }
+
+    fn retry_failed_ai_jobs(&self, kind: Option<AiBgTaskKind>) -> Result<usize, StorageError> {
+        let now = chrono::Utc::now().timestamp();
+        let mut guard = self.ai_jobs.write();
+        let mut active_keys: HashSet<_> = guard
+            .iter()
+            .filter(|j| matches!(j.status, AiJobStatus::Queued | AiJobStatus::Running))
+            .map(|j| {
+                (
+                    j.note_id.clone(),
+                    j.kind,
+                    j.target_lang.clone(),
+                    j.prompt_id.clone(),
+                    j.custom_instruction.clone(),
+                    j.overwrite_target,
+                )
+            })
+            .collect();
+        let mut count = 0usize;
+        let mut drop_ids = HashSet::new();
+        for j in guard.iter_mut() {
+            if j.status == AiJobStatus::Failed && kind.is_none_or(|k| j.kind == k) {
+                let key = (
+                    j.note_id.clone(),
+                    j.kind,
+                    j.target_lang.clone(),
+                    j.prompt_id.clone(),
+                    j.custom_instruction.clone(),
+                    j.overwrite_target,
+                );
+                if active_keys.insert(key) {
+                    j.status = AiJobStatus::Queued;
+                    j.error_msg.clear();
+                    j.updated_at = now;
+                    count += 1;
+                } else {
+                    drop_ids.insert(j.id);
+                }
+            }
+        }
+        if !drop_ids.is_empty() {
+            guard.retain(|j| !drop_ids.contains(&j.id));
+        }
+        Ok(count)
+    }
+
+    fn clear_finished_ai_jobs(&self) -> Result<usize, StorageError> {
+        let mut guard = self.ai_jobs.write();
+        let before = guard.len();
+        guard.retain(|j| !matches!(j.status, AiJobStatus::Completed | AiJobStatus::Failed));
+        Ok(before - guard.len())
+    }
+
+    fn cancel_queued_ai_jobs(&self, kind: Option<AiBgTaskKind>) -> Result<usize, StorageError> {
+        let mut guard = self.ai_jobs.write();
+        let before = guard.len();
+        guard.retain(|j| !(j.status == AiJobStatus::Queued && kind.is_none_or(|k| j.kind == k)));
+        Ok(before - guard.len())
+    }
+
+    fn list_ai_note_states(&self) -> Result<Vec<AiNoteTaskState>, StorageError> {
+        Ok(self.ai_states.read().values().cloned().collect())
+    }
+
+    fn ai_job_queue_counts(&self) -> Result<AiJobQueueCounts, StorageError> {
+        let mut counts = AiJobQueueCounts::default();
+        for job in self.ai_jobs.read().iter() {
+            match job.status {
+                AiJobStatus::Queued => counts.queued += 1,
+                AiJobStatus::Running => counts.running += 1,
+                AiJobStatus::Completed => counts.completed += 1,
+                AiJobStatus::Failed => counts.failed += 1,
+            }
+        }
+        Ok(counts)
+    }
+
+    fn list_failed_ai_job_note_ids(&self, kind: AiBgTaskKind) -> Result<HashSet<ObjectId>, StorageError> {
+        Ok(self
+            .ai_jobs
+            .read()
+            .iter()
+            .filter(|j| j.kind == kind && j.status == AiJobStatus::Failed)
+            .map(|j| j.note_id.clone())
+            .collect())
+    }
+
+    fn advance_fresh_ai_note_states(
+        &self,
+        note_id: &ObjectId,
+        prev_mtime: i64,
+        new_mtime: i64,
+    ) -> Result<usize, StorageError> {
+        if new_mtime <= prev_mtime {
+            return Ok(0);
+        }
+        let mut updated = 0usize;
+        for st in self.ai_states.write().values_mut() {
+            if &st.note_id == note_id
+                && st.status == AiNoteTaskStatus::Succeeded
+                && st.note_mtime >= prev_mtime
+                && st.note_mtime < new_mtime
+            {
+                st.note_mtime = new_mtime;
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+
+    fn list_non_writable_or_encrypted_note_ids(&self) -> Result<HashSet<ObjectId>, StorageError> {
+        Ok(self
+            .notes
+            .read()
+            .values()
+            .filter(|n| {
+                n.encrypt
+                    || n.recycle
+                    || n.archive
+                    || n.perm != ds_types::models::PermissionLevel::Rw
+                    || ds_core::crypto::is_salted_ciphertext(&n.content)
+            })
+            .map(|n| n.object_id.clone())
+            .collect())
     }
 }

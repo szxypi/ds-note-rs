@@ -377,8 +377,11 @@ fn prep_viewport(rows: &[SidebarRow]) -> usize {
             SidebarRow::JoinedOwner { label, count: c, .. } => {
                 black_box((label.clone(), c.clone()));
             }
-            SidebarRow::Tag { full_path, label, count: c, indent, .. } => {
-                black_box((full_path.clone(), label.clone(), c.clone(), *indent));
+            SidebarRow::TagsHeader { label, count: c, collapsed } => {
+                black_box((label.clone(), c.clone(), *collapsed));
+            }
+            SidebarRow::Tag { full_path, label, count: c, indent, has_children, collapsed, .. } => {
+                black_box((full_path.clone(), label.clone(), c.clone(), *indent, *has_children, *collapsed));
             }
             SidebarRow::RecycleBin { label, count: c } => {
                 black_box((label.clone(), c.clone()));
@@ -406,6 +409,7 @@ fn main() {
 
     let mut cache = SidebarTreeCache::default();
     let mut after_collapsed = HashSet::new();
+    let empty_collapsed_tags = HashSet::new();
     let t_a1 = Instant::now();
     let snap = store.load_sidebar_snapshot().expect("snapshot");
     let data_rev = 1u64;
@@ -425,6 +429,8 @@ fn main() {
             total_active_notes: snap.active_note_count,
             trash_notes: snap.trash_note_count,
             collapsed_stacks: &after_collapsed,
+            tags_section_collapsed: false,
+            collapsed_tags: &empty_collapsed_tags,
             notebook_order: &[],
             stack_order: &[],
         },
@@ -457,6 +463,8 @@ fn main() {
                 total_active_notes: snap.active_note_count,
                 trash_notes: snap.trash_note_count,
                 collapsed_stacks: &after_collapsed,
+                tags_section_collapsed: false,
+                collapsed_tags: &empty_collapsed_tags,
                 notebook_order: &[],
                 stack_order: &[],
             },
@@ -500,6 +508,8 @@ fn main() {
                 total_active_notes: snap.active_note_count,
                 trash_notes: snap.trash_note_count,
                 collapsed_stacks: &after_collapsed,
+                tags_section_collapsed: false,
+                collapsed_tags: &empty_collapsed_tags,
                 notebook_order: &[],
                 stack_order: &[],
             },

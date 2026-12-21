@@ -177,16 +177,20 @@ where
     if conflict_ai_blocked(info, state) {
         return Some(section.child(notice(
             "icons/lock.svg",
-            locale.pick(
-                "AI merge is unavailable for encrypted notes. Their content never leaves this device.",
-                "加密笔记不支持 AI 合并，其内容不会离开本机。",
-            ),
+            crate::ai_i18n::ai_t(locale, crate::ai_i18n::AiText::ConflictEncryptedNote),
             theme.warning,
             theme.warning_soft,
         )));
     }
-    let start = ai_button("conf-ai-merge", Some(AI_ICON), locale.pick("AI Merge Suggestion", "AI 合并建议"), false, true, theme)
-        .on_click(emit(cx, cb, AiAction::ConflictMerge(info.clone())));
+    let start = ai_button(
+        "conf-ai-merge",
+        Some(AI_ICON),
+        crate::ai_i18n::ai_t(locale, crate::ai_i18n::AiText::ConflictAiMergeBtn),
+        false,
+        true,
+        theme,
+    )
+    .on_click(emit(cx, cb, AiAction::ConflictMerge(info.clone())));
     let task = &ai.session.conflict;
     if ai.session.conflict_note_id.as_ref() != Some(&info.note_id) {
         return Some(section.child(footer().child(start)));
@@ -224,18 +228,18 @@ where
                     ),
             )
             .child(div().text_size(px(13.0)).text_color(theme.text_secondary).child(merge.summary.trim().to_owned()))
-            .child(diff_header(locale.pick("Merged vs Local", "合并结果 vs 本地"), &merge.diff_vs_local, theme))
+            .child(diff_header(crate::ai_i18n::ai_t(locale, crate::ai_i18n::AiText::ConflictMergedVsLocal), &merge.diff_vs_local, theme))
             .child(diff_view("conf-ai-diff-local", &merge.diff_vs_local, 160.0, locale, theme))
-            .child(diff_header(locale.pick("Merged vs Server", "合并结果 vs 服务器"), &merge.diff_vs_server, theme))
+            .child(diff_header(crate::ai_i18n::ai_t(locale, crate::ai_i18n::AiText::ConflictMergedVsServer), &merge.diff_vs_server, theme))
             .child(diff_view("conf-ai-diff-server", &merge.diff_vs_server, 160.0, locale, theme))
             .child(
                 footer()
                     .child(
-                        ai_button("conf-ai-discard", None, locale.pick("Discard", "放弃"), false, true, theme)
+                        ai_button("conf-ai-discard", None, crate::ai_i18n::ai_t(locale, crate::ai_i18n::AiText::DiscardProposal), false, true, theme)
                             .on_click(emit(cx, cb, AiAction::DismissConflictMerge)),
                     )
                     .child(
-                        ai_button("conf-ai-apply", Some("icons/check.svg"), locale.pick("Apply Merged", "应用合并结果"), true, true, theme)
+                        ai_button("conf-ai-apply", Some("icons/check.svg"), crate::ai_i18n::ai_t(locale, crate::ai_i18n::AiText::ApplyAiMerge), true, true, theme)
                             .on_click(emit(cx, cb, AiAction::ApplyConflictMerge(info.clone()))),
                     ),
             ),

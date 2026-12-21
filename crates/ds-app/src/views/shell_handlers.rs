@@ -116,6 +116,22 @@ impl DsNoteShell {
         cx.notify();
     }
 
+    pub(crate) fn clear_advanced_search(&mut self, cx: &mut Context<Self>) {
+        self.state.search_query = ds_types::models::SearchQuery::default();
+        self.list_ui.adv_notebook_id = None;
+        self.global_search_input.update(cx, |inp, cx| inp.clear(cx));
+        self.list_ui.adv_title_input.update(cx, |inp, cx| inp.clear(cx));
+        self.list_ui.adv_tags_input.update(cx, |inp, cx| inp.clear(cx));
+        self.list_ui
+            .adv_date_from_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.list_ui
+            .adv_date_to_input
+            .update(cx, |inp, cx| inp.clear(cx));
+        self.state.refresh_note_list();
+        cx.notify();
+    }
+
     pub(crate) fn submit_note_unlock(&mut self, cx: &mut Context<Self>) {
         if let Some(note_id) = self.state.active_note.as_ref().map(|n| n.object_id.clone()) {
             let pass = self.editor_ui.unlock_input.read(cx).text.clone();

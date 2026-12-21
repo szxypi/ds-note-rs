@@ -8,7 +8,7 @@ if [[ -n "${DS_NOTE_VERSION:-}" ]]; then
     VERSION="$DS_NOTE_VERSION"
 else
     VERSION="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$ROOT_DIR/Cargo.toml" | head -n 1)"
-    VERSION="${VERSION:-0.1.0}"
+    VERSION="${VERSION:-0.2.0}"
 fi
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"

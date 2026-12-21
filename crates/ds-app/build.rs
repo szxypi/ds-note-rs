@@ -20,12 +20,16 @@ fn main() {
     let res_path = out_dir.join("ds_note_rs.res");
 
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "\\\\");
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.0".to_owned());
+    let ver_major = env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".to_owned());
+    let ver_minor = env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "2".to_owned());
+    let ver_patch = env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".to_owned());
     let rc_content = format!(
         r#"1 ICON "{ico}"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION {maj},{min},{pat},0
+PRODUCTVERSION {maj},{min},{pat},0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -38,11 +42,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "ds-note-rs"
             VALUE "FileDescription", "Synology Note Station Desktop Client (Safe Rust + GPUI)"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileVersion", "{ver}.0"
             VALUE "InternalName", "ds-note-rs"
             VALUE "OriginalFilename", "ds-note-rs.exe"
             VALUE "ProductName", "DS Note"
-            VALUE "ProductVersion", "0.1.0.0"
+            VALUE "ProductVersion", "{ver}.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -51,7 +55,11 @@ BEGIN
     END
 END
 "#,
-        ico = ico_escaped
+        ico = ico_escaped,
+        maj = ver_major,
+        min = ver_minor,
+        pat = ver_patch,
+        ver = pkg_ver
     );
 
     fs::write(&rc_path, rc_content).expect("write ds_note_rs.rc");

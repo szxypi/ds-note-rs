@@ -492,6 +492,14 @@ pub(crate) fn delete_note_permanent_in_tx(
         .map_err(db_err)?
         .execute(params![note_id.as_str()])
         .map_err(db_err)?;
+    tx.prepare_cached("DELETE FROM ai_note_state WHERE note_object_id = ?1")
+        .map_err(db_err)?
+        .execute(params![note_id.as_str()])
+        .map_err(db_err)?;
+    tx.prepare_cached("DELETE FROM ai_job_queue WHERE note_object_id = ?1")
+        .map_err(db_err)?
+        .execute(params![note_id.as_str()])
+        .map_err(db_err)?;
     tx.prepare_cached("DELETE FROM note WHERE id = ?1")
         .map_err(db_err)?
         .execute(params![note_row_id])

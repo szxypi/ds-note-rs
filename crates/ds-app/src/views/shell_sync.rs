@@ -60,6 +60,7 @@ impl DsNoteShell {
         if self.state.server_info.is_some() {
             self.trigger_sync(cx);
         }
+        self.ai_bg_reset_and_resume_on_startup(cx);
 
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             #[derive(Clone)]

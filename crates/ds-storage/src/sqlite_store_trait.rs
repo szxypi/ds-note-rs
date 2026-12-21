@@ -2,13 +2,13 @@
 
 use crate::migrations::db_err;
 use crate::sqlite_batch::{
-    BatchBlobEffects, apply_blob_cleanup, apply_pull_snapshot_batch_in_tx, delete_note_in_tx,
+    apply_blob_cleanup, apply_pull_snapshot_batch_in_tx, delete_note_in_tx,
     delete_notebook_in_tx, sync_note_content_blob,
 };
 use crate::sqlite_entity_ops::{
     delete_shortcut_in_tx, delete_smart_notebook_in_tx, delete_todo_in_tx, load_settings_from_conn,
-    restore_note_in_tx, save_note_in_tx, save_notebook_in_tx, save_settings_to_conn,
-    save_shortcut_in_tx, save_smart_notebook_in_tx,
+    restore_note_in_tx, save_notebook_in_tx, save_settings_to_conn, save_shortcut_in_tx,
+    save_smart_notebook_in_tx,
 };
 use crate::sqlite_mappers::{
     fetch_tags_map_for_notes, row_to_note, row_to_note_summary_with_tags, row_to_notebook,
@@ -127,22 +127,8 @@ impl NoteStore for SqliteNoteStore {
     }
 
     fn save_note(&self, note: &Note, enqueue_sync: bool) -> Result<(), StorageError> {
-        let mut conn = self.lock_conn()?;
-        let capture = self.has_live_search_index();
-        let tx = conn.transaction().map_err(db_err)?;
-        let outcome = save_note_in_tx(&tx, note, enqueue_sync, capture)?;
-        tx.commit().map_err(db_err)?;
-        self.apply_note_upsert_to_index(&conn, note, &outcome);
-        drop(conn);
-        sync_note_content_blob(self.blobs.as_ref(), note)?;
-        apply_blob_cleanup(
-            self.blobs.as_ref(),
-            &BatchBlobEffects {
-                deleted_note_ids: Vec::new(),
-                deleted_file_ids: outcome.removed_files,
-                skipped_note_ids: Default::default(),
-            },
-        )
+        self.save_note_inner(note, enqueue_sync, enqueue_sync.then_some(None))
+            .map(|_| ())
     }
 
     fn delete_note(&self, note_id: &ObjectId, permanent: bool, enqueue_sync: bool) -> Result<(), StorageError> {
@@ -491,6 +477,110 @@ impl NoteStore for SqliteNoteStore {
 
     fn reset_sync_backoff(&self) -> Result<usize, StorageError> {
         sync_queue::reset_backoff(&*self.lock_conn()?)
+    }
+
+    fn enqueue_ai_jobs(
+        &self,
+        jobs: &[ds_types::AiBackgroundJobDraft],
+    ) -> Result<usize, StorageError> {
+        let mut conn = self.lock_conn()?;
+        crate::sqlite_ai_jobs::enqueue_ai_jobs_conn(&mut conn, jobs)
+    }
+
+    fn list_ai_jobs(&self, limit: usize) -> Result<Vec<ds_types::AiBackgroundJob>, StorageError> {
+        crate::sqlite_ai_jobs::list_ai_jobs_conn(&*self.lock_conn()?, limit)
+    }
+
+    fn claim_next_ai_job(&self) -> Result<Option<ds_types::AiBackgroundJob>, StorageError> {
+        let mut conn = self.lock_conn()?;
+        crate::sqlite_ai_jobs::claim_next_ai_job_conn(&mut conn)
+    }
+
+    fn reset_running_ai_jobs(&self) -> Result<usize, StorageError> {
+        let mut conn = self.lock_conn()?;
+        crate::sqlite_ai_jobs::reset_running_ai_jobs_conn(&mut conn)
+    }
+
+    fn complete_ai_job(
+        &self,
+        job_id: i64,
+        note_id: &ObjectId,
+        kind: ds_types::AiBgTaskKind,
+        note_mtime: i64,
+        error_msg: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.lock_conn()?;
+        crate::sqlite_ai_jobs::complete_ai_job_conn(
+            &mut conn, job_id, note_id, kind, note_mtime, error_msg,
+        )
+    }
+
+    fn set_ai_note_state(
+        &self,
+        note_id: &ObjectId,
+        kind: ds_types::AiBgTaskKind,
+        note_mtime: i64,
+        error_msg: Option<&str>,
+    ) -> Result<(), StorageError> {
+        crate::sqlite_ai_jobs::set_ai_note_state_conn(
+            &*self.lock_conn()?,
+            note_id,
+            kind,
+            note_mtime,
+            error_msg,
+        )
+    }
+
+    fn retry_failed_ai_jobs(
+        &self,
+        kind: Option<ds_types::AiBgTaskKind>,
+    ) -> Result<usize, StorageError> {
+        let mut conn = self.lock_conn()?;
+        crate::sqlite_ai_jobs::retry_failed_ai_jobs_conn(&mut conn, kind)
+    }
+
+    fn clear_finished_ai_jobs(&self) -> Result<usize, StorageError> {
+        crate::sqlite_ai_jobs::clear_finished_ai_jobs_conn(&*self.lock_conn()?)
+    }
+
+    fn cancel_queued_ai_jobs(
+        &self,
+        kind: Option<ds_types::AiBgTaskKind>,
+    ) -> Result<usize, StorageError> {
+        crate::sqlite_ai_jobs::cancel_queued_ai_jobs_conn(&*self.lock_conn()?, kind)
+    }
+
+    fn list_ai_note_states(&self) -> Result<Vec<ds_types::AiNoteTaskState>, StorageError> {
+        crate::sqlite_ai_jobs::list_ai_note_states_conn(&*self.lock_conn()?)
+    }
+
+    fn ai_job_queue_counts(&self) -> Result<ds_types::AiJobQueueCounts, StorageError> {
+        crate::sqlite_ai_jobs::ai_job_queue_counts_conn(&*self.lock_conn()?)
+    }
+
+    fn list_failed_ai_job_note_ids(
+        &self,
+        kind: ds_types::AiBgTaskKind,
+    ) -> Result<std::collections::HashSet<ObjectId>, StorageError> {
+        crate::sqlite_ai_jobs::list_failed_ai_job_note_ids_conn(&*self.lock_conn()?, kind)
+    }
+
+    fn advance_fresh_ai_note_states(
+        &self,
+        note_id: &ObjectId,
+        prev_mtime: i64,
+        new_mtime: i64,
+    ) -> Result<usize, StorageError> {
+        let mut conn = self.lock_conn()?;
+        crate::sqlite_ai_jobs::advance_fresh_ai_note_states_conn(
+            &mut conn, note_id, prev_mtime, new_mtime,
+        )
+    }
+
+    fn list_non_writable_or_encrypted_note_ids(
+        &self,
+    ) -> Result<std::collections::HashSet<ObjectId>, StorageError> {
+        self.list_non_writable_or_encrypted_note_ids_inner()
     }
 }
 

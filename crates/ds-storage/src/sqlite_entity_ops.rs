@@ -16,20 +16,21 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 pub(crate) fn save_note_in_tx(
     tx: &Transaction<'_>,
     note: &Note,
-    enqueue_sync: bool,
+    record_snapshot: bool,
+    sync_ver: Option<Option<&str>>,
     capture_index_fields: bool,
-) -> Result<UpsertNoteOutcome, StorageError> {
-    if enqueue_sync {
+) -> Result<(UpsertNoteOutcome, Option<i64>), StorageError> {
+    if record_snapshot {
         snapshot_previous_note_in_tx(tx, note)?;
     }
     let outcome = upsert_note_and_fts_in_tx(tx, note, capture_index_fields)?;
-    if enqueue_sync {
+    let queue_id = if let Some(expected_remote_ver) = sync_ver {
         let action = note_sync_action(note, outcome.existed);
         let mut payload = serde_json::json!({
             "object_id": note.object_id.as_str(),
             "parent_id": note.parent_id.as_str(),
             "title": note.title,
-            "ver": note.ver,
+            "ver": expected_remote_ver.unwrap_or(note.ver.as_str()),
             "check_conflict": true,
         });
         if !outcome.removed_remote_files.is_empty()
@@ -40,9 +41,11 @@ pub(crate) fn save_note_in_tx(
                 serde_json::json!(outcome.removed_remote_files),
             );
         }
-        enqueue_in_tx(tx, action, &note.object_id, &payload.to_string())?;
-    }
-    Ok(outcome)
+        Some(enqueue_in_tx(tx, action, &note.object_id, &payload.to_string())?)
+    } else {
+        None
+    };
+    Ok((outcome, queue_id))
 }
 
 pub(crate) fn restore_note_in_tx(

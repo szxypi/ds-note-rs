@@ -70,6 +70,8 @@ pub struct AppState {
     pub total_active_notes: usize,
     pub trash_notes: usize,
     pub collapsed_stacks: HashSet<String>,
+    pub tags_section_collapsed: bool,
+    pub collapsed_tags: HashSet<String>,
     pub notebook_order: Vec<ObjectId>,
     pub stack_order: Vec<String>,
     pub sidebar_data_revision: u64,
@@ -77,6 +79,8 @@ pub struct AppState {
     pub sidebar_cache: SidebarTreeCache,
     pub note_list_revision: u64,
     pub note_list_cache: NoteListDisplayCache,
+    pub ai_bg_revision: u64,
+    pub(crate) ai_bg_cache: parking_lot::Mutex<crate::ai_ops::AiBgUiCache>,
     pub image_cache: HashMap<String, Option<Arc<Image>>>,
     pub image_dims_cache: HashMap<String, (u32, u32)>,
     pub(crate) image_cache_order: VecDeque<String>,
@@ -296,6 +300,8 @@ impl AppState {
         let sort_dir = settings.sort_dir;
         let editor_mode = EditorMode::from_default(settings.default_editor_mode);
         let collapsed_stacks: HashSet<String> = settings.collapsed_stacks.iter().cloned().collect();
+        let tags_section_collapsed = settings.tags_section_collapsed;
+        let collapsed_tags: HashSet<String> = settings.collapsed_tags.iter().cloned().collect();
         let notebook_order = settings.notebook_order.clone();
         let stack_order = settings.stack_order.clone();
 
@@ -329,6 +335,8 @@ impl AppState {
             total_active_notes: 0,
             trash_notes: 0,
             collapsed_stacks,
+            tags_section_collapsed,
+            collapsed_tags,
             notebook_order,
             stack_order,
             sidebar_data_revision: 0,
@@ -336,6 +344,8 @@ impl AppState {
             sidebar_cache: SidebarTreeCache::default(),
             note_list_revision: 0,
             note_list_cache: NoteListDisplayCache::default(),
+            ai_bg_revision: 0,
+            ai_bg_cache: parking_lot::Mutex::new(crate::ai_ops::AiBgUiCache::default()),
             image_cache: HashMap::new(),
             image_dims_cache: HashMap::new(),
             image_cache_order: VecDeque::new(),
@@ -409,6 +419,11 @@ impl AppState {
         let shared = Arc::new(self.note_summaries.clone());
         *guard = Some(Arc::clone(&shared));
         shared
+    }
+
+    /// Bumps the revision counter used to invalidate cached background AI UI summaries.
+    pub fn bump_ai_bg_revision(&mut self) {
+        self.ai_bg_revision = self.ai_bg_revision.wrapping_add(1);
     }
 
     /// Recomputes `pending_sync_count` from the backing `NoteStore` when linked to a NAS.

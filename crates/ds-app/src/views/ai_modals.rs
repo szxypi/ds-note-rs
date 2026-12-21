@@ -1,17 +1,20 @@
 //! AI workflow modal dispatcher (scrim + card) for `ActiveModal::Ai` and shared AI view primitives.
 
+use crate::ai_i18n::{AiText, ai_t, ai_t_omitted_diff_lines};
 use crate::ai_state::{AiAction, AiModalKind, AiTask, AiUiState};
-use crate::i18n_ui::{UiLocale, UiLocaleExt};
+use crate::i18n_ui::UiLocale;
 use crate::state::AppState;
 use crate::text_input::TextInput;
 use crate::theme::DsTheme;
-use crate::views::ai_diff_modal::render_rewrite_body;
+use crate::views::ai_batch_modal::render_batch_modal_body;
+use crate::views::ai_diff_modal::{render_rewrite_body, render_translate_body};
 use crate::views::ai_workflow_modals::{
     render_auto_tag_body, render_extract_todos_body, render_smart_query_body,
     render_synthesize_body, render_title_summary_body,
 };
 use crate::views::widgets::{close_icon_button, pill_badge, svg_icon};
-use ds_ai::{TextDiffKind, TextDiffLine};
+use ds_ai::{TextDiffKind, TextDiffLine, TextDiffSummary};
+use ds_core::i18n::Locale;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, FontWeight, Hsla,
@@ -32,22 +35,19 @@ pub fn render_ai_modal<T: 'static>(
     on_action: impl Fn(&mut T, AiAction, &mut Context<T>) + Clone + 'static,
 ) -> AnyElement {
     let locale = state.locale;
-    let editor_modal = !matches!(kind, AiModalKind::Synthesize(_) | AiModalKind::SmartQuery);
+    let editor_modal = !matches!(
+        kind,
+        AiModalKind::Synthesize(_) | AiModalKind::SmartQuery | AiModalKind::BatchProcess(_)
+    );
     let (id, width, title) = match kind {
-        AiModalKind::Rewrite => ("ai-rewrite-card", 680.0, locale.pick("AI Rewrite", "AI 改写")),
-        AiModalKind::TitleSummary => {
-            ("ai-summary-card", 560.0, locale.pick("Title & Summary", "标题与摘要"))
-        }
-        AiModalKind::ExtractTodos => {
-            ("ai-todos-card", 600.0, locale.pick("Extract To-Dos", "提取待办"))
-        }
-        AiModalKind::AutoTag => ("ai-tags-card", 560.0, locale.pick("Suggest Tags", "智能标签")),
-        AiModalKind::Synthesize(_) => {
-            ("ai-synth-card", 640.0, locale.pick("Synthesize Notes", "多笔记综合"))
-        }
-        AiModalKind::SmartQuery => {
-            ("ai-smart-card", 620.0, locale.pick("AI Smart Notebook", "AI 智能笔记本"))
-        }
+        AiModalKind::Rewrite => ("ai-rewrite-card", 680.0, ai_t(locale, AiText::ModalRewriteTitle)),
+        AiModalKind::Translate => ("ai-translate-card", 720.0, ai_t(locale, AiText::ModalTranslateTitle)),
+        AiModalKind::TitleSummary => ("ai-summary-card", 560.0, ai_t(locale, AiText::ModalTitleSummaryTitle)),
+        AiModalKind::ExtractTodos => ("ai-todos-card", 600.0, ai_t(locale, AiText::ModalExtractTodosTitle)),
+        AiModalKind::AutoTag => ("ai-tags-card", 560.0, ai_t(locale, AiText::ModalAutoTagTitle)),
+        AiModalKind::Synthesize(_) => ("ai-synth-card", 640.0, ai_t(locale, AiText::ModalSynthesizeTitle)),
+        AiModalKind::SmartQuery => ("ai-smart-card", 620.0, ai_t(locale, AiText::ModalSmartQueryTitle)),
+        AiModalKind::BatchProcess(_) => ("ai-batch-card", 620.0, ai_t(locale, AiText::BatchModalTitle)),
     };
     let require_editable = matches!(kind, AiModalKind::Rewrite);
     let blocked = state
@@ -57,6 +57,7 @@ pub fn render_ai_modal<T: 'static>(
         .map(|b| b.message(locale));
     let body = match kind {
         AiModalKind::Rewrite => render_rewrite_body(state, ai, theme, cx, &on_action),
+        AiModalKind::Translate => render_translate_body(state, ai, theme, cx, &on_action),
         AiModalKind::TitleSummary => render_title_summary_body(state, ai, theme, cx, &on_action),
         AiModalKind::ExtractTodos => render_extract_todos_body(state, ai, theme, cx, &on_action),
         AiModalKind::AutoTag => render_auto_tag_body(state, ai, theme, cx, &on_action),
@@ -64,6 +65,9 @@ pub fn render_ai_modal<T: 'static>(
             render_synthesize_body(ids, state, ai, theme, cx, &on_action)
         }
         AiModalKind::SmartQuery => render_smart_query_body(state, ai, theme, cx, &on_action),
+        AiModalKind::BatchProcess(scope) => {
+            render_batch_modal_body(scope, state, ai, theme, cx, &on_action)
+        }
     };
     let card = ai_card_shell(id, width, title, theme, cx, &on_action)
         .when_some(blocked, |el, msg| {
@@ -277,7 +281,7 @@ where
     match task {
         AiTask::Loading => Some(notice(
             "icons/sync.svg",
-            locale.pick("Generating with AI…", "AI 正在生成…"),
+            ai_t(locale, AiText::Generating),
             theme.primary,
             theme.primary_soft,
         )),
@@ -288,7 +292,7 @@ where
                 .gap_2()
                 .child(notice("icons/warning.svg", msg.clone(), theme.danger, theme.danger_soft))
                 .child(footer().child(
-                    ai_button(id, Some("icons/redo.svg"), locale.pick("Retry", "重试"), false, true, theme)
+                    ai_button(id, Some("icons/redo.svg"), ai_t(locale, AiText::Retry), false, true, theme)
                         .on_click(emit(cx, cb, retry)),
                 )),
         ),
@@ -296,14 +300,54 @@ where
     }
 }
 
-/// Renders `+added` / `−removed` count pills for a line diff.
-pub(crate) fn diff_counts(lines: &[TextDiffLine], theme: &DsTheme) -> Div {
-    let sum = ds_ai::summarize_diff(lines);
+/// Renders the 21 built-in locale chips followed by a custom-language toggle chip.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn target_language_chips<T: 'static, F>(
+    id_prefix: &'static str,
+    custom_id: &'static str,
+    selected_target: Locale,
+    use_custom: bool,
+    ui_locale: UiLocale,
+    theme: &DsTheme,
+    cx: &Context<T>,
+    cb: &F,
+    on_select: impl Fn(Locale) -> AiAction,
+    on_custom: AiAction,
+) -> Div
+where
+    F: Fn(&mut T, AiAction, &mut Context<T>) + Clone + 'static,
+{
+    let mut lang_chips = div().flex().flex_wrap().gap_1();
+    for (i, target_loc) in Locale::all().iter().enumerate() {
+        let selected = !use_custom && selected_target == *target_loc;
+        lang_chips = lang_chips.child(
+            ai_chip((id_prefix, i), target_loc.native_name(), selected, theme)
+                .on_click(emit(cx, cb, on_select(*target_loc))),
+        );
+    }
+    lang_chips.child(
+        ai_chip(
+            custom_id,
+            ai_t(ui_locale, AiText::OutputLangSpecific),
+            use_custom,
+            theme,
+        )
+        .on_click(emit(cx, cb, on_custom)),
+    )
+}
+
+/// Renders `+added` / `−removed` count pills from a precomputed [`TextDiffSummary`].
+pub(crate) fn diff_counts_from_summary(sum: TextDiffSummary, theme: &DsTheme) -> Div {
     div()
         .flex()
         .gap_1p5()
         .child(pill_badge(format!("+{}", sum.added), theme.success, theme.success_soft))
         .child(pill_badge(format!("−{}", sum.removed), theme.danger, theme.danger_soft))
+}
+
+/// Renders `+added` / `−removed` count pills for a line diff.
+pub(crate) fn diff_counts(lines: &[TextDiffLine], theme: &DsTheme) -> Div {
+    diff_counts_from_summary(ds_ai::summarize_diff(lines), theme)
 }
 
 const MAX_DIFF_PREVIEW_LINES: usize = 400;
@@ -361,11 +405,7 @@ pub(crate) fn diff_view(
     }
     if lines.len() > MAX_DIFF_PREVIEW_LINES {
         let omitted = lines.len() - MAX_DIFF_PREVIEW_LINES;
-        let msg = if locale.is_cjk_zh() {
-            format!("… 其余 {omitted} 行已省略预览")
-        } else {
-            format!("… {omitted} more lines omitted in preview")
-        };
+        let msg = ai_t_omitted_diff_lines(locale, omitted);
         rows = rows.child(
             div()
                 .px_2()

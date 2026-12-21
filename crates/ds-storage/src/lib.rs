@@ -14,6 +14,7 @@ mod leveldb_paths;
 pub mod migrations;
 mod search_index;
 mod search_index_query;
+mod sqlite_ai_jobs;
 mod sqlite_batch;
 mod sqlite_entity_ops;
 mod sqlite_mappers;

@@ -29,7 +29,7 @@ impl DsNoteShell {
         let multi_sel = !in_trash
             && self.state.selected_note_ids.len() > 1
             && self.state.selected_note_ids.contains(&ctx.note_id);
-        let menu_h = if in_trash { 96.0 } else if multi_sel { 302.0 } else { 268.0 };
+        let menu_h = if in_trash { 96.0 } else if multi_sel { 336.0 } else { 268.0 };
         let (x, y) = crate::views::editor_popups::clamp_popup_position(
             ctx.x,
             ctx.y,
@@ -116,6 +116,7 @@ impl DsNoteShell {
                 locale.pick("Copy to Notebook...", "复制到笔记本...").to_owned()
             };
             let t_ai = target_ids.clone();
+            let t_ai_batch = target_ids.clone();
             let (n_fav, t_mv, t_cp, n_enc, n_sh, n_inf, n_del) = (
                 nid.clone(),
                 target_ids.clone(),
@@ -143,12 +144,24 @@ impl DsNoteShell {
                     cx.notify();
                 })))
                 .when(multi_sel, |el| {
-                    let label = if locale.is_cjk_zh() {
+                    let batch_label = format!(
+                        "{} ({})",
+                        crate::ai_i18n::ai_t(locale, crate::ai_i18n::AiText::BatchAiBtn),
+                        t_ai_batch.len()
+                    );
+                    let synth_label = if locale.is_cjk_zh() {
                         format!("AI 汇总为新笔记 ({})", t_ai.len())
                     } else {
                         format!("AI Synthesize ({})", t_ai.len())
                     };
-                    el.child(ctx_item("ctx-ai-synth", "icons/sparkles.svg", &label, false, theme, cx.listener(move |this, _, _, cx| {
+                    el.child(ctx_item("ctx-ai-batch", "icons/layers.svg", &batch_label, false, theme, cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.handle_ai_action(
+                            crate::ai_state::AiAction::OpenBatch(crate::ai_state::BatchAiScope::Selected(t_ai_batch.clone())),
+                            cx,
+                        );
+                    })))
+                    .child(ctx_item("ctx-ai-synth", "icons/sparkles.svg", &synth_label, false, theme, cx.listener(move |this, _, _, cx| {
                         this.context_menu = None;
                         this.handle_ai_action(crate::ai_state::AiAction::OpenSynthesize(t_ai.clone()), cx);
                     })))
@@ -229,14 +242,11 @@ impl DsNoteShell {
         let menu_w = 208.0;
         let menu_h = match &ctx.target {
             SidebarContextTarget::Notebook(nb_id) => {
-                let has_stack = self
-                    .state
-                    .notebooks
-                    .iter()
-                    .find(|n| n.object_id == *nb_id)
-                    .and_then(|n| n.stack.as_ref())
-                    .is_some();
-                if has_stack { 196.0 } else { 162.0 }
+                let nb = self.state.notebooks.iter().find(|n| n.object_id == *nb_id);
+                let has_stack = nb.and_then(|n| n.stack.as_ref()).is_some();
+                let is_arch = nb.is_some_and(|n| n.archive);
+                let base = if has_stack { 196.0 } else { 162.0 };
+                if is_arch { base } else { base + 34.0 }
             }
             SidebarContextTarget::Stack(_) => 128.0,
             SidebarContextTarget::Tag(_) => 94.0,
@@ -273,7 +283,8 @@ impl DsNoteShell {
 
         match &ctx.target {
             SidebarContextTarget::Notebook(nb_id) => {
-                let (id1, id2, id3, id4, id5, id6) = (
+                let (id1, id2, id3, id4, id5, id6, id7) = (
+                    nb_id.clone(),
                     nb_id.clone(),
                     nb_id.clone(),
                     nb_id.clone(),
@@ -319,6 +330,24 @@ impl DsNoteShell {
                         this.sidebar_context_menu = None;
                         cx.notify();
                     })));
+                }
+                if !is_arch {
+                    menu = menu.child(ctx_item(
+                        "sb-ai-batch-nb",
+                        "icons/sparkles.svg",
+                        crate::ai_i18n::ai_t(locale, crate::ai_i18n::AiText::BatchMenuNotebook),
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.sidebar_context_menu = None;
+                            this.handle_ai_action(
+                                crate::ai_state::AiAction::OpenBatch(
+                                    crate::ai_state::BatchAiScope::Notebook(id7.clone()),
+                                ),
+                                cx,
+                            );
+                        }),
+                    ));
                 }
                 menu = menu
                     .child(ctx_item("sb-arch-nb", "icons/archive.svg", if is_arch { locale.pick("Unarchive", "取消归档") } else { locale.pick("Archive", "归档") }, false, theme, cx.listener(move |this, _, _, cx| {

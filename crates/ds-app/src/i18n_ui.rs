@@ -36,29 +36,7 @@ impl UiLocaleExt for Locale {
     }
 
     fn native_name(self) -> &'static str {
-        match self {
-            Self::En => "English",
-            Self::ZhCn => "简体中文",
-            Self::ZhTw => "繁體中文",
-            Self::Ja => "日本語",
-            Self::Ko => "한국어",
-            Self::De => "Deutsch",
-            Self::Fr => "Français",
-            Self::Es => "Español",
-            Self::It => "Italiano",
-            Self::Nl => "Nederlands",
-            Self::PtBr => "Português (BR)",
-            Self::PtPt => "Português (PT)",
-            Self::Ru => "Русский",
-            Self::Pl => "Polski",
-            Self::Cs => "Čeština",
-            Self::Da => "Dansk",
-            Self::Hu => "Magyar",
-            Self::No => "Norsk",
-            Self::Sv => "Svenska",
-            Self::Th => "ไทย",
-            Self::Tr => "Türkçe",
-        }
+        Locale::native_name(self)
     }
 }
 

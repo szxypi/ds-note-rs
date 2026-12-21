@@ -92,10 +92,10 @@ fn migration_v4_creates_indexes_on_fresh_and_v3_dbs() {
     let _store = SqliteNoteStore::open(&db_path).unwrap();
     let conn = Connection::open(&db_path).unwrap();
 
-    assert_eq!(CURRENT_SCHEMA_VERSION, 6);
-    assert_eq!(current_schema_version(&conn).unwrap(), 6);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 8);
+    assert_eq!(current_schema_version(&conn).unwrap(), CURRENT_SCHEMA_VERSION);
     let user_ver: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-    assert_eq!(user_ver, 6);
+    assert_eq!(user_ver, CURRENT_SCHEMA_VERSION);
 
     for idx in [
         "idx_note_recycle_parent",

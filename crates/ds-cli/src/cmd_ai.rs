@@ -3,22 +3,27 @@
 use crate::cmd_note::{note_created_json, validate_title};
 use crate::{Args, CliCtx, CliError, CliOutput, parse_bool_str};
 use ds_ai::{
-    AiClient, AiError, AiSmartQueryCatalog, AiTitleSummary, all_prompts, ensure_content_not_encrypted,
-    ensure_note_ai_allowed, extract_todos, find_prompt, format_unified_diff, generate_title,
-    has_api_key, natural_language_to_smart_query, prompts_for_scope, rewrite_text, run_note_prompt,
-    save_api_key, suggest_tags_and_notebook, summarize_note, synthesize_notes,
-    validate_endpoint_url,
+    AiClient, AiError, AiLanguageSpec, AiSmartQueryCatalog, AiTaskContext, AiTitleSummary,
+    AiTranslateOptions, all_prompts_for_locale, ensure_content_not_encrypted,
+    ensure_note_ai_allowed, extract_todos_with_context, find_prompt, format_unified_diff,
+    generate_title_with_context, has_api_key, localized_summary_heading,
+    natural_language_to_smart_query_with_context, prompts_for_scope_for_locale,
+    rewrite_note_with_context, run_note_prompt_with_context, save_api_key,
+    suggest_tags_and_notebook_with_context, summarize_note_with_context,
+    synthesize_notes_with_context, translate_note, validate_endpoint_url,
 };
 use ds_core::crypto::is_salted_ciphertext;
-use ds_core::export::html_to_markdown;
-use ds_core::html_plain::{extract_note_brief, html_to_plain_text};
+use ds_core::html_plain::extract_note_brief;
+use ds_core::i18n::Locale;
 use ds_core::markdown::markdown_to_note_html;
 use ds_types::id::{LocalPrefix, ObjectId};
 use ds_types::models::{
-    Note, NoteSortBy, PermissionLevel, SmartNotebook, SortDirection, Subtask, Todo,
+    Attachment, Note, NoteSortBy, PermissionLevel, SmartNotebook, SortDirection, Subtask, Todo,
 };
-use ds_types::traits::NoteStore as _;
-use ds_types::{AiPromptScope, AiPromptTemplate, AiProviderKind, AiProviderProfile};
+use ds_types::traits::{BlobStore as _, NoteStore as _};
+use ds_types::{
+    AiOutputLanguage, AiPromptScope, AiPromptTemplate, AiProviderKind, AiProviderProfile,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -32,6 +37,7 @@ pub(crate) fn handle_ai(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliE
         "summarize" => cmd_summarize(ctx, args),
         "tag" => cmd_tag(ctx, args),
         "todos" => cmd_todos(ctx, args),
+        "translate" => cmd_translate(ctx, args),
         "synthesize" => cmd_synthesize(ctx, args),
         "smart-query" => cmd_smart_query(ctx, args),
         "batch" => cmd_batch(ctx, args),
@@ -67,6 +73,7 @@ fn handle_config(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
             Ok(CliOutput::Json(json!({
                 "enabled": settings.ai.enabled,
                 "local_only": settings.ai.local_only,
+                "output_language": settings.ai.output_language,
                 "active_profile_id": settings.ai.active_profile_id,
                 "profiles": profiles,
                 "excluded_notebook_ids": settings.ai.excluded_notebook_ids,
@@ -219,6 +226,85 @@ fn handle_config(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
             ctx.store.save_settings(&settings)?;
             Ok(CliOutput::Json(json!({ "local_only": settings.ai.local_only })))
         }
+        "set-output-language" => {
+            let raw = args.req_pos(3, "match|follow|code")?.to_owned();
+            args.finish(4)?;
+            let policy = AiOutputLanguage::from_user_input(&raw);
+            if let AiOutputLanguage::Specific { ref code } = policy
+                && AiLanguageSpec::parse(code).is_none()
+            {
+                return Err(CliError::usage(format!("invalid output language '{raw}'")));
+            }
+            let mut settings = ctx.store.load_settings()?;
+            settings.sanitize();
+            settings.ai.output_language = policy;
+            settings.sanitize();
+            ctx.store.save_settings(&settings)?;
+            Ok(CliOutput::Json(json!({
+                "output_language": settings.ai.output_language,
+            })))
+        }
+        "exclude-notebook" => {
+            let nb_ref = args.req_pos(3, "notebook")?.to_owned();
+            args.finish(4)?;
+            let nb = ctx.resolve_notebook(&nb_ref)?;
+            let mut settings = ctx.store.load_settings()?;
+            settings.sanitize();
+            settings.ai.set_notebook_excluded(&nb.object_id, true);
+            settings.sanitize();
+            ctx.store.save_settings(&settings)?;
+            Ok(CliOutput::Json(json!({
+                "notebook_id": nb.object_id,
+                "excluded": true,
+                "excluded_notebook_ids": settings.ai.excluded_notebook_ids,
+            })))
+        }
+        "unexclude-notebook" => {
+            let nb_ref = args.req_pos(3, "notebook")?.to_owned();
+            args.finish(4)?;
+            let mut settings = ctx.store.load_settings()?;
+            settings.sanitize();
+            let trimmed = nb_ref.trim();
+            let nb_id = if settings
+                .ai
+                .excluded_notebook_ids
+                .iter()
+                .any(|id| id.as_str() == trimmed)
+            {
+                ObjectId::from(trimmed)
+            } else {
+                ctx.resolve_notebook(&nb_ref)?.object_id
+            };
+            settings.ai.set_notebook_excluded(&nb_id, false);
+            settings.sanitize();
+            ctx.store.save_settings(&settings)?;
+            Ok(CliOutput::Json(json!({
+                "notebook_id": nb_id,
+                "excluded": false,
+                "excluded_notebook_ids": settings.ai.excluded_notebook_ids,
+            })))
+        }
+        "exclude-tag" | "unexclude-tag" => {
+            let exclude = action == "exclude-tag";
+            let tag = args.req_pos(3, "tag")?.trim().to_owned();
+            args.finish(4)?;
+            if tag.is_empty() {
+                return Err(CliError::usage("tag must not be empty"));
+            }
+            let mut settings = ctx.store.load_settings()?;
+            settings.sanitize();
+            if exclude {
+                settings.ai.add_excluded_tag(&tag);
+            } else {
+                settings.ai.remove_excluded_tag(&tag);
+            }
+            ctx.store.save_settings(&settings)?;
+            Ok(CliOutput::Json(json!({
+                "tag": tag,
+                "excluded": exclude,
+                "excluded_tags": settings.ai.excluded_tags,
+            })))
+        }
         "test" => {
             let profile_opt = args.take_opt("profile")?;
             args.finish(3)?;
@@ -258,14 +344,27 @@ fn handle_prompt(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
                 .as_deref()
                 .map(parse_prompt_scope)
                 .transpose()?;
+            let locale_opt = args
+                .take_opt("locale")?
+                .map(|raw| {
+                    Locale::parse_exact(&raw)
+                        .ok_or_else(|| CliError::usage(format!("unknown --locale '{raw}'")))
+                })
+                .transpose()?;
             args.finish(3)?;
             let mut settings = ctx.store.load_settings()?;
             settings.sanitize();
+            let ui_locale = locale_opt
+                .or_else(|| Locale::parse_exact(&settings.locale))
+                .unwrap_or_default();
             let prompts = match scope_opt {
-                Some(scope) => prompts_for_scope(&settings.ai, scope),
-                None => all_prompts(&settings.ai),
+                Some(scope) => prompts_for_scope_for_locale(&settings.ai, scope, ui_locale),
+                None => all_prompts_for_locale(&settings.ai, ui_locale),
             };
-            Ok(CliOutput::Json(json!({ "prompts": prompts })))
+            Ok(CliOutput::Json(json!({
+                "locale": ui_locale.bcp47(),
+                "prompts": prompts,
+            })))
         }
         "add" => {
             let (id, used_pos) = if let Some(pos_id) = args.pos.get(3).cloned() {
@@ -346,6 +445,7 @@ fn handle_prompt(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
 
 fn cmd_title(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     let id = ObjectId::from(args.req_pos(2, "note-id")?);
+    let lang_opt = args.take_opt("lang")?;
     let apply = args.take_bool("apply");
     args.finish(3)?;
 
@@ -355,9 +455,16 @@ fn cmd_title(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     }
     let (settings, client) = load_ai_client(ctx)?;
     ensure_note_ai_allowed(&note, &settings.ai).map_err(map_ai_err)?;
+    let task_ctx = build_task_context(&settings, lang_opt.as_deref())?;
 
     let previous_title = note.title.clone();
-    let suggested = block_on_ai(generate_title(&client, &settings.ai, &note))?.map_err(map_ai_err)?;
+    let suggested = block_on_ai(generate_title_with_context(
+        &client,
+        &settings.ai,
+        &note,
+        &task_ctx,
+    ))?
+    .map_err(map_ai_err)?;
     let validated = validate_title(&suggested)?;
 
     if apply {
@@ -377,6 +484,7 @@ fn cmd_title(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
 
 fn cmd_summarize(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     let id = ObjectId::from(args.req_pos(2, "note-id")?);
+    let lang_opt = args.take_opt("lang")?;
     let prepend = args.take_bool("prepend");
     args.finish(3)?;
 
@@ -386,10 +494,17 @@ fn cmd_summarize(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     }
     let (settings, client) = load_ai_client(ctx)?;
     ensure_note_ai_allowed(&note, &settings.ai).map_err(map_ai_err)?;
+    let task_ctx = build_task_context(&settings, lang_opt.as_deref())?;
 
-    let summary = block_on_ai(summarize_note(&client, &settings.ai, &note))?.map_err(map_ai_err)?;
+    let summary = block_on_ai(summarize_note_with_context(
+        &client,
+        &settings.ai,
+        &note,
+        &task_ctx,
+    ))?
+    .map_err(map_ai_err)?;
     if prepend {
-        apply_prepended_summary(ctx, &mut note, &summary)?;
+        apply_prepended_summary(ctx, &mut note, &summary, &task_ctx)?;
     }
 
     Ok(CliOutput::Json(json!({
@@ -403,6 +518,7 @@ fn cmd_summarize(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
 
 fn cmd_tag(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     let id = ObjectId::from(args.req_pos(2, "note-id")?);
+    let lang_opt = args.take_opt("lang")?;
     let apply = args.take_bool("apply");
     let move_notebook = args.take_bool("move-notebook");
     args.finish(3)?;
@@ -416,14 +532,16 @@ fn cmd_tag(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     }
     let (settings, client) = load_ai_client(ctx)?;
     ensure_note_ai_allowed(&note, &settings.ai).map_err(map_ai_err)?;
+    let task_ctx = build_task_context(&settings, lang_opt.as_deref())?;
 
     let catalog = collect_tag_and_notebook_catalog(ctx)?;
-    let suggestion = block_on_ai(suggest_tags_and_notebook(
+    let suggestion = block_on_ai(suggest_tags_and_notebook_with_context(
         &client,
         &settings.ai,
         &note,
         &catalog.tags,
         &catalog.notebooks,
+        &task_ctx,
     ))?
     .map_err(map_ai_err)?;
 
@@ -460,16 +578,22 @@ fn cmd_tag(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
 
 fn cmd_todos(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     let id = ObjectId::from(args.req_pos(2, "note-id")?);
+    let lang_opt = args.take_opt("lang")?;
     let apply = args.take_bool("apply");
     args.finish(3)?;
 
     let note = ctx.get_unencrypted_note(&id)?;
     let (settings, client) = load_ai_client(ctx)?;
     ensure_note_ai_allowed(&note, &settings.ai).map_err(map_ai_err)?;
+    let task_ctx = build_task_context(&settings, lang_opt.as_deref())?;
 
-    let today_utc = chrono::Utc::now().format("%Y-%m-%d").to_string();
-    let extracted =
-        block_on_ai(extract_todos(&client, &settings.ai, &note, &today_utc))?.map_err(map_ai_err)?;
+    let extracted = block_on_ai(extract_todos_with_context(
+        &client,
+        &settings.ai,
+        &note,
+        &task_ctx,
+    ))?
+    .map_err(map_ai_err)?;
 
     let created_todos = if apply {
         persist_extracted_todos(ctx, &note.object_id, &extracted)?
@@ -485,11 +609,124 @@ fn cmd_todos(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     })))
 }
 
+fn cmd_translate(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
+    let id = ObjectId::from(args.req_pos(2, "note-id")?);
+    let target_raw = args.take_req("to")?;
+    let bilingual = args.take_bool("bilingual");
+    let plain = args.take_bool("plain");
+    let glossary = args.take_opt("glossary")?;
+    let apply = args.take_bool("apply");
+    let create_note = args.take_bool("create-note");
+    args.finish(3)?;
+
+    if apply && create_note {
+        return Err(CliError::usage(
+            "specify at most one of --apply or --create-note",
+        ));
+    }
+
+    let target = AiLanguageSpec::parse(&target_raw)
+        .ok_or_else(|| CliError::usage(format!("invalid --to language '{target_raw}'")))?;
+    if let Some(ref g) = glossary {
+        ensure_content_not_encrypted(g).map_err(map_ai_err)?;
+    }
+
+    let mut note = ctx.get_unencrypted_note(&id)?;
+    if apply {
+        ctx.ensure_editable_note(&note)?;
+    }
+    let (settings, client) = load_ai_client(ctx)?;
+    ensure_note_ai_allowed(&note, &settings.ai).map_err(map_ai_err)?;
+
+    let options = AiTranslateOptions {
+        preserve_formatting: !plain,
+        bilingual,
+        glossary_hint: glossary
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        tone: None,
+    };
+
+    let rewrite = block_on_ai(translate_note(
+        &client,
+        &settings.ai,
+        &note,
+        &target,
+        &options,
+    ))?
+    .map_err(map_ai_err)?;
+
+    if apply || create_note {
+        reject_if_truncated(&rewrite)?;
+    }
+
+    let unified_diff = format_unified_diff(&rewrite.diff);
+
+    let created_note = if create_note {
+        let dest_nb_id = match ctx.resolve_notebook(note.parent_id.as_str()) {
+            Ok(nb) if CliCtx::ensure_writable_notebook(&nb).is_ok() => nb.object_id,
+            _ => ctx.default_notebook_id()?,
+        };
+        let html = markdown_to_checked_html(
+            &rewrite.proposed,
+            "AI translation forms encrypted ciphertext, which is forbidden via CLI",
+        )?;
+        let raw_title = format!("{} ({})", note.title.trim(), target.display_name());
+        let new_title = validate_title(&raw_title)?;
+        let new_note_id = ObjectId::mint_local(LocalPrefix::Note);
+        let cloned_attachments = clone_attachments_for_cli_copy(ctx, &note.attachments, &new_note_id)?;
+        let mut new_note = build_new_cli_note(
+            ctx,
+            new_note_id,
+            dest_nb_id,
+            new_title,
+            html,
+            note.tags.clone(),
+            cloned_attachments,
+        );
+        new_note.source_url = note.source_url.clone();
+        new_note.latitude = note.latitude;
+        new_note.longitude = note.longitude;
+        new_note.location = note.location.clone();
+        ctx.store.save_note(&new_note, ctx.enqueue_sync)?;
+        Some(note_created_json(&new_note))
+    } else if apply {
+        apply_markdown_body_to_note(
+            ctx,
+            &mut note,
+            &rewrite.proposed,
+            "AI translation forms encrypted ciphertext, which is forbidden via CLI",
+        )?;
+        None
+    } else {
+        None
+    };
+
+    Ok(CliOutput::Json(json!({
+        "note_id": note.object_id,
+        "target_language": target.short_code(),
+        "target_display": target.display_name(),
+        "bilingual": bilingual,
+        "preserve_formatting": !plain,
+        "original": rewrite.original,
+        "proposed": rewrite.proposed,
+        "diff": rewrite.diff,
+        "diff_summary": rewrite.summary,
+        "unified_diff": unified_diff,
+        "truncated": rewrite.is_truncated(),
+        "input_truncated": rewrite.input_truncated,
+        "finish_reason": rewrite.finish_reason,
+        "applied": apply,
+        "created_note": created_note,
+    })))
+}
+
 fn cmd_synthesize(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     let note_ids = args.take_multi("note");
     let notebook_opt = args.take_opt("notebook")?;
     let prompt_opt = args.take_opt("prompt")?;
     let title_override = args.take_opt("title")?;
+    let lang_opt = args.take_opt("lang")?;
     let apply = args.take_bool("apply");
     args.finish(2)?;
 
@@ -507,6 +744,7 @@ fn cmd_synthesize(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> 
     for note in &notes {
         ensure_note_ai_allowed(note, &settings.ai).map_err(map_ai_err)?;
     }
+    let task_ctx = build_task_context(&settings, lang_opt.as_deref())?;
 
     let dest_nb_id = match notebook_opt {
         Some(ref nb_ref) => {
@@ -532,11 +770,12 @@ fn cmd_synthesize(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> 
         }
     });
 
-    let draft = block_on_ai(synthesize_notes(
+    let draft = block_on_ai(synthesize_notes_with_context(
         &client,
         &settings.ai,
         &notes,
         custom_instruction.as_deref(),
+        &task_ctx,
     ))?
     .map_err(map_ai_err)?;
 
@@ -546,44 +785,19 @@ fn cmd_synthesize(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> 
     };
 
     let created_note = if apply {
-        let html = markdown_to_note_html(&draft.markdown);
-        if is_salted_ciphertext(&html) {
-            return Err(CliError::encrypted(
-                "synthesized content forms encrypted ciphertext, which is forbidden via CLI",
-            ));
-        }
-        let now = chrono::Utc::now().timestamp();
-        let new_note = Note {
-            object_id: ObjectId::mint_local(LocalPrefix::Note),
-            remote_object_id: None,
-            parent_id: dest_nb_id.expect("resolved when apply=true"),
-            title: final_title.clone(),
-            brief: extract_note_brief(&html, false),
-            content: html,
-            thumb: None,
-            thumb_path: None,
-            thumb_url: None,
-            source_url: None,
-            latitude: None,
-            longitude: None,
-            location: None,
-            owner: ctx.owner_info(),
-            commit_msg: None,
-            acl: None,
-            perm: PermissionLevel::Rw,
-            ver: "1".to_owned(),
-            mtime: now,
-            ctime: now,
-            recycle: false,
-            encrypt: false,
-            token: None,
-            individual_joined: false,
-            individual_shared: false,
-            archive: false,
-            empty: false,
-            tags: draft.suggested_tags.clone(),
-            attachments: BTreeMap::new(),
-        };
+        let html = markdown_to_checked_html(
+            &draft.markdown,
+            "synthesized content forms encrypted ciphertext, which is forbidden via CLI",
+        )?;
+        let new_note = build_new_cli_note(
+            ctx,
+            ObjectId::mint_local(LocalPrefix::Note),
+            dest_nb_id.expect("resolved when apply=true"),
+            final_title.clone(),
+            html,
+            draft.suggested_tags.clone(),
+            BTreeMap::new(),
+        );
         ctx.store.save_note(&new_note, ctx.enqueue_sync)?;
         Some(note_created_json(&new_note))
     } else {
@@ -603,11 +817,13 @@ fn cmd_synthesize(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> 
 fn cmd_smart_query(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     let nl = args.req_pos(2, "natural-language")?.to_owned();
     let title_override = args.take_opt("title")?;
+    let lang_opt = args.take_opt("lang")?;
     let save = args.take_bool("save");
     args.finish(3)?;
 
     ensure_content_not_encrypted(&nl).map_err(map_ai_err)?;
-    let (_, client) = load_ai_client(ctx)?;
+    let (settings, client) = load_ai_client(ctx)?;
+    let task_ctx = build_task_context(&settings, lang_opt.as_deref())?;
 
     let notebooks = ctx.store.list_notebooks()?;
     let mut stack_set = BTreeSet::new();
@@ -633,10 +849,14 @@ fn cmd_smart_query(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError>
         stacks: stack_set.into_iter().collect(),
     };
 
-    let now = chrono::Utc::now().timestamp();
-    let mut draft =
-        block_on_ai(natural_language_to_smart_query(&client, &nl, now, &catalog))?
-            .map_err(map_ai_err)?;
+    let now = task_ctx.effective_clock().2;
+    let mut draft = block_on_ai(natural_language_to_smart_query_with_context(
+        &client,
+        &nl,
+        &catalog,
+        &task_ctx,
+    ))?
+    .map_err(map_ai_err)?;
 
     if draft.query.encrypt == Some(true) {
         return Err(CliError::encrypted(
@@ -694,19 +914,61 @@ fn cmd_smart_query(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError>
 
 fn cmd_batch(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     let action = args.take_req("action")?;
-    if !matches!(action.as_str(), "title" | "summarize" | "tag" | "todos") {
+    if !matches!(action.as_str(), "title" | "summarize" | "tag" | "todos" | "rewrite") {
         return Err(CliError::usage(format!(
-            "invalid --action '{action}' (expected title|summarize|tag|todos)"
+            "invalid --action '{action}' (expected title|summarize|tag|todos|rewrite)"
         )));
     }
     let notebook = args.take_opt("notebook")?;
     let tag = args.take_opt("tag")?;
     let include_subtags = args.take_bool("include-subtags");
     let limit = args.take_usize("limit")?;
+    let lang_opt = args.take_opt("lang")?;
+    let prompt_opt = args.take_opt("prompt")?;
+    let create_note = args.take_bool("create-note");
     let apply = args.take_bool("apply");
     args.finish(2)?;
 
+    if create_note && action != "rewrite" {
+        return Err(CliError::usage(
+            "--create-note is only supported with --action rewrite",
+        ));
+    }
+    if prompt_opt.is_some() && action != "rewrite" {
+        return Err(CliError::usage(
+            "--prompt is only supported with --action rewrite",
+        ));
+    }
+    if let Some(ref p) = prompt_opt {
+        if p.trim().is_empty() {
+            return Err(CliError::usage("--prompt must not be empty"));
+        }
+        ensure_content_not_encrypted(p).map_err(map_ai_err)?;
+    }
+
     let (settings, client) = load_ai_client(ctx)?;
+    let task_ctx = build_task_context(&settings, lang_opt.as_deref())?;
+    let rewrite_prompt_raw = if action == "rewrite" {
+        Some(
+            prompt_opt
+                .map(|p| p.trim().to_owned())
+                .unwrap_or_else(|| "rewrite_polish".to_owned()),
+        )
+    } else {
+        None
+    };
+    let rewrite_template = match rewrite_prompt_raw
+        .as_deref()
+        .and_then(|raw| find_prompt(&settings.ai, raw))
+    {
+        Some(tpl) if tpl.scope == AiPromptScope::MultiNote => {
+            return Err(CliError::usage(format!(
+                "prompt template '{}' has scope multi_note and cannot be used with batch rewrite",
+                tpl.id
+            )));
+        }
+        other => other,
+    };
 
     let mut summaries = if let Some(ref nb_ref) = notebook {
         let nb = ctx.resolve_notebook(nb_ref)?;
@@ -724,11 +986,13 @@ fn cmd_batch(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     };
 
     if let Some(ref tag_filter) = tag {
-        let prefix = format!("{tag_filter}/");
+        let filter_lower = tag_filter.to_lowercase();
+        let prefix_lower = format!("{filter_lower}/");
         summaries.retain(|n| {
-            n.tags
-                .iter()
-                .any(|t| t == tag_filter || (include_subtags && t.starts_with(&prefix)))
+            n.tags.iter().any(|t| {
+                let tl = t.to_lowercase();
+                tl == filter_lower || (include_subtags && tl.starts_with(&prefix_lower))
+            })
         });
     }
 
@@ -745,7 +1009,6 @@ fn cmd_batch(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     } else {
         TagNotebookCatalog::default()
     };
-    let today_utc = chrono::Utc::now().format("%Y-%m-%d").to_string();
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -792,7 +1055,8 @@ fn cmd_batch(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     }
 
     for mut note in eligible_notes {
-        if apply && action != "todos"
+        let requires_editable = apply && action != "todos" && !(action == "rewrite" && create_note);
+        if requires_editable
             && let Err(e) = ctx.ensure_editable_note(&note)
         {
             failed += 1;
@@ -808,29 +1072,39 @@ fn cmd_batch(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
         let item_res: Result<Value, CliError> = match action.as_str() {
             "title" => {
                 let prev = note.title.clone();
-                rt.block_on(generate_title(&client, &settings.ai, &note))
-                    .map_err(map_ai_err)
-                    .and_then(|suggested| {
-                        let validated = validate_title(&suggested)?;
-                        if apply {
-                            let expected_ver = (!note.ver.is_empty()).then(|| note.ver.clone());
-                            note.title = validated.clone();
-                            note.mtime = chrono::Utc::now().timestamp();
-                            ctx.save_note_respecting_sync(&note, expected_ver.as_deref())?;
-                        }
-                        Ok(json!({
-                            "previous_title": prev,
-                            "suggested_title": validated,
-                            "applied": apply,
-                        }))
-                    })
+                rt.block_on(generate_title_with_context(
+                    &client,
+                    &settings.ai,
+                    &note,
+                    &task_ctx,
+                ))
+                .map_err(map_ai_err)
+                .and_then(|suggested| {
+                    let validated = validate_title(&suggested)?;
+                    if apply {
+                        let expected_ver = (!note.ver.is_empty()).then(|| note.ver.clone());
+                        note.title = validated.clone();
+                        note.mtime = chrono::Utc::now().timestamp();
+                        ctx.save_note_respecting_sync(&note, expected_ver.as_deref())?;
+                    }
+                    Ok(json!({
+                        "previous_title": prev,
+                        "suggested_title": validated,
+                        "applied": apply,
+                    }))
+                })
             }
             "summarize" => rt
-                .block_on(summarize_note(&client, &settings.ai, &note))
+                .block_on(summarize_note_with_context(
+                    &client,
+                    &settings.ai,
+                    &note,
+                    &task_ctx,
+                ))
                 .map_err(map_ai_err)
                 .and_then(|summary| {
                     if apply {
-                        apply_prepended_summary(ctx, &mut note, &summary)?;
+                        apply_prepended_summary(ctx, &mut note, &summary, &task_ctx)?;
                     }
                     Ok(json!({
                         "title": summary.title,
@@ -840,12 +1114,13 @@ fn cmd_batch(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
                     }))
                 }),
             "tag" => rt
-                .block_on(suggest_tags_and_notebook(
+                .block_on(suggest_tags_and_notebook_with_context(
                     &client,
                     &settings.ai,
                     &note,
                     &tag_catalog.tags,
                     &tag_catalog.notebooks,
+                    &task_ctx,
                 ))
                 .map_err(map_ai_err)
                 .and_then(|suggestion| {
@@ -869,7 +1144,12 @@ fn cmd_batch(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
                     }))
                 }),
             "todos" => rt
-                .block_on(extract_todos(&client, &settings.ai, &note, &today_utc))
+                .block_on(extract_todos_with_context(
+                    &client,
+                    &settings.ai,
+                    &note,
+                    &task_ctx,
+                ))
                 .map_err(map_ai_err)
                 .and_then(|extracted| {
                     let created = if apply {
@@ -883,6 +1163,98 @@ fn cmd_batch(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
                         "applied": apply,
                     }))
                 }),
+            "rewrite" => {
+                let prompt_raw = rewrite_prompt_raw
+                    .as_deref()
+                    .expect("present when action == rewrite");
+                let (prompt_label, rewrite_res) = if let Some(ref tpl) = rewrite_template {
+                    let res = rt
+                        .block_on(run_note_prompt_with_context(
+                            &client,
+                            &settings.ai,
+                            &note,
+                            tpl,
+                            &task_ctx,
+                        ))
+                        .map_err(map_ai_err);
+                    (tpl.name.clone(), res)
+                } else {
+                    let res = rt
+                        .block_on(rewrite_note_with_context(
+                            &client,
+                            &settings.ai,
+                            &note,
+                            prompt_raw,
+                            &task_ctx,
+                        ))
+                        .map_err(map_ai_err);
+                    let collapsed_label: String = prompt_raw
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(32)
+                        .collect();
+                    (collapsed_label, res)
+                };
+                rewrite_res.and_then(|rewrite| {
+                    let created_note = if apply && create_note {
+                        reject_if_truncated(&rewrite)?;
+                        let dest_nb_id = match ctx.resolve_notebook(note.parent_id.as_str()) {
+                            Ok(nb) if CliCtx::ensure_writable_notebook(&nb).is_ok() => nb.object_id,
+                            _ => ctx.default_notebook_id()?,
+                        };
+                        let html = markdown_to_checked_html(
+                            &rewrite.proposed,
+                            "AI rewrite forms encrypted ciphertext, which is forbidden via CLI",
+                        )?;
+                        let raw_title = if note.title.trim().is_empty() {
+                            format!("Rewritten ({prompt_label})")
+                        } else {
+                            format!("{} ({prompt_label})", note.title.trim())
+                        };
+                        let new_title = validate_title(&raw_title)?;
+                        let new_note_id = ObjectId::mint_local(LocalPrefix::Note);
+                        let cloned_attachments =
+                            clone_attachments_for_cli_copy(ctx, &note.attachments, &new_note_id)?;
+                        let mut new_note = build_new_cli_note(
+                            ctx,
+                            new_note_id,
+                            dest_nb_id,
+                            new_title,
+                            html,
+                            note.tags.clone(),
+                            cloned_attachments,
+                        );
+                        new_note.source_url = note.source_url.clone();
+                        new_note.latitude = note.latitude;
+                        new_note.longitude = note.longitude;
+                        new_note.location = note.location.clone();
+                        ctx.store.save_note(&new_note, ctx.enqueue_sync)?;
+                        Some(note_created_json(&new_note))
+                    } else if apply {
+                        reject_if_truncated(&rewrite)?;
+                        apply_markdown_body_to_note(
+                            ctx,
+                            &mut note,
+                            &rewrite.proposed,
+                            "AI rewrite forms encrypted ciphertext, which is forbidden via CLI",
+                        )?;
+                        None
+                    } else {
+                        None
+                    };
+                    Ok(json!({
+                        "prompt": prompt_label,
+                        "diff_summary": rewrite.summary,
+                        "truncated": rewrite.is_truncated(),
+                        "input_truncated": rewrite.input_truncated,
+                        "finish_reason": rewrite.finish_reason,
+                        "applied": apply,
+                        "created_note": created_note,
+                    }))
+                })
+            }
             _ => unreachable!(),
         };
 
@@ -923,9 +1295,13 @@ fn cmd_batch(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
 fn cmd_run(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     let id = ObjectId::from(args.req_pos(2, "note-id")?);
     let prompt_arg = args.take_req("prompt")?;
+    let lang_opt = args.take_opt("lang")?;
     let apply = args.take_bool("apply");
     args.finish(3)?;
 
+    if prompt_arg.trim().is_empty() {
+        return Err(CliError::usage("--prompt must not be empty"));
+    }
     ensure_content_not_encrypted(&prompt_arg).map_err(map_ai_err)?;
     let mut note = ctx.get_unencrypted_note(&id)?;
     if apply {
@@ -933,26 +1309,32 @@ fn cmd_run(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     }
     let (settings, client) = load_ai_client(ctx)?;
     ensure_note_ai_allowed(&note, &settings.ai).map_err(map_ai_err)?;
+    let task_ctx = build_task_context(&settings, lang_opt.as_deref())?;
 
     let (prompt_label, rewrite) = if let Some(tpl) = find_prompt(&settings.ai, &prompt_arg) {
+        if tpl.scope == AiPromptScope::MultiNote {
+            return Err(CliError::usage(format!(
+                "prompt template '{}' has scope multi_note and cannot be used with ai run",
+                tpl.id
+            )));
+        }
         let label = tpl.id.clone();
-        let res = block_on_ai(run_note_prompt(&client, &settings.ai, &note, &tpl))?
-            .map_err(map_ai_err)?;
+        let res = block_on_ai(run_note_prompt_with_context(
+            &client,
+            &settings.ai,
+            &note,
+            &tpl,
+            &task_ctx,
+        ))?
+        .map_err(map_ai_err)?;
         (label, res)
     } else {
-        let md = {
-            let converted = html_to_markdown(&note.content);
-            if converted.trim().is_empty() {
-                html_to_plain_text(&note.content)
-            } else {
-                converted
-            }
-        };
-        let res = block_on_ai(rewrite_text(
+        let res = block_on_ai(rewrite_note_with_context(
             &client,
+            &settings.ai,
+            &note,
             &prompt_arg,
-            md.trim(),
-            Some(&note.title),
+            &task_ctx,
         ))?
         .map_err(map_ai_err)?;
         ("adhoc".to_owned(), res)
@@ -961,18 +1343,13 @@ fn cmd_run(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     let unified_diff = format_unified_diff(&rewrite.diff);
 
     if apply {
-        let html = markdown_to_note_html(&rewrite.proposed);
-        if is_salted_ciphertext(&html) {
-            return Err(CliError::encrypted(
-                "AI output forms encrypted ciphertext, which is forbidden via CLI",
-            ));
-        }
-        let expected_ver = (!note.ver.is_empty()).then(|| note.ver.clone());
-        note.content = html;
-        note.brief = extract_note_brief(&note.content, false);
-        note.empty = false;
-        note.mtime = chrono::Utc::now().timestamp();
-        ctx.save_note_respecting_sync(&note, expected_ver.as_deref())?;
+        reject_if_truncated(&rewrite)?;
+        apply_markdown_body_to_note(
+            ctx,
+            &mut note,
+            &rewrite.proposed,
+            "AI output forms encrypted ciphertext, which is forbidden via CLI",
+        )?;
     }
 
     Ok(CliOutput::Json(json!({
@@ -983,8 +1360,34 @@ fn cmd_run(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
         "diff": rewrite.diff,
         "diff_summary": rewrite.summary,
         "unified_diff": unified_diff,
+        "truncated": rewrite.is_truncated(),
+        "input_truncated": rewrite.input_truncated,
+        "finish_reason": rewrite.finish_reason,
         "applied": apply,
     })))
+}
+
+fn build_task_context(
+    settings: &ds_types::UserSetting,
+    lang_override: Option<&str>,
+) -> Result<AiTaskContext, CliError> {
+    let app_locale = Locale::parse_exact(&settings.locale);
+    let mut task_ctx = AiTaskContext::from_settings(&settings.ai, app_locale);
+    if let Some(raw) = lang_override {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("auto")
+            || trimmed.eq_ignore_ascii_case("match")
+            || trimmed.eq_ignore_ascii_case("match_source")
+            || trimmed.eq_ignore_ascii_case("match-source")
+        {
+            task_ctx.output_language = None;
+        } else {
+            let spec = AiLanguageSpec::parse(trimmed)
+                .ok_or_else(|| CliError::usage(format!("invalid --lang '{raw}'")))?;
+            task_ctx.output_language = Some(spec);
+        }
+    }
+    Ok(task_ctx)
 }
 
 fn load_ai_client(ctx: &CliCtx) -> Result<(ds_types::UserSetting, AiClient), CliError> {
@@ -1007,8 +1410,16 @@ fn apply_prepended_summary(
     ctx: &CliCtx,
     note: &mut Note,
     summary: &AiTitleSummary,
+    task_ctx: &AiTaskContext,
 ) -> Result<(), CliError> {
-    let mut md = format!("> **TL;DR**: {}", summary.summary.trim());
+    let heading_locale = task_ctx
+        .output_language
+        .as_ref()
+        .and_then(AiLanguageSpec::locale)
+        .or(task_ctx.app_locale)
+        .unwrap_or_default();
+    let heading = localized_summary_heading(heading_locale);
+    let mut md = format!("> **{heading}**: {}", summary.summary.trim());
     if !summary.key_points.is_empty() {
         md.push_str("\n>");
         for point in &summary.key_points {
@@ -1118,6 +1529,59 @@ fn persist_extracted_todos(
     Ok(created)
 }
 
+fn reject_if_truncated(rewrite: &ds_ai::AiRewriteResult) -> Result<(), CliError> {
+    if !rewrite.is_truncated() {
+        return Ok(());
+    }
+    let reason = if rewrite.input_truncated && rewrite.finish_reason.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("length") || r.eq_ignore_ascii_case("max_tokens")) {
+        format!(
+            "input exceeded 32,000 characters and output hit model token limit ({})",
+            rewrite.finish_reason.as_deref().unwrap_or("length")
+        )
+    } else if rewrite.input_truncated {
+        "input exceeded 32,000 characters and was truncated before sending".to_owned()
+    } else {
+        format!(
+            "model output hit length limit ({})",
+            rewrite.finish_reason.as_deref().unwrap_or("length")
+        )
+    };
+    Err(CliError {
+        code: "AI_OUTPUT_TRUNCATED",
+        message: format!("refusing to write truncated AI output: {reason}"),
+        exit_code: 1,
+    })
+}
+
+fn clone_attachments_for_cli_copy(
+    ctx: &CliCtx,
+    source: &BTreeMap<String, Attachment>,
+    new_note_id: &ObjectId,
+) -> Result<BTreeMap<String, Attachment>, CliError> {
+    let mut cloned = BTreeMap::new();
+    for (key, att) in source {
+        let old_file_id = att.file_id.clone();
+        let new_file_id = ObjectId::mint_local(LocalPrefix::File);
+        let mut next = att.clone();
+        next.file_id = new_file_id.clone();
+        next.remote_file_id = None;
+        next.parent_id = new_note_id.clone();
+        if next.ref_id.is_none() {
+            next.ref_id = Some(old_file_id.as_str().to_owned());
+        }
+        if let Ok(bytes) = ctx.blobs.get_attachment(&old_file_id) {
+            next.path = ctx.blobs.put_attachment(&new_file_id, &bytes)?;
+        }
+        let next_key = if key == old_file_id.as_str() {
+            new_file_id.as_str().to_owned()
+        } else {
+            key.clone()
+        };
+        cloned.insert(next_key, next);
+    }
+    Ok(cloned)
+}
+
 fn parse_prompt_scope(raw: &str) -> Result<AiPromptScope, CliError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "selection" => Ok(AiPromptScope::Selection),
@@ -1164,5 +1628,71 @@ fn map_ai_err(err: AiError) -> CliError {
         AiError::Http { .. }
         | AiError::ProviderResponse(_)
         | AiError::ParseStructuredOutput(_) => CliError::runtime(err.to_string()),
+    }
+}
+
+fn markdown_to_checked_html(markdown: &str, ciphertext_err: &str) -> Result<String, CliError> {
+    let html = markdown_to_note_html(markdown);
+    if is_salted_ciphertext(&html) {
+        return Err(CliError::encrypted(ciphertext_err));
+    }
+    Ok(html)
+}
+
+fn apply_markdown_body_to_note(
+    ctx: &CliCtx,
+    note: &mut Note,
+    markdown: &str,
+    ciphertext_err: &str,
+) -> Result<(), CliError> {
+    let html = markdown_to_checked_html(markdown, ciphertext_err)?;
+    let expected_ver = (!note.ver.is_empty()).then(|| note.ver.clone());
+    note.content = html;
+    note.brief = extract_note_brief(&note.content, false);
+    note.empty = false;
+    note.mtime = chrono::Utc::now().timestamp();
+    ctx.save_note_respecting_sync(note, expected_ver.as_deref())
+}
+
+fn build_new_cli_note(
+    ctx: &CliCtx,
+    object_id: ObjectId,
+    parent_id: ObjectId,
+    title: String,
+    html: String,
+    tags: Vec<String>,
+    attachments: BTreeMap<String, Attachment>,
+) -> Note {
+    let now = chrono::Utc::now().timestamp();
+    Note {
+        object_id,
+        remote_object_id: None,
+        parent_id,
+        title,
+        brief: extract_note_brief(&html, false),
+        content: html,
+        thumb: None,
+        thumb_path: None,
+        thumb_url: None,
+        source_url: None,
+        latitude: None,
+        longitude: None,
+        location: None,
+        owner: ctx.owner_info(),
+        commit_msg: None,
+        acl: None,
+        perm: PermissionLevel::Rw,
+        ver: "1".to_owned(),
+        mtime: now,
+        ctime: now,
+        recycle: false,
+        encrypt: false,
+        token: None,
+        individual_joined: false,
+        individual_shared: false,
+        archive: false,
+        empty: false,
+        tags,
+        attachments,
     }
 }

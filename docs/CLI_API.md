@@ -24,7 +24,7 @@ Encrypted notes are strictly forbidden in this CLI.
 | Import / Export | `export note` (md/html), `export nsx`, `import nsx` | `ds-core::export`, `ds-core::nsx` |
 | Sync | `sync status`, `sync run` | `ds-sync::SyncEngine`, `ds-storage::CredentialVault` |
 | MCP Server | `mcp` (stdio JSON-RPC 2.0, 22 Note Station tools) | `ds-cli::mcp`, `ds-storage`, `ds-core`, `ds-sync` |
-| AI Workflows | `ai config`, `prompt`, `title`, `summarize`, `tag`, `todos`, `synthesize`, `smart-query`, `batch`, `run` | `ds-ai`, `ds-storage`, `ds-core`, `ds-types` |
+| AI Workflows | `ai config`, `prompt`, `title`, `summarize`, `tag`, `todos`, `translate`, `synthesize`, `smart-query`, `batch`, `run` | `ds-ai`, `ds-storage`, `ds-core`, `ds-types` |
 
 ### Excluded from `ds-note-cli`
 
@@ -198,18 +198,22 @@ Body flags (mutually exclusive; `--md -`, `--html -`, `--text -`, `--md-file -`,
 
 API keys are stored exclusively in `CredentialVault` (never serialized into `UserSetting` JSON) and redacted from `ai config show` and error output. Encrypted notes are strictly rejected (`ENCRYPTED_NOTE_FORBIDDEN`, exit `3`) across all single-note commands and skipped (`skipped_encrypted`) during `ai batch`.
 
-- `ds-note-cli ai config show` — Display AI settings, active profile, `local_only` mode, and redacted credential status.
+- `ds-note-cli ai config show` — Display AI settings, active profile, `local_only` mode, `output_language` policy, excluded notebooks/tags, and redacted credential status.
 - `ds-note-cli ai config set-provider --id <id> --kind <openai|anthropic|gemini|ollama> --base-url <url> --model <model> [--name <name>] [--api-key <key> | --api-key-env <VAR>] [--temperature <f32>] [--max-tokens <u32>] [--timeout-secs <u64>] [--activate]`
 - `ds-note-cli ai config set-local-only <true|false>` — Enforce loopback-only AI endpoints when `true`.
+- `ds-note-cli ai config set-output-language <match|follow|code>` — Set AI output language policy (`match`/`auto` to match source text, `follow`/`ui` to follow app locale, or any BCP-47 code / language name across all 21 UI locales and custom languages).
+- `ds-note-cli ai config exclude-notebook <id-or-title>` / `unexclude-notebook <id-or-title>` — Exclude or restore a notebook from AI requests.
+- `ds-note-cli ai config exclude-tag <tag>` / `unexclude-tag <tag>` — Exclude or restore a tag (Unicode case-insensitive) from AI requests.
 - `ds-note-cli ai config test [--profile <id>]` — Verify provider connectivity and credentials.
-- `ds-note-cli ai prompt list [--scope <selection|note|multi_note|any>]`
+- `ds-note-cli ai prompt list [--scope <selection|note|multi_note|any>] [--locale <code>]` — List built-in (localized for `--locale` or configured settings locale) and custom prompt templates.
 - `ds-note-cli ai prompt add <id> --template <text> [--name <name>] [--system <text>] [--description <text>] [--scope <selection|note|multi_note|any>]`
 - `ds-note-cli ai prompt delete <id>`
-- `ds-note-cli ai title <note-id> [--apply]` — Generate a suggested title and optionally apply it.
-- `ds-note-cli ai summarize <note-id> [--prepend]` — Generate a TL;DR summary + key points and optionally prepend them to the note.
-- `ds-note-cli ai tag <note-id> [--apply] [--move-notebook]` — Suggest existing/new tags and an optional destination notebook; apply tags and optional move when `--apply` is passed.
-- `ds-note-cli ai todos <note-id> [--apply]` — Extract actionable to-dos and create note-linked `Todo` items when `--apply` is passed.
-- `ds-note-cli ai synthesize --note <id> [--note <id>...] [--notebook <nb>] [--prompt <id-or-text>] [--title <t>] [--apply]` — Synthesize multiple unencrypted notes into a new Markdown note when `--apply` is passed.
-- `ds-note-cli ai smart-query <natural-language> [--title <t>] [--save]` — Translate a natural-language query into a validated `SearchQuery`, preview matching unencrypted notes, and save as a `SmartNotebook` when `--save` is passed.
-- `ds-note-cli ai batch --action <title|summarize|tag|todos> [--notebook <nb>] [--tag <tag>] [--include-subtags] [--limit <n>] [--apply]` — Batch process unencrypted notes with per-note results and `skipped_encrypted` reporting.
-- `ds-note-cli ai run <note-id> --prompt <id-or-text> [--apply]` — Execute a built-in/custom prompt template or ad-hoc instruction on a note, returning a structured line diff and unified diff preview.
+- `ds-note-cli ai title <note-id> [--lang <lang>] [--apply]` — Generate a suggested title (optionally overriding target language) and optionally apply it.
+- `ds-note-cli ai summarize <note-id> [--lang <lang>] [--prepend]` — Generate a TL;DR summary + key points and optionally prepend a localized summary callout to the note.
+- `ds-note-cli ai tag <note-id> [--lang <lang>] [--apply] [--move-notebook]` — Suggest existing/new tags and an optional destination notebook; apply tags and optional move when `--apply` is passed.
+- `ds-note-cli ai todos <note-id> [--lang <lang>] [--apply]` — Extract actionable to-dos (grounded to local calendar date/timezone) and create note-linked `Todo` items when `--apply` is passed.
+- `ds-note-cli ai translate <note-id> --to <lang> [--bilingual] [--plain] [--glossary <text>] [--apply | --create-note]` — Translate an unencrypted note into any of the 21 UI locales or arbitrary language with optional bilingual output, glossary constraints, Markdown preservation (unless `--plain`), diff preview, in-place `--apply`, or `--create-note`.
+- `ds-note-cli ai synthesize --note <id> [--note <id>...] [--notebook <nb>] [--prompt <id-or-text>] [--title <t>] [--lang <lang>] [--apply]` — Synthesize multiple unencrypted notes into a new Markdown note when `--apply` is passed.
+- `ds-note-cli ai smart-query <natural-language> [--title <t>] [--lang <lang>] [--save]` — Translate a multilingual natural-language query (anchored to local date/timezone) into a validated `SearchQuery`, preview matching unencrypted notes, and save as a `SmartNotebook` when `--save` is passed.
+- `ds-note-cli ai batch --action <title|summarize|tag|todos|rewrite> [--notebook <nb>] [--tag <tag>] [--include-subtags] [--limit <n>] [--lang <lang>] [--prompt <id-or-text>] [--create-note] [--apply]` — Batch process unencrypted notes with per-note results and `skipped_encrypted` / `skipped_excluded` reporting. For `rewrite`, `--prompt` defaults to `rewrite_polish` and automatically resolves built-in or custom templates, and `--create-note` saves rewritten copies instead of overwriting originals.
+- `ds-note-cli ai run <note-id> --prompt <id-or-text> [--lang <lang>] [--apply]` — Execute a built-in/custom prompt template (supporting `{{language}}` / `{{target_language}}`) or ad-hoc instruction on a note, returning a structured line diff, unified diff preview, and truncation metadata.

@@ -1,6 +1,7 @@
 //! Middle Note List pane: Virtualized `uniform_list` Snippet view & Card view,
 //! `Shift+Click` range select, sort dropdown with outside-click dismiss, and resize handle.
 
+use crate::ai_i18n::{AiText, ai_t, ai_t_selected_notes_count};
 use crate::i18n_ui::{UiLocaleExt, tr};
 use crate::note_list_cache::{CARD_GRID_ROW_HEIGHT, CardGridRow};
 #[cfg(test)]
@@ -14,12 +15,13 @@ use crate::views::note_list_parts::{
 };
 use crate::views::widgets::{
     ArgCb, ArgRefCb, ClickCb, RcArgRefCb, TwoArgCb, menu_trigger_button, svg_icon,
-    tabular_numerals,
+    tabular_numerals, tool_button,
 };
 use ds_types::id::ObjectId;
 use ds_types::models::{NoteSortBy, SortDirection};
 #[cfg(test)]
 use ds_types::models::NoteSummary;
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
     IntoElement, ListAlignment, ListOffset, ListSizingBehavior, ListState, MouseButton,
@@ -35,6 +37,7 @@ pub struct NoteListUiState {
     pub focus_handle: FocusHandle,
     pub view_menu_open: bool,
     pub sort_menu_open: bool,
+    pub selection_mode: bool,
     pub anchor_note_id: Option<ObjectId>,
     pub snippet_scroll: UniformListScrollHandle,
     pub title_scroll: UniformListScrollHandle,
@@ -55,6 +58,7 @@ impl NoteListUiState {
             focus_handle: cx.focus_handle(),
             view_menu_open: false,
             sort_menu_open: false,
+            selection_mode: false,
             anchor_note_id: None,
             snippet_scroll: UniformListScrollHandle::new(),
             title_scroll: UniformListScrollHandle::new(),
@@ -115,12 +119,17 @@ pub struct NoteListCallbacks<T: 'static> {
     pub on_toggle_subtags: ClickCb<T>,
     pub on_empty_trash: ClickCb<T>,
     pub on_apply_adv_search: VoidCb<T>,
+    pub on_clear_adv_search: VoidCb<T>,
     pub on_select_adv_notebook: ArgCb<T, Option<ObjectId>>,
     pub on_toggle_intersect_tags: ClickCb<T>,
     pub on_toggle_adv_archive: ClickCb<T>,
     pub on_save_smart: ClickCb<T>,
     pub on_move_selected_notes: ClickCb<T>,
     pub on_ai_synthesize: ClickCb<T>,
+    pub on_toggle_selection_mode: ClickCb<T>,
+    pub on_select_all_visible: ClickCb<T>,
+    pub on_ai_batch_list: ClickCb<T>,
+    pub on_ai_batch_selected: ClickCb<T>,
     pub on_clear_selection: ClickCb<T>,
     pub on_start_resize: MouseDownCb<T>,
 }
@@ -136,12 +145,15 @@ pub fn render_note_list<T: 'static>(
     cb: NoteListCallbacks<T>,
 ) -> AnyElement {
     let locale = state.locale;
+    let in_trash = state.nav == SidebarNav::RecycleBin;
     let is_title_mode = state.list_mode == NoteListMode::Title;
     let active_mode_icon = match state.list_mode {
         NoteListMode::Snippet => "icons/list.svg",
         NoteListMode::Title => "icons/list-compact.svg",
         NoteListMode::Card => "icons/grid.svg",
     };
+    let on_toggle_sel_rc = std::rc::Rc::new(cb.on_toggle_selection_mode);
+    let on_toggle_sel_top = on_toggle_sel_rc.clone();
     let toolbar = div()
         .h(px(60.0))
         .pl(px(if is_title_mode { 12.0 } else { 20.0 }))
@@ -170,6 +182,34 @@ pub fn render_note_list<T: 'static>(
                         .child(state.note_summaries.len().to_string()),
                 ),
         )
+        .when(!in_trash, |el| {
+            el.child(
+                tool_button(
+                    "note-list-multiselect-btn",
+                    ai_t(locale, AiText::MultiSelectToggleTooltip),
+                    ui.selection_mode,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, ev, w, cx| on_toggle_sel_top(this, ev, w, cx)))
+                .child(svg_icon(
+                    "icons/check-square.svg",
+                    16.0,
+                    if ui.selection_mode { theme.primary } else { theme.text_secondary },
+                )),
+            )
+        })
+        .when(!in_trash && !state.note_summaries.is_empty(), |el| {
+            el.child(
+                tool_button(
+                    "note-list-ai-batch-btn",
+                    ai_t(locale, AiText::BatchListTooltip),
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(cb.on_ai_batch_list))
+                .child(svg_icon("icons/sparkles.svg", 16.0, theme.primary)),
+            )
+        })
         .child(
             menu_trigger_button("note-list-mode-btn", tr(locale, "view_mode"), ui.view_menu_open, theme)
                 .on_click(cx.listener(cb.on_toggle_view_menu))
@@ -201,16 +241,94 @@ pub fn render_note_list<T: 'static>(
         .flex_none()
         .child(toolbar);
 
-    if state.selected_note_ids.len() > 1 && state.nav != SidebarNav::RecycleBin {
+    let selection_active = ui.selection_mode && !in_trash;
+    if !in_trash && (ui.selection_mode || state.selected_note_ids.len() > 1) {
         let count = state.selected_note_ids.len();
-        let selected_label = if locale.is_cjk_zh() {
-            format!("已选 {count} 篇")
-        } else {
-            format!("{count} selected")
-        };
+        let selected_label = ai_t_selected_notes_count(locale, count);
         let mut hover_move = theme.primary_soft;
         hover_move.a = (hover_move.a * 1.6).min(0.32);
         let hover_clear = theme.control_hover_bg;
+        let has_selection = count > 0;
+        let batch_btn = |id: &'static str| {
+            div()
+                .id(id)
+                .px_2()
+                .py_1()
+                .rounded(px(6.0))
+                .text_size(px(12.0))
+                .cursor_pointer()
+        };
+        let mut bar_actions = div().flex().items_center().flex_wrap().gap_1p5();
+        bar_actions = bar_actions.child(
+            batch_btn("batch-select-all-btn")
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.control_bg)
+                .text_color(theme.text_secondary)
+                .hover(move |s| s.bg(hover_clear))
+                .on_click(cx.listener(cb.on_select_all_visible))
+                .child(ai_t(locale, AiText::SelectAllVisible)),
+        );
+        if has_selection {
+            bar_actions = bar_actions.child(
+                batch_btn("batch-ai-process-btn")
+                    .bg(theme.primary)
+                    .text_color(theme.primary_fg)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .on_click(cx.listener(cb.on_ai_batch_selected))
+                    .child(svg_icon("icons/layers.svg", 12.0, theme.primary_fg))
+                    .child(ai_t(locale, AiText::BatchAiBtn)),
+            );
+            if count > 1 {
+                bar_actions = bar_actions.child(
+                    batch_btn("batch-ai-synth-btn")
+                        .border_1()
+                        .border_color(theme.primary_border)
+                        .text_color(theme.primary)
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .hover(move |s| s.bg(hover_move))
+                        .on_click(cx.listener(cb.on_ai_synthesize))
+                        .child(svg_icon("icons/sparkles.svg", 12.0, theme.primary))
+                        .child(locale.pick("AI Synthesize", "AI 汇总")),
+                );
+            }
+            bar_actions = bar_actions
+                .child(
+                    batch_btn("batch-move-notes-btn")
+                        .bg(theme.primary_soft)
+                        .border_1()
+                        .border_color(theme.primary_border)
+                        .text_color(theme.primary)
+                        .font_weight(FontWeight::MEDIUM)
+                        .hover(move |s| s.bg(hover_move))
+                        .on_click(cx.listener(cb.on_move_selected_notes))
+                        .child(locale.pick("Move to...", "移动")),
+                )
+                .child(
+                    batch_btn("batch-clear-selection-btn")
+                        .text_color(theme.muted)
+                        .hover(move |s| s.bg(hover_clear))
+                        .on_click(cx.listener(cb.on_clear_selection))
+                        .child(ai_t(locale, AiText::DeselectAllShort)),
+                );
+        }
+        if selection_active {
+            let toggle_done = on_toggle_sel_rc.clone();
+            bar_actions = bar_actions.child(
+                batch_btn("batch-done-selection-btn")
+                    .text_color(theme.text)
+                    .font_weight(FontWeight::MEDIUM)
+                    .hover(move |s| s.bg(hover_clear))
+                    .on_click(cx.listener(move |this, ev, w, cx| toggle_done(this, ev, w, cx)))
+                    .child(ai_t(locale, AiText::DoneSelection)),
+            );
+        }
         container = container.child(
             div()
                 .id("note-list-batch-bar")
@@ -232,62 +350,7 @@ pub fn render_note_list<T: 'static>(
                         .text_color(theme.text_secondary)
                         .child(selected_label),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .id("batch-ai-synth-btn")
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.0))
-                                .border_1()
-                                .border_color(theme.primary_border)
-                                .text_color(theme.primary)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .hover(move |s| s.bg(hover_move))
-                                .on_click(cx.listener(cb.on_ai_synthesize))
-                                .child(svg_icon("icons/sparkles.svg", 12.0, theme.primary))
-                                .child(locale.pick("AI Synthesize", "AI 汇总")),
-                        )
-                        .child(
-                            div()
-                                .id("batch-move-notes-btn")
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.0))
-                                .bg(theme.primary_soft)
-                                .border_1()
-                                .border_color(theme.primary_border)
-                                .text_color(theme.primary)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_move))
-                                .on_click(cx.listener(cb.on_move_selected_notes))
-                                .child(locale.pick("Move to...", "移动")),
-                        )
-                        .child(
-                            div()
-                                .id("batch-clear-selection-btn")
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.0))
-                                .text_color(theme.muted)
-                                .text_size(px(12.0))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_clear))
-                                .on_click(cx.listener(cb.on_clear_selection))
-                                .child(locale.pick("Clear", "取消")),
-                        ),
-                ),
+                .child(bar_actions),
         );
     }
 
@@ -329,6 +392,7 @@ pub fn render_note_list<T: 'static>(
             theme,
             cx,
             cb.on_apply_adv_search,
+            cb.on_clear_adv_search,
             move |this, nb, cx| sel_nb(this, nb, cx),
             cb.on_toggle_intersect_tags,
             cb.on_toggle_adv_archive,
@@ -417,6 +481,7 @@ pub fn render_note_list<T: 'static>(
                             note_idx,
                             item,
                             is_selected,
+                            selection_active,
                             &selected_ids,
                             locale,
                             &theme_c,
@@ -465,6 +530,7 @@ pub fn render_note_list<T: 'static>(
                     row_idx,
                     item,
                     is_selected,
+                    selection_active,
                     &selected_ids,
                     locale,
                     &theme_c,
@@ -508,6 +574,7 @@ pub fn render_note_list<T: 'static>(
                     row_idx,
                     item,
                     is_selected,
+                    selection_active,
                     &selected_ids,
                     locale,
                     &theme_c,
@@ -588,7 +655,7 @@ pub fn render_note_list<T: 'static>(
         .into_any_element()
 }
 
-fn nav_heading(state: &AppState) -> String {
+pub(crate) fn nav_heading(state: &AppState) -> String {
     match &state.nav {
         SidebarNav::Favorites => tr(state.locale, "favorites").to_owned(),
         SidebarNav::AllNotes => tr(state.locale, "all_notes").to_owned(),

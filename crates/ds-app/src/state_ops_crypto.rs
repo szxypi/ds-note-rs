@@ -27,6 +27,9 @@ impl AppState {
             next.file_id = new_file_id.clone();
             next.remote_file_id = None;
             next.parent_id = new_note_id.clone();
+            if next.ref_id.is_none() {
+                next.ref_id = Some(old_file_id.as_str().to_owned());
+            }
             if let Ok(bytes) = self.blob_store.get_attachment(&old_file_id)
                 && let Ok(path) = self.blob_store.put_attachment(&new_file_id, &bytes)
             {

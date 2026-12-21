@@ -90,10 +90,16 @@ fn compile_windows_resources(out_dir: &Path, ico_path: &Path) {
     let rc_path = out_dir.join("ds_note_rs_setup.rc");
     let res_path = out_dir.join("ds_note_rs_setup.res");
 
-    let manifest_content = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.0".to_owned());
+    let ver_major = env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".to_owned());
+    let ver_minor = env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "2".to_owned());
+    let ver_patch = env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".to_owned());
+
+    let manifest_content = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.1.0.0" processorArchitecture="amd64" name="ds-note-rs-setup" type="win32"/>
-  <description>DS Note RS Installer 0.1.0</description>
+  <assemblyIdentity version="{ver}.0" processorArchitecture="amd64" name="ds-note-rs-setup" type="win32"/>
+  <description>DS Note RS Installer {ver}</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -103,10 +109,10 @@ fn compile_windows_resources(out_dir: &Path, ico_path: &Path) {
   </trustInfo>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
-      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>
-      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/>
-      <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
+      <supportedOS Id="{{1f676c76-80e1-4239-95bb-83d0f6d0da78}}"/>
+      <supportedOS Id="{{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}}"/>
+      <supportedOS Id="{{35138b9a-5d96-4fbd-8e2d-a2440225f93a}}"/>
     </application>
   </compatibility>
   <dependency>
@@ -121,7 +127,9 @@ fn compile_windows_resources(out_dir: &Path, ico_path: &Path) {
     </windowsSettings>
   </application>
 </assembly>
-"#;
+"#,
+        ver = pkg_ver
+    );
     fs::write(&manifest_path, manifest_content).expect("write ds_note_rs_setup.manifest");
 
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "\\\\");
@@ -131,8 +139,8 @@ fn compile_windows_resources(out_dir: &Path, ico_path: &Path) {
 1 24 "{manifest}"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION {maj},{min},{pat},0
+PRODUCTVERSION {maj},{min},{pat},0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -144,12 +152,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "ds-note-rs"
-            VALUE "FileDescription", "DS Note RS Installer 0.1.0"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileDescription", "DS Note RS Installer {ver}"
+            VALUE "FileVersion", "{ver}.0"
             VALUE "InternalName", "ds-note-rs-setup"
             VALUE "OriginalFilename", "ds-note-rs-setup.exe"
-            VALUE "ProductName", "DS Note RS Installer 0.1.0"
-            VALUE "ProductVersion", "0.1.0.0"
+            VALUE "ProductName", "DS Note RS Installer {ver}"
+            VALUE "ProductVersion", "{ver}.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -159,7 +167,11 @@ BEGIN
 END
 "#,
         ico = ico_escaped,
-        manifest = manifest_escaped
+        manifest = manifest_escaped,
+        maj = ver_major,
+        min = ver_minor,
+        pat = ver_patch,
+        ver = pkg_ver
     );
 
     fs::write(&rc_path, rc_content).expect("write ds_note_rs_setup.rc");

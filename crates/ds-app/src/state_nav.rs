@@ -118,6 +118,9 @@ impl AppState {
         self.settings.sort_dir = self.sort_dir;
         self.settings.collapsed_stacks = self.collapsed_stacks.iter().cloned().collect();
         self.settings.collapsed_stacks.sort();
+        self.settings.tags_section_collapsed = self.tags_section_collapsed;
+        self.settings.collapsed_tags = self.collapsed_tags.iter().cloned().collect();
+        self.settings.collapsed_tags.sort();
         self.settings.notebook_order = self.notebook_order.clone();
         self.settings.stack_order = self.stack_order.clone();
         let _ = self.note_store.save_settings(&self.settings);
@@ -339,6 +342,20 @@ impl AppState {
         self.mark_sidebar_view_dirty();
     }
 
+    /// Toggles collapse state for the sidebar Tags section and bumps the Level 2 view revision.
+    pub fn toggle_tags_section_collapsed(&mut self) {
+        self.tags_section_collapsed = !self.tags_section_collapsed;
+        self.mark_sidebar_view_dirty();
+    }
+
+    /// Toggles collapse state for nested tag prefix `tag_path` and bumps the Level 2 view revision.
+    pub fn toggle_tag_collapsed(&mut self, tag_path: String) {
+        if !self.collapsed_tags.remove(&tag_path) {
+            self.collapsed_tags.insert(tag_path);
+        }
+        self.mark_sidebar_view_dirty();
+    }
+
     /// Returns the cached virtualized sidebar rows, incrementally updating Level 1/2 as needed.
     pub fn ensure_sidebar_tree(&mut self) -> Arc<Vec<SidebarRow>> {
         let current_user = self
@@ -360,6 +377,8 @@ impl AppState {
             total_active_notes: self.total_active_notes,
             trash_notes: self.trash_notes,
             collapsed_stacks: &self.collapsed_stacks,
+            tags_section_collapsed: self.tags_section_collapsed,
+            collapsed_tags: &self.collapsed_tags,
             notebook_order: &self.notebook_order,
             stack_order: &self.stack_order,
         })
@@ -401,7 +420,31 @@ impl AppState {
             }
         }
         self.mark_sidebar_data_dirty();
+        self.bump_ai_bg_revision();
         self.refresh_note_list();
+    }
+
+    /// Returns `true` when any field of [`SearchQuery`] actively filters the note list.
+    #[must_use]
+    pub fn has_active_list_filters(&self) -> bool {
+        let q = &self.search_query;
+        !q.keyword.trim().is_empty()
+            || !q.title.as_deref().unwrap_or("").trim().is_empty()
+            || !q.tags.is_empty()
+            || q.notebook_id.is_some()
+            || !q.notebook_ids.is_empty()
+            || q.stack.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || q.date_from.is_some()
+            || q.date_to.is_some()
+            || q.mtime_from.is_some()
+            || q.mtime_to.is_some()
+            || q.ctime_from.is_some()
+            || q.ctime_to.is_some()
+            || q.archive_filter.is_some()
+            || q.include_archive
+            || q.encrypt.is_some()
+            || q.owner.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || q.recycle.is_some()
     }
 
     /// Recomputes `note_summaries` based on the active [`SidebarNav`] and [`SearchQuery`].
@@ -415,17 +458,7 @@ impl AppState {
     }
 
     fn refresh_note_list_inner(&mut self, update_sync_count: bool) {
-        let kw = self.search_query.keyword.trim();
-        let title_kw = self.search_query.title.as_deref().unwrap_or("").trim();
-        let has_adv_filters = !kw.is_empty()
-            || !title_kw.is_empty()
-            || !self.search_query.tags.is_empty()
-            || self.search_query.notebook_id.is_some()
-            || !self.search_query.notebook_ids.is_empty()
-            || self.search_query.mtime_from.is_some()
-            || self.search_query.mtime_to.is_some()
-            || self.search_query.ctime_from.is_some()
-            || self.search_query.ctime_to.is_some();
+        let has_adv_filters = self.has_active_list_filters();
 
         let (mut list, already_sorted) = if matches!(self.nav, SidebarNav::SmartNotebook(_)) {
             let mut smart_list = Vec::new();

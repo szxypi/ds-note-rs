@@ -104,13 +104,14 @@ const VALUE_FLAGS: &[&str] = &[
     "priority", "note", "due", "star", "comment", "add-subtask", "toggle-subtask",
     "remove-subtask", "max-push", "id", "kind", "base-url", "model", "name", "api-key",
     "api-key-env", "temperature", "max-tokens", "timeout-secs", "profile", "template", "system",
-    "description", "scope", "prompt", "action",
+    "description", "scope", "prompt", "action", "lang", "glossary", "locale",
 ];
 
 const BOOL_FLAGS: &[&str] = &[
     "local-only", "compact", "help", "version", "include-archived", "include-subtags", "trash",
     "all-tags", "raw", "clear-tags", "clear-stack", "preset", "permanent", "inline", "starred",
     "star", "include-todos", "force", "activate", "apply", "prepend", "move-notebook", "save",
+    "bilingual", "plain", "create-note",
 ];
 
 impl Args {
@@ -457,11 +458,10 @@ impl CliCtx {
     }
 
     pub fn save_note_respecting_sync(&self, note: &Note, expected_ver: Option<&str>) -> Result<(), CliError> {
-        use ds_types::NoteStore as _;
         if self.enqueue_sync {
             self.store.save_note_revision(note, expected_ver)?;
         } else {
-            self.store.save_note(note, false)?;
+            self.store.save_note_with_local_snapshot(note)?;
         }
         Ok(())
     }
@@ -676,7 +676,7 @@ COMMANDS:
   import       nsx
   sync         status|run
   mcp          Start stdio JSON-RPC 2.0 MCP server
-  ai           config|prompt|title|summarize|tag|todos|synthesize|smart-query|batch|run
+  ai           config|prompt|title|summarize|tag|todos|translate|synthesize|smart-query|batch|run
 "
 }
 
@@ -789,16 +789,17 @@ fn cli_schema() -> Value {
             "mcp": "mcp",
             "ai": {
                 "subcommands": {
-                    "config": "ai config show | set-provider --id <id> --kind <openai|anthropic|gemini|ollama> --base-url <url> --model <model> [--name <name>] [--api-key <key> | --api-key-env <VAR>] [--temperature <f32>] [--max-tokens <u32>] [--timeout-secs <u64>] [--activate] | set-local-only <true|false> | test [--profile <id>]",
-                    "prompt": "ai prompt list [--scope <selection|note|multi_note|any>] | add <id> --template <text> [--name <name>] [--system <text>] [--description <text>] [--scope <scope>] | delete <id>",
-                    "title": "ai title <note-id> [--apply]",
-                    "summarize": "ai summarize <note-id> [--prepend]",
-                    "tag": "ai tag <note-id> [--apply] [--move-notebook]",
-                    "todos": "ai todos <note-id> [--apply]",
-                    "synthesize": "ai synthesize --note <id> [--note <id>...] [--notebook <nb>] [--prompt <id-or-text>] [--title <t>] [--apply]",
-                    "smart-query": "ai smart-query <natural-language> [--title <t>] [--save]",
-                    "batch": "ai batch --action <title|summarize|tag|todos> [--notebook <nb>] [--tag <tag>] [--include-subtags] [--limit <n>] [--apply]",
-                    "run": "ai run <note-id> --prompt <id-or-text> [--apply]"
+                    "config": "ai config show | set-provider --id <id> --kind <openai|anthropic|gemini|ollama> --base-url <url> --model <model> [--name <name>] [--api-key <key> | --api-key-env <VAR>] [--temperature <f32>] [--max-tokens <u32>] [--timeout-secs <u64>] [--activate] | set-local-only <true|false> | set-output-language <match|follow|code> | exclude-notebook <id-or-title> | unexclude-notebook <id-or-title> | exclude-tag <tag> | unexclude-tag <tag> | test [--profile <id>]",
+                    "prompt": "ai prompt list [--scope <selection|note|multi_note|any>] [--locale <code>] | add <id> --template <text> [--name <name>] [--system <text>] [--description <text>] [--scope <scope>] | delete <id>",
+                    "title": "ai title <note-id> [--lang <lang>] [--apply]",
+                    "summarize": "ai summarize <note-id> [--lang <lang>] [--prepend]",
+                    "tag": "ai tag <note-id> [--lang <lang>] [--apply] [--move-notebook]",
+                    "todos": "ai todos <note-id> [--lang <lang>] [--apply]",
+                    "translate": "ai translate <note-id> --to <lang> [--bilingual] [--plain] [--glossary <text>] [--apply | --create-note]",
+                    "synthesize": "ai synthesize --note <id> [--note <id>...] [--notebook <nb>] [--prompt <id-or-text>] [--title <t>] [--lang <lang>] [--apply]",
+                    "smart-query": "ai smart-query <natural-language> [--title <t>] [--lang <lang>] [--save]",
+                    "batch": "ai batch --action <title|summarize|tag|todos|rewrite> [--notebook <nb>] [--tag <tag>] [--include-subtags] [--limit <n>] [--lang <lang>] [--prompt <id-or-text>] [--create-note] [--apply]",
+                    "run": "ai run <note-id> --prompt <id-or-text> [--lang <lang>] [--apply]"
                 }
             }
         }

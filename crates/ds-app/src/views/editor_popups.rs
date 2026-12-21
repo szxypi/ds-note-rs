@@ -767,6 +767,23 @@ pub(super) fn render_floating_selection_toolbar<T: 'static>(
         .child(
             btn("fsel-copy", locale.pick("Copy plain text", "复制纯文本"), EditorToolbarAction::CopyPlainText)
                 .child(svg_icon("icons/copy.svg", 14.0, theme.text_secondary)),
+        )
+        .child(tool_divider(theme))
+        .child(
+            btn(
+                "fsel-ai",
+                crate::ai_i18n::ai_t(locale, crate::ai_i18n::AiText::FloatingAiTooltip),
+                EditorToolbarAction::Ai(crate::ai_state::AiAction::OpenRewrite),
+            )
+            .child(svg_icon("icons/sparkles.svg", 14.0, theme.primary)),
+        )
+        .child(
+            btn(
+                "fsel-translate",
+                crate::ai_i18n::ai_t(locale, crate::ai_i18n::AiText::MenuTranslate),
+                EditorToolbarAction::Ai(crate::ai_state::AiAction::OpenTranslate),
+            )
+            .child(svg_icon("icons/globe.svg", 14.0, theme.primary)),
         );
 
     div()

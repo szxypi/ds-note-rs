@@ -1,5 +1,6 @@
 //! Modular GPUI views for Synology Note Station (`ds-app`).
 
+pub mod ai_batch_modal;
 pub mod ai_diff_modal;
 pub mod ai_modals;
 pub mod ai_workflow_modals;
@@ -28,9 +29,11 @@ pub mod note_list_parts;
 pub mod note_popout;
 pub mod settings;
 pub mod settings_ai;
+pub mod settings_ai_bg;
 pub mod settings_tabs;
 pub mod shell;
 pub mod shell_ai;
+pub mod shell_ai_bg;
 pub mod shell_ai_flows;
 pub mod shell_dialogs;
 pub mod shell_editor;

@@ -485,6 +485,10 @@ impl AppState {
         if self.nav == SidebarNav::Tag(old_tag.to_owned()) {
             self.nav = SidebarNav::Tag(trimmed.to_owned());
         }
+        if self.collapsed_tags.remove(old_tag) {
+            self.collapsed_tags.insert(trimmed.to_owned());
+            self.persist_ui_geometry();
+        }
         self.refresh_all();
     }
 
@@ -525,6 +529,9 @@ impl AppState {
         );
         if self.nav == SidebarNav::Tag(tag_title.to_owned()) {
             self.nav = SidebarNav::AllNotes;
+        }
+        if self.collapsed_tags.remove(tag_title) {
+            self.persist_ui_geometry();
         }
         self.refresh_all();
     }
@@ -609,6 +616,20 @@ mod tests {
         s.set_editor_title("After Delete".to_owned());
         s.save_active_note().unwrap();
         assert!(db.get_note(&id).unwrap().tags.is_empty());
+    }
+
+    #[test]
+    fn rename_and_delete_tag_updates_collapsed_tags_and_persists() {
+        let (mut s, db) = test_state_sqlite();
+        s.collapsed_tags.insert("work".to_owned());
+        s.rename_tag("work", "office");
+        assert!(!s.collapsed_tags.contains("work"));
+        assert!(s.collapsed_tags.contains("office"));
+        assert_eq!(db.load_settings().unwrap().collapsed_tags, vec!["office"]);
+
+        s.delete_tag("office");
+        assert!(!s.collapsed_tags.contains("office"));
+        assert!(db.load_settings().unwrap().collapsed_tags.is_empty());
     }
 
     #[test]

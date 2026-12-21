@@ -1066,3 +1066,479 @@ async fn rejects_empty_filtered_or_reasoning_exhausted_responses_and_flags_trunc
     assert_eq!(vis.content, "Visible answer");
     assert!(!vis.truncated);
 }
+
+mod multilingual_tests {
+    use super::{make_note, spawn_mock_server};
+    use ds_ai::{
+        AiClient, AiError, AiLanguageSpec, AiSmartQueryCatalog, AiTaskContext, AiTranslateOptions,
+        PromptVariables, builtin_prompts_for_locale, extract_todos_with_context,
+        localized_summary_heading, natural_language_to_smart_query_with_context,
+        render_user_prompt, run_text_prompt_with_context, suggest_tags_and_notebook_with_context,
+        synthesize_notes_with_context, translate_note, translate_text,
+    };
+    use ds_core::i18n::Locale;
+    use ds_types::{
+        AiOutputLanguage, AiPromptScope, AiPromptTemplate, AiProviderKind, AiProviderProfile,
+        AiSettings, ConflictInfo, ObjectId,
+    };
+    use serde_json::Value;
+
+    #[test]
+    fn all_21_locales_have_localized_prompts_and_summary_headings() {
+        for loc in Locale::all() {
+            let prompts = builtin_prompts_for_locale(*loc);
+            assert_eq!(prompts.len(), 10);
+            for p in &prompts {
+                assert!(!p.name.trim().is_empty());
+                assert!(!p.description.trim().is_empty());
+            }
+            assert!(!localized_summary_heading(*loc).trim().is_empty());
+        }
+        let zh_cn = builtin_prompts_for_locale(Locale::ZhCn);
+        let zh_tw = builtin_prompts_for_locale(Locale::ZhTw);
+        assert_ne!(zh_cn[0].name, zh_tw[0].name);
+    }
+
+    #[test]
+    fn template_language_variable_does_not_suppress_body_fallback() {
+        let vars = PromptVariables {
+            content: "Original paragraph".to_owned(),
+            selection: "Original paragraph".to_owned(),
+            title: "Spec".to_owned(),
+            notes: String::new(),
+            language: "Japanese (ja)".to_owned(),
+        };
+        let rendered = render_user_prompt("Translate clearly into {{language}}:", &vars);
+        assert!(rendered.contains("Translate clearly into Japanese (ja):"));
+        assert!(rendered.contains("Original paragraph"));
+    }
+
+    #[tokio::test]
+    async fn multilingual_translation_context_unicode_matching_and_synthesis_budget() {
+        let server = spawn_mock_server(|req| {
+            let body: Value = serde_json::from_str(&req.body).expect("json body");
+            let messages = body["messages"].as_array().expect("messages array");
+            let sys = messages[0]["content"].as_str().unwrap_or("");
+            let usr = messages[1]["content"].as_str().unwrap_or("");
+
+            let content = if sys.contains("translator") && usr.contains("Target language: Traditional Chinese (zh-TW)") {
+                assert!(sys.contains("Terminology guidance: keep PostgreSQL verbatim"));
+                assert!(sys.contains("bilingual"));
+                "Source text.\n\n來源文字。".to_owned()
+            } else if sys.contains("translator") && usr.contains("Target language: Japanese (ja)") {
+                "これは日本語に翻訳されたノートです。".to_owned()
+            } else if sys.contains("personal knowledge organizer") {
+                assert!(sys.contains("German (de)"));
+                serde_json::json!({
+                    "existing_tags": ["étude/rust", "résumé"],
+                    "new_tags": ["architektur"],
+                    "suggested_notebook_id": "nb-jp",
+                    "suggested_notebook_title": "日本語ノート",
+                    "rationale": "Passt zur Architektur-Notiz."
+                })
+                .to_string()
+            } else if sys.contains("extract concrete action items") {
+                assert!(usr.contains("Reference local date: 2026-12-18 (timezone: +09:00)"));
+                serde_json::json!({
+                    "todos": [{
+                        "title": "ドキュメント翻訳を完了する",
+                        "priority": "high",
+                        "due_date": "2026/12/20",
+                        "subtasks": ["レビュー依頼"],
+                        "comment": "年内に公開"
+                    }]
+                })
+                .to_string()
+            } else if sys.contains("structured Note Station SearchQuery") {
+                assert!(usr.contains("Current local date: 2026-12-18 (timezone: +08:00)"));
+                assert!(sys.contains("Simplified Chinese (zh-CN)"));
+                serde_json::json!({
+                    "title": "日本語ノート検索",
+                    "explanation": "筛选日语笔记本中的 Étude 标签笔记",
+                    "query": {
+                        "keyword": "PostgreSQL",
+                        "notebook_id": "日本語ノート",
+                        "tags": ["ÉTUDE/RUST"],
+                        "stack": "ÄRBEIT",
+                        "date_field": "mtime",
+                        "date_from": "2026-12-10 00:00:00"
+                    }
+                })
+                .to_string()
+            } else if sys.contains("synthesize multiple personal notes") {
+                assert!(usr.contains("[... truncated "));
+                serde_json::json!({
+                    "title": "Synthesized Brief",
+                    "markdown": "## Combined\n\nBalanced context across notes.",
+                    "suggested_tags": ["Überblick", "überblick"]
+                })
+                .to_string()
+            } else if sys.contains("resolve note sync conflicts") {
+                assert!(sys.contains("French (fr)"));
+                serde_json::json!({
+                    "merged_title": "Fusion",
+                    "merged_markdown": "Local + Serveur",
+                    "summary": "Fusion sans perte."
+                })
+                .to_string()
+            } else {
+                assert!(sys.contains("Korean (ko)"));
+                "정리된 한국어 결과".to_owned()
+            };
+
+            let resp = serde_json::json!({
+                "id": "chatcmpl-ml",
+                "model": "mock-ml",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": content }
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18 }
+            })
+            .to_string();
+            (200, resp)
+        })
+        .await;
+
+        let mut profile = AiProviderProfile::default_for_kind(
+            "ml-test",
+            "Mock ML",
+            AiProviderKind::OpenAiCompatible,
+        );
+        profile.base_url = format!("{}/v1", server.base_url);
+        profile.model = "mock-ml".to_owned();
+        let client = AiClient::new(profile, Some("ml-key".to_owned()), true).expect("client");
+
+        // 1. Generalized translation + bilingual + glossary
+        let zh_tw = AiLanguageSpec::from_locale(Locale::ZhTw);
+        let translated = translate_text(
+            &client,
+            "Source text.",
+            &zh_tw,
+            Some("Doc"),
+            &AiTranslateOptions {
+                preserve_formatting: true,
+                bilingual: true,
+                glossary_hint: Some("keep PostgreSQL verbatim".to_owned()),
+                tone: Some("technical".to_owned()),
+            },
+        )
+        .await
+        .expect("bilingual translate");
+        assert!(translated.proposed.contains("來源文字"));
+
+        // 2. Unicode exclusion & tag/notebook lookup
+        let mut settings = AiSettings {
+            enabled: true,
+            output_language: AiOutputLanguage::specific("ja"),
+            ..AiSettings::default()
+        };
+        assert!(settings.add_excluded_tag("Étude"));
+        assert!(!settings.add_excluded_tag("étude")); // Unicode dedup!
+        let excluded_note = make_note("n-ex", "nb-1", "Secret", "<p>Body</p>", &["ÉTUDE/sub"]);
+        let err = translate_note(
+            &client,
+            &settings,
+            &excluded_note,
+            &AiLanguageSpec::from_locale(Locale::Ja),
+            &AiTranslateOptions::default(),
+        )
+        .await
+        .expect_err("Unicode excluded tag must block translation");
+        assert!(matches!(err, AiError::ExcludedByPrivacyPolicy(_)));
+
+        let allowed_note = make_note(
+            "n-ok",
+            "nb-jp",
+            "Engineering",
+            "<p>PostgreSQL migration checklist next week.</p>",
+            &["Résumé"],
+        );
+        let tr_note = translate_note(
+            &client,
+            &settings,
+            &allowed_note,
+            &AiLanguageSpec::from_locale(Locale::Ja),
+            &AiTranslateOptions::default(),
+        )
+        .await
+        .expect("note translate");
+        assert_eq!(tr_note.proposed, "これは日本語に翻訳されたノートです。");
+
+        // 3. Language directive override with FollowAppLocale -> German
+        settings.output_language = AiOutputLanguage::FollowAppLocale;
+        let de_ctx = AiTaskContext::from_settings(&settings, Some(Locale::De));
+        let tag_sug = suggest_tags_and_notebook_with_context(
+            &client,
+            &settings,
+            &allowed_note,
+            &["Étude/Rust".to_owned(), "Résumé".to_owned()],
+            &[(ObjectId::from("nb-jp"), "日本語ノート".to_owned())],
+            &de_ctx,
+        )
+        .await
+        .expect("tag suggestion");
+        assert_eq!(
+            tag_sug.existing_tags,
+            vec!["Étude/Rust".to_owned(), "Résumé".to_owned()]
+        );
+
+        // 4. Local timezone todos + YYYY/MM/DD date parsing
+        let jp_ctx = AiTaskContext::default()
+            .with_output_language(Some(AiLanguageSpec::from_locale(Locale::Ja)))
+            .with_clock("2026-12-18", 1_797_580_000, Some("+09:00".to_owned()));
+        let todos = extract_todos_with_context(&client, &settings, &allowed_note, &jp_ctx)
+            .await
+            .expect("extract todos with local clock");
+        assert_eq!(todos.len(), 1);
+        assert!(todos[0].due_date.is_some());
+
+        // 5. Smart query Unicode matching & YYYY-MM-DD HH:MM:SS date parsing
+        let catalog = AiSmartQueryCatalog {
+            notebooks: vec![(ObjectId::from("nb-jp"), "日本語ノート".to_owned())],
+            tags: vec!["Étude/Rust".to_owned()],
+            stacks: vec!["Ärbeit".to_owned()],
+        };
+        let zh_ctx = AiTaskContext::default()
+            .with_output_language(Some(AiLanguageSpec::from_locale(Locale::ZhCn)))
+            .with_clock("2026-12-18", 1_797_580_000, Some("+08:00".to_owned()));
+        let sq = natural_language_to_smart_query_with_context(
+            &client,
+            "找一下最近修改的 PostgreSQL 笔记",
+            &catalog,
+            &zh_ctx,
+        )
+        .await
+        .expect("smart query");
+        assert_eq!(sq.query.notebook_id, Some(ObjectId::from("nb-jp")));
+        assert_eq!(sq.query.tags, vec!["Étude/Rust".to_owned()]);
+        assert_eq!(sq.query.stack.as_deref(), Some("Ärbeit"));
+        assert!(sq.query.date_from.is_some());
+
+        // 6. Custom prompt with {{language}} variable and output_language override -> Korean
+        let custom = AiPromptTemplate {
+            id: "custom_summarize".to_owned(),
+            name: "Summary".to_owned(),
+            description: String::new(),
+            system_prompt: String::new(),
+            user_template: "Summarize in {{language}}: {{content}}".to_owned(),
+            scope: AiPromptScope::Any,
+            builtin: false,
+        };
+        let ko_ctx =
+            AiTaskContext::default().with_output_language(Some(AiLanguageSpec::from_locale(Locale::Ko)));
+        let custom_res =
+            run_text_prompt_with_context(&client, &custom, "Hello world", None, &ko_ctx)
+                .await
+                .expect("korean custom rewrite");
+        assert_eq!(custom_res.proposed, "정리된 한국어 결과");
+
+        // 7. Synthesis budget cap & Unicode tag dedup
+        let huge_body = format!("<p>{}</p>", "A".repeat(30_000));
+        let n1 = make_note("s1", "nb-jp", "Big 1", &huge_body, &[]);
+        let n2 = make_note("s2", "nb-jp", "Big 2", &huge_body, &[]);
+        let synth = synthesize_notes_with_context(&client, &settings, &[n1, n2], None, &zh_ctx)
+            .await
+            .expect("synthesized with budget");
+        assert_eq!(synth.suggested_tags, vec!["Überblick".to_owned()]);
+
+        // 8. Conflict merge with French summary context
+        let fr_ctx =
+            AiTaskContext::default().with_output_language(Some(AiLanguageSpec::from_locale(Locale::Fr)));
+        let conflict = ConflictInfo {
+            note_id: ObjectId::from("c1"),
+            local_title: "T".to_owned(),
+            local_content: "<p>Local</p>".to_owned(),
+            local_mtime: 100,
+            server_title: "T".to_owned(),
+            server_content: "<p>Serveur</p>".to_owned(),
+            server_mtime: 200,
+            server_ver: "2".to_owned(),
+        };
+        let merged = ds_ai::merge_conflict_with_context(&client, &conflict, &fr_ctx)
+            .await
+            .expect("conflict merge");
+        assert_eq!(merged.summary, "Fusion sans perte.");
+    }
+}
+
+#[tokio::test]
+async fn input_truncation_prompt_language_scoping_and_outer_fence_unwrapping() {
+    use ds_ai::{
+        AiLanguageSpec, AiTaskContext, AiTranslateOptions, build_translation_prompt,
+        generate_title_and_summary_with_context, rewrite_note_with_context,
+        rewrite_text_with_context, run_note_prompt_with_context, run_text_prompt_with_context,
+        translate_note,
+    };
+    use ds_core::i18n::Locale;
+
+    let server = spawn_mock_server(|req| {
+        let content = if req.body.contains("FENCE_4") {
+            "````markdown\n# Title\n\n```rust\nfn main() {}\n```\n````"
+        } else if req.body.contains("FENCE_3_MD") {
+            "```markdown\n# Title\n\n```rust\nlet x = 1;\n```\n```"
+        } else if req.body.contains("MULTI_MD_BLOCK") {
+            "```markdown\nBlock 1\n```\n\nmiddle\n\n```\nBlock 2\n```"
+        } else if req.body.contains("MULTI_BLOCK") {
+            "```rust\nlet a = 1;\n```\n\nmiddle\n\n```rust\nlet b = 2;\n```"
+        } else if req.body.contains("Return JSON") || req.body.contains("title") && req.body.contains("summary") {
+            r#"{"title":"T","summary":"S","key_points":[]}"#
+        } else {
+            "translated output"
+        };
+        (
+            200,
+            json!({
+                "id": "cmpl-reg",
+                "model": "mock-model",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": content },
+                    "finish_reason": "stop"
+                }]
+            })
+            .to_string(),
+        )
+    })
+    .await;
+
+    let profile = AiProviderProfile {
+        id: "reg".to_owned(),
+        name: "Reg".to_owned(),
+        kind: AiProviderKind::OpenAiCompatible,
+        base_url: server.base_url.clone(),
+        model: "mock-model".to_owned(),
+        temperature: None,
+        max_tokens: None,
+        timeout_secs: 30,
+    };
+    let settings = AiSettings {
+        enabled: true,
+        local_only: true,
+        active_profile_id: Some("reg".to_owned()),
+        profiles: vec![profile.clone()],
+        ..AiSettings::default()
+    };
+    let client = AiClient::new(profile, None, true).expect("client");
+
+    // 1. Input > 32,000 chars sets input_truncated = true and truncated = true on translate_note & run_note_prompt_with_context.
+    let huge_html = format!("<p>{}</p>", "X".repeat(33_500));
+    let huge_note = make_note("huge1", "nb1", "Huge", &huge_html, &[]);
+    let opts = AiTranslateOptions::default();
+    let tr_res = translate_note(
+        &client,
+        &settings,
+        &huge_note,
+        &AiLanguageSpec::from_locale(Locale::Ja),
+        &opts,
+    )
+    .await
+    .expect("translate huge note");
+    assert!(tr_res.input_truncated);
+    assert!(tr_res.truncated);
+    assert!(tr_res.is_truncated());
+
+    let polish = find_prompt(&settings, "rewrite_polish").expect("builtin polish");
+    let np_res = run_note_prompt_with_context(
+        &client,
+        &settings,
+        &huge_note,
+        &polish,
+        &AiTaskContext::default(),
+    )
+    .await
+    .expect("note prompt huge note");
+    assert!(np_res.input_truncated);
+    assert!(np_res.truncated);
+    assert!(np_res.is_truncated());
+
+    let rn_res = rewrite_note_with_context(
+        &client,
+        &settings,
+        &huge_note,
+        "Polish clarity",
+        &AiTaskContext::default(),
+    )
+    .await
+    .expect("rewrite note huge note");
+    assert!(rn_res.input_truncated);
+    assert!(rn_res.truncated);
+    assert!(rn_res.is_truncated());
+
+    let mut enc_note = make_note("enc_rn", "nb1", "Enc", "<p>secret</p>", &[]);
+    enc_note.encrypt = true;
+    assert!(matches!(
+        rewrite_note_with_context(&client, &settings, &enc_note, "Polish", &AiTaskContext::default()).await,
+        Err(AiError::EncryptedNoteForbidden)
+    ));
+
+    // 2. Output language directive must NOT override built-in polish/grammar or ad-hoc rewrite,
+    //    but MUST apply to summary and custom prompts.
+    let ko_ctx =
+        AiTaskContext::default().with_output_language(Some(AiLanguageSpec::from_locale(Locale::Ko)));
+    server.captured.lock().unwrap().clear();
+    let _ = run_text_prompt_with_context(&client, &polish, "Hello", None, &ko_ctx)
+        .await
+        .expect("polish");
+    let grammar = find_prompt(&settings, "fix_grammar").expect("builtin grammar");
+    let _ = run_text_prompt_with_context(&client, &grammar, "Hello", None, &ko_ctx)
+        .await
+        .expect("grammar");
+    let _ = rewrite_text_with_context(&client, "Tighten phrasing", "Hello", None, &ko_ctx)
+        .await
+        .expect("adhoc rewrite");
+    let small_note = make_note("sm1", "nb1", "Small", "<p>Hello</p>", &[]);
+    let _ = generate_title_and_summary_with_context(&client, &settings, &small_note, &ko_ctx)
+        .await
+        .expect("summary");
+    let reqs = server.captured.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 4);
+    assert!(!reqs[0].body.contains("Korean (ko)"), "polish must not inject output_language");
+    assert!(!reqs[1].body.contains("Korean (ko)"), "grammar must not inject output_language");
+    assert!(!reqs[2].body.contains("Korean (ko)"), "adhoc rewrite must not inject output_language");
+    assert!(reqs[3].body.contains("Korean (ko)"), "summary must inject output_language");
+
+    // 3. Nested code fence unwrapping & multi-block preservation.
+    let r4 = rewrite_text_with_context(&client, "go", "FENCE_4", None, &AiTaskContext::default())
+        .await
+        .unwrap();
+    assert_eq!(r4.proposed, "# Title\n\n```rust\nfn main() {}\n```");
+
+    let r3 = rewrite_text_with_context(&client, "go", "FENCE_3_MD", None, &AiTaskContext::default())
+        .await
+        .unwrap();
+    assert_eq!(r3.proposed, "# Title\n\n```rust\nlet x = 1;\n```");
+
+    let rm = rewrite_text_with_context(&client, "go", "MULTI_BLOCK", None, &AiTaskContext::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        rm.proposed,
+        "```rust\nlet a = 1;\n```\n\nmiddle\n\n```rust\nlet b = 2;\n```"
+    );
+
+    let rmm = rewrite_text_with_context(
+        &client,
+        "go",
+        "MULTI_MD_BLOCK",
+        None,
+        &AiTaskContext::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rmm.proposed,
+        "```markdown\nBlock 1\n```\n\nmiddle\n\n```\nBlock 2\n```"
+    );
+
+    // 4. Bilingual translation prompt also forbids wrapping the entire response in an outer fence.
+    let bi_prompt = build_translation_prompt(
+        &AiLanguageSpec::from_locale(Locale::En),
+        &AiTranslateOptions {
+            bilingual: true,
+            ..AiTranslateOptions::default()
+        },
+    );
+    assert!(bi_prompt.system_prompt.to_lowercase().contains("code fence"));
+}

@@ -18,6 +18,7 @@ use extract::{
 };
 
 const PAYLOAD_ZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.zip"));
+const APP_TITLE: &str = concat!("DS Note RS ", env!("CARGO_PKG_VERSION"));
 
 fn main() {
     let silent = env::args().any(|arg| arg == "--silent");
@@ -26,7 +27,7 @@ fn main() {
         Err(msg) => {
             eprintln!("ds-note-rs-setup error: {msg}");
             if !silent && cfg!(windows) {
-                win_shell::show_message("DS Note RS 0.1.0 错误", &msg, true);
+                win_shell::show_message(&format!("{APP_TITLE} 错误"), &msg, true);
             }
             1
         }
@@ -84,7 +85,7 @@ fn run_install(cfg: &cli::InstallConfig) -> Result<(), String> {
 
     if !cfg.silent && !launch_after {
         win_shell::show_message(
-            "DS Note RS 0.1.0 安装完成",
+            &format!("{APP_TITLE} 安装完成"),
             &format!("已成功安装到:\n{}", install_dir.display()),
             false,
         );
@@ -140,7 +141,7 @@ fn run_uninstall(cfg: &cli::InstallConfig) -> Result<(), String> {
     let self_delete = remove_installed_files(&install_dir)?;
     if !cfg.silent {
         win_shell::show_message(
-            "DS Note RS 0.1.0 卸载完成",
+            &format!("{APP_TITLE} 卸载完成"),
             "DS Note RS 已从计算机中移除，%LOCALAPPDATA%\\ds-note-rs 中的笔记数据已保留。",
             false,
         );

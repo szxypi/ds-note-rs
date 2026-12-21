@@ -25,7 +25,7 @@ try {
 pub const WIZARD_XAML: &str = r##"<Window
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Title="DS Note RS 0.1.0 安装向导"
+    Title="DS Note RS __APP_VERSION__ 安装向导"
     Width="540"
     SizeToContent="Height"
     ResizeMode="CanMinimize"
@@ -128,7 +128,7 @@ pub const WIZARD_XAML: &str = r##"<Window
                     </Viewbox>
                 </Border>
                 <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                    <TextBlock Text="DS Note RS 0.1.0" FontSize="19" FontWeight="SemiBold" Foreground="#1A1F24"/>
+                    <TextBlock Text="DS Note RS __APP_VERSION__" FontSize="19" FontWeight="SemiBold" Foreground="#1A1F24"/>
                     <TextBlock Text="Synology Note Station 桌面客户端 (Safe Rust + GPUI)" FontSize="12.5" Foreground="#5F6976" Margin="0,3,0,0"/>
                 </StackPanel>
             </Grid>
@@ -249,23 +249,27 @@ $ProgressPreference = 'SilentlyContinue'
 "##;
 
 pub fn wizard_script() -> String {
+    let xaml = WIZARD_XAML
+        .trim_end()
+        .replace("__APP_VERSION__", env!("CARGO_PKG_VERSION"));
     format!(
         "{DPI_INIT_PS}\n{}",
-        WIZARD_BODY_PS.replace("__WIZARD_XAML__", WIZARD_XAML.trim_end())
+        WIZARD_BODY_PS.replace("__WIZARD_XAML__", &xaml)
     )
 }
 
 pub fn confirm_uninstall_script() -> String {
-    format!(
-        "{DPI_INIT_PS}\n{}",
+    let ver = env!("CARGO_PKG_VERSION");
+    let body = format!(
         r##"$ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName PresentationFramework
-$msg = "确定要卸载 DS Note RS 0.1.0 吗？`n`n安装目录: $env:DS_INSTALL_DIR`n%LOCALAPPDATA%\ds-note-rs 中的个人笔记数据将保留。"
-$r = [System.Windows.MessageBox]::Show($msg, 'DS Note RS 0.1.0 卸载', [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
-if ($r -eq [System.Windows.MessageBoxResult]::Yes) { [Console]::Out.Write('YES') } else { [Console]::Out.Write('NO') }
+$msg = "确定要卸载 DS Note RS {ver} 吗？`n`n安装目录: $env:DS_INSTALL_DIR`n%LOCALAPPDATA%\ds-note-rs 中的个人笔记数据将保留。"
+$r = [System.Windows.MessageBox]::Show($msg, 'DS Note RS {ver} 卸载', [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
+if ($r -eq [System.Windows.MessageBoxResult]::Yes) {{ [Console]::Out.Write('YES') }} else {{ [Console]::Out.Write('NO') }}
 exit 0
 "##
-    )
+    );
+    format!("{DPI_INIT_PS}\n{body}")
 }
 
 pub fn show_message_script() -> String {

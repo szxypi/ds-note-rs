@@ -10,7 +10,7 @@ pub use crate::views::sidebar_parts::{
 };
 use crate::views::sidebar_parts::render_icon_rail;
 use crate::views::sidebar_sections::{
-    RcRefArgCb, RcReorderNbCb, RcReorderStackCb, SidebarRowContext, render_sidebar_row,
+    RcRefArgCb, RcReorderNbCb, RcReorderStackCb, RcVoidCb, SidebarRowContext, render_sidebar_row,
 };
 use crate::views::widgets::{
     ArgCb, ArgRefCb, ClickCb, RcArgCb, RcArgRefCb, RcRefTwoArgCb, RefArgCb, RefTwoArgCb, svg_icon, tool_button,
@@ -24,6 +24,7 @@ use gpui::{
 use std::sync::Arc;
 
 type MouseDownCb<T> = Box<dyn Fn(&mut T, &MouseDownEvent, &mut gpui::Window, &mut Context<T>)>;
+type VoidCb<T> = Box<dyn Fn(&mut T, &mut Context<T>)>;
 type ReorderNbCb<T> = Box<dyn Fn(&mut T, &DraggedNotebookId, ObjectId, bool, &mut Context<T>)>;
 type ReorderStackCb<T> = Box<dyn Fn(&mut T, &DraggedStackName, String, bool, &mut Context<T>)>;
 
@@ -33,6 +34,8 @@ pub struct SidebarCallbacks<T: 'static> {
     pub on_toggle_collapse: ClickCb<T>,
     pub on_start_resize: MouseDownCb<T>,
     pub on_toggle_stack: ArgCb<T, String>,
+    pub on_toggle_tags_section: VoidCb<T>,
+    pub on_toggle_tag_collapse: ArgCb<T, String>,
     pub on_new_item: ArgCb<T, NewItemKind>,
     pub on_context_target: ArgRefCb<T, SidebarContextTarget, MouseDownEvent>,
     pub drop_indicator: Option<SidebarDropIndicator>,
@@ -68,6 +71,8 @@ pub fn render_sidebar<T: 'static>(
     let locale = state.locale;
     let ctx_cb: RcArgRefCb<T, SidebarContextTarget, MouseDownEvent> = cb.on_context_target.into();
     let tog_stack: RcArgCb<T, String> = cb.on_toggle_stack.into();
+    let tog_tags_section: RcVoidCb<T> = cb.on_toggle_tags_section.into();
+    let tog_tag: RcArgCb<T, String> = cb.on_toggle_tag_collapse.into();
     let new_cb: RcArgCb<T, NewItemKind> = cb.on_new_item.into();
     let drag_hover: RcArgCb<T, Option<SidebarDropIndicator>> = cb.on_drag_hover_sidebar.into();
     let drop_nb: RcRefTwoArgCb<T, DraggedNoteIds, ObjectId> = cb.on_drop_notebook.into();
@@ -96,12 +101,15 @@ pub fn render_sidebar<T: 'static>(
 
     let list = uniform_list("sidebar-uniform-tree", row_count, move |range, _window, _cx| {
         let row_ctx = SidebarRowContext {
+            locale,
             active_nav: &active_nav,
             drop_indicator: effective_drop_indicator.as_ref(),
             theme: &theme_c,
             view_entity: &view_entity,
             sel_nav: &sel_nav,
             tog_stack: &tog_stack,
+            tog_tags_section: &tog_tags_section,
+            tog_tag: &tog_tag,
             new_cb: &new_cb,
             ctx_cb: &ctx_cb,
             drag_hover: &drag_hover_list,

@@ -5,9 +5,10 @@ use crate::config::{
 };
 use crate::diff::{TextDiffLine, TextDiffSummary, diff_text_lines, summarize_diff};
 use crate::error::AiError;
-use crate::prompts::{PromptVariables, render_user_prompt};
+use crate::language::{AiLanguageSpec, AiTaskContext, AiTranslateOptions};
+use crate::prompts::{PromptVariables, build_translation_prompt, render_user_prompt};
 use crate::provider::{AiClient, ChatMessage, ChatRequest};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use ds_core::export::html_to_markdown;
 use ds_core::html_plain::html_to_plain_text;
 use ds_core::markdown::markdown_to_note_html;
@@ -22,6 +23,12 @@ use std::fmt::Write as _;
 
 /// Maximum number of characters sent per note to avoid blowing past model context limits.
 const MAX_NOTE_CONTEXT_CHARS: usize = 32_000;
+/// Total character budget across all source notes combined during multi-note synthesis.
+const MAX_SYNTHESIS_TOTAL_CHARS: usize = 48_000;
+
+fn append_language_directive(base: &str, ctx: &AiTaskContext, fields_label: &str) -> String {
+    format!("{base} {}", ctx.language_directive(fields_label))
+}
 
 /// Result of an inline/full-note rewrite or custom prompt run (`#8` / `#10`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,9 +44,20 @@ pub struct AiRewriteResult {
     /// `true` when the provider stopped due to output token limits (`length` / `max_tokens` / `MAX_TOKENS`).
     #[serde(default)]
     pub truncated: bool,
+    /// `true` when the source note input exceeded `MAX_NOTE_CONTEXT_CHARS` and was truncated before sending.
+    #[serde(default)]
+    pub input_truncated: bool,
     /// Provider finish/stop reason reported for this completion, if any.
     #[serde(default)]
     pub finish_reason: Option<String>,
+}
+
+impl AiRewriteResult {
+    /// Returns `true` when either the input was truncated before sending or the output hit token limits.
+    #[must_use]
+    pub const fn is_truncated(&self) -> bool {
+        self.truncated || self.input_truncated
+    }
 }
 
 /// Generated title, TL;DR summary, and key bullet points for a note (`#13`).
@@ -217,26 +235,78 @@ fn find_balanced_json_slice(s: &str) -> Option<&str> {
     None
 }
 
+fn parse_fence_prefix(trimmed: &str) -> Option<(char, usize, &str)> {
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b as char == ch).count();
+    if len < 3 {
+        return None;
+    }
+    let rest = &trimmed[len..];
+    // Per CommonMark, backtick fence info strings cannot contain backticks.
+    if ch == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((ch, len, rest))
+}
+
+fn is_closing_fence_line(trimmed: &str, ch: char, min_len: usize) -> bool {
+    let len = trimmed.bytes().take_while(|&b| b as char == ch).count();
+    len >= min_len && trimmed[len..].trim().is_empty()
+}
+
 fn strip_outer_text_fence(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let Some(rest) = trimmed.strip_prefix("```") else {
+    let normalized = raw.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if lines.len() < 2 {
+        return trimmed.to_owned();
+    }
+    let Some((fence_ch, fence_len, info_raw)) = parse_fence_prefix(lines[0].trim_start()) else {
         return trimmed.to_owned();
     };
-    let Some(first_nl) = rest.find('\n') else {
-        return trimmed.to_owned();
-    };
-    let lang = rest[..first_nl].trim().to_ascii_lowercase();
+    let lang = info_raw.trim().to_ascii_lowercase();
     if !matches!(lang.as_str(), "" | "markdown" | "md" | "text" | "txt") {
         return trimmed.to_owned();
     }
-    let body = &rest[first_nl + 1..];
-    if let Some(inner) = body.strip_suffix("```") {
-        // Only unwrap if there are no inner fences (avoids truncating multi-block responses).
-        if !inner.contains("```") {
-            return inner.trim_matches('\n').to_owned();
-        }
+    if !is_closing_fence_line(lines[lines.len() - 1].trim(), fence_ch, fence_len) {
+        return trimmed.to_owned();
     }
-    trimmed.to_owned()
+    let inner_lines = &lines[1..lines.len() - 1];
+    let inner_joined = inner_lines.join("\n");
+
+    let safe_to_unwrap = if fence_len >= 4 {
+        !inner_lines
+            .iter()
+            .any(|line| is_closing_fence_line(line.trim(), fence_ch, fence_len))
+    } else if matches!(lang.as_str(), "markdown" | "md" | "text" | "txt") {
+        let mut open_fence: Option<(char, usize)> = None;
+        let mut premature_close = false;
+        for line in inner_lines {
+            let t = line.trim();
+            if let Some((oc, olen)) = open_fence {
+                if is_closing_fence_line(t, oc, olen) {
+                    open_fence = None;
+                }
+            } else if is_closing_fence_line(t, fence_ch, fence_len) {
+                premature_close = true;
+                break;
+            } else if let Some((ch, len, _)) = parse_fence_prefix(t) {
+                open_fence = Some((ch, len));
+            }
+        }
+        !premature_close && open_fence.is_none()
+    } else {
+        !inner_joined.contains("```") && !inner_joined.contains("~~~")
+    };
+
+    if safe_to_unwrap {
+        inner_joined.trim_matches('\n').to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -248,14 +318,20 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-fn note_body_as_markdown(note: &Note) -> String {
+fn note_body_as_markdown_checked(note: &Note) -> (String, bool) {
     let md = html_to_markdown(&note.content);
     let effective = if md.trim().is_empty() {
         html_to_plain_text(&note.content)
     } else {
         md
     };
-    truncate_chars(effective.trim(), MAX_NOTE_CONTEXT_CHARS)
+    let trimmed = effective.trim();
+    let was_truncated = trimmed.chars().count() > MAX_NOTE_CONTEXT_CHARS;
+    (truncate_chars(trimmed, MAX_NOTE_CONTEXT_CHARS), was_truncated)
+}
+
+fn note_body_as_markdown(note: &Note) -> String {
+    note_body_as_markdown_checked(note).0
 }
 
 fn sanitize_single_line_title(raw: &str, max_chars: usize) -> String {
@@ -280,6 +356,41 @@ pub async fn run_text_prompt(
     original_text: &str,
     note_title: Option<&str>,
 ) -> Result<AiRewriteResult, AiError> {
+    run_text_prompt_with_context(
+        client,
+        prompt,
+        original_text,
+        note_title,
+        &AiTaskContext::default(),
+    )
+    .await
+}
+
+/// Runs a prompt template against `original_text` with multilingual/timezone [`AiTaskContext`].
+///
+/// For non-built-in prompts when `ctx.output_language` is set, appends an output-language
+/// instruction so generated prose matches user language preference.
+///
+/// # Errors
+/// Returns [`AiError::EncryptedNoteForbidden`], [`AiError::InvalidInput`], or provider errors.
+pub async fn run_text_prompt_with_context(
+    client: &AiClient,
+    prompt: &AiPromptTemplate,
+    original_text: &str,
+    note_title: Option<&str>,
+    ctx: &AiTaskContext,
+) -> Result<AiRewriteResult, AiError> {
+    run_text_prompt_inner(client, prompt, original_text, note_title, ctx, !prompt.builtin).await
+}
+
+async fn run_text_prompt_inner(
+    client: &AiClient,
+    prompt: &AiPromptTemplate,
+    original_text: &str,
+    note_title: Option<&str>,
+    ctx: &AiTaskContext,
+    apply_output_language: bool,
+) -> Result<AiRewriteResult, AiError> {
     ensure_content_not_encrypted(original_text)?;
     if original_text.trim().is_empty() {
         return Err(AiError::InvalidInput(
@@ -287,19 +398,30 @@ pub async fn run_text_prompt(
         ));
     }
 
+    let language_var = ctx
+        .output_language
+        .as_ref()
+        .map(AiLanguageSpec::prompt_descriptor)
+        .or_else(|| ctx.app_locale.map(|loc| loc.ai_language_descriptor()))
+        .unwrap_or_else(|| "the same language as the input".to_owned());
+
     let vars = PromptVariables {
         content: original_text.to_owned(),
         selection: original_text.to_owned(),
         title: note_title.unwrap_or_default().to_owned(),
         notes: String::new(),
+        language: language_var,
     };
     let user_msg = render_user_prompt(&prompt.user_template, &vars);
-    let system_msg = if prompt.system_prompt.trim().is_empty() {
+    let mut system_msg = if prompt.system_prompt.trim().is_empty() {
         "You are a precise note writing assistant. Follow the user's instruction carefully and return ONLY the resulting text without preamble."
             .to_owned()
     } else {
         prompt.system_prompt.clone()
     };
+    if apply_output_language && ctx.output_language.is_some() {
+        system_msg = append_language_directive(&system_msg, ctx, "the resulting text");
+    }
 
     let resp = client
         .chat(&ChatRequest {
@@ -329,6 +451,7 @@ pub async fn run_text_prompt(
         diff,
         summary,
         truncated: resp.truncated,
+        input_truncated: false,
         finish_reason: resp.finish_reason,
     })
 }
@@ -343,6 +466,27 @@ pub async fn rewrite_text(
     original_text: &str,
     note_title: Option<&str>,
 ) -> Result<AiRewriteResult, AiError> {
+    rewrite_text_with_context(
+        client,
+        instruction,
+        original_text,
+        note_title,
+        &AiTaskContext::default(),
+    )
+    .await
+}
+
+/// Rewrites `original_text` using an ad-hoc instruction and multilingual [`AiTaskContext`].
+///
+/// # Errors
+/// Returns [`AiError::EncryptedNoteForbidden`], [`AiError::InvalidInput`], or provider errors.
+pub async fn rewrite_text_with_context(
+    client: &AiClient,
+    instruction: &str,
+    original_text: &str,
+    note_title: Option<&str>,
+    ctx: &AiTaskContext,
+) -> Result<AiRewriteResult, AiError> {
     ensure_content_not_encrypted(instruction)?;
     let trimmed_inst = instruction.trim();
     if trimmed_inst.is_empty() {
@@ -350,17 +494,63 @@ pub async fn rewrite_text(
             "rewrite instruction must not be empty".to_owned(),
         ));
     }
+    let system_prompt = "You are a precise writing assistant. Preserve the language and Markdown structure unless the user instruction requests another target language. Return ONLY the rewritten text without extra commentary."
+        .to_owned();
     let adhoc = AiPromptTemplate {
         id: "adhoc_rewrite".to_owned(),
         name: "Custom Instruction".to_owned(),
         description: String::new(),
-        system_prompt: "You are a precise writing assistant. Preserve the language and Markdown structure unless asked otherwise. Return ONLY the rewritten text without extra commentary."
-            .to_owned(),
+        system_prompt,
         user_template: trimmed_inst.to_owned(),
         scope: AiPromptScope::Any,
         builtin: false,
     };
-    run_text_prompt(client, &adhoc, original_text, note_title).await
+    run_text_prompt_inner(client, &adhoc, original_text, note_title, ctx, false).await
+}
+
+/// Translates `original_text` into `target` across any supported or custom language while
+/// keeping Markdown formatting, code blocks, URLs, and tags intact.
+///
+/// # Errors
+/// Returns [`AiError::EncryptedNoteForbidden`], [`AiError::InvalidInput`], or provider errors.
+pub async fn translate_text(
+    client: &AiClient,
+    original_text: &str,
+    target: &AiLanguageSpec,
+    note_title: Option<&str>,
+    options: &AiTranslateOptions,
+) -> Result<AiRewriteResult, AiError> {
+    if let Some(glossary) = &options.glossary_hint {
+        ensure_content_not_encrypted(glossary)?;
+    }
+    if let Some(tone) = &options.tone {
+        ensure_content_not_encrypted(tone)?;
+    }
+    let prompt = build_translation_prompt(target, options);
+    let ctx = AiTaskContext::default().with_output_language(Some(target.clone()));
+    run_text_prompt_inner(client, &prompt, original_text, note_title, &ctx, false).await
+}
+
+/// Translates an entire [`Note`] after enforcing encryption and privacy-policy checks.
+///
+/// # Errors
+/// Returns [`AiError::EncryptedNoteForbidden`], [`AiError::ExcludedByPrivacyPolicy`],
+/// [`AiError::InvalidInput`], or provider errors.
+pub async fn translate_note(
+    client: &AiClient,
+    settings: &AiSettings,
+    note: &Note,
+    target: &AiLanguageSpec,
+    options: &AiTranslateOptions,
+) -> Result<AiRewriteResult, AiError> {
+    ensure_note_ai_allowed(note, settings)?;
+    let (markdown, input_truncated) = note_body_as_markdown_checked(note);
+    let mut res = translate_text(client, &markdown, target, Some(&note.title), options).await?;
+    if input_truncated {
+        res.input_truncated = true;
+        res.truncated = true;
+    }
+    Ok(res)
 }
 
 /// Runs a prompt template against a full [`Note`] after enforcing privacy and encryption checks.
@@ -373,9 +563,52 @@ pub async fn run_note_prompt(
     note: &Note,
     prompt: &AiPromptTemplate,
 ) -> Result<AiRewriteResult, AiError> {
+    run_note_prompt_with_context(client, settings, note, prompt, &AiTaskContext::default()).await
+}
+
+/// Runs a prompt template against a full [`Note`] with explicit [`AiTaskContext`].
+///
+/// # Errors
+/// Returns [`AiError::EncryptedNoteForbidden`], [`AiError::ExcludedByPrivacyPolicy`], or provider errors.
+pub async fn run_note_prompt_with_context(
+    client: &AiClient,
+    settings: &AiSettings,
+    note: &Note,
+    prompt: &AiPromptTemplate,
+    ctx: &AiTaskContext,
+) -> Result<AiRewriteResult, AiError> {
     ensure_note_ai_allowed(note, settings)?;
-    let markdown = note_body_as_markdown(note);
-    run_text_prompt(client, prompt, &markdown, Some(&note.title)).await
+    let (markdown, input_truncated) = note_body_as_markdown_checked(note);
+    let mut res = run_text_prompt_with_context(client, prompt, &markdown, Some(&note.title), ctx).await?;
+    if input_truncated {
+        res.input_truncated = true;
+        res.truncated = true;
+    }
+    Ok(res)
+}
+
+/// Rewrites an entire [`Note`] using an ad-hoc instruction after enforcing privacy,
+/// encryption, and context-length truncation checks.
+///
+/// # Errors
+/// Returns [`AiError::EncryptedNoteForbidden`], [`AiError::ExcludedByPrivacyPolicy`],
+/// [`AiError::InvalidInput`], or provider errors.
+pub async fn rewrite_note_with_context(
+    client: &AiClient,
+    settings: &AiSettings,
+    note: &Note,
+    instruction: &str,
+    ctx: &AiTaskContext,
+) -> Result<AiRewriteResult, AiError> {
+    ensure_note_ai_allowed(note, settings)?;
+    let (markdown, input_truncated) = note_body_as_markdown_checked(note);
+    let mut res =
+        rewrite_text_with_context(client, instruction, &markdown, Some(&note.title), ctx).await?;
+    if input_truncated {
+        res.input_truncated = true;
+        res.truncated = true;
+    }
+    Ok(res)
 }
 
 /// Generates a concise title, TL;DR summary, and key points for `note` (`#13`).
@@ -387,6 +620,20 @@ pub async fn generate_title_and_summary(
     settings: &AiSettings,
     note: &Note,
 ) -> Result<AiTitleSummary, AiError> {
+    generate_title_and_summary_with_context(client, settings, note, &AiTaskContext::default())
+        .await
+}
+
+/// Generates a concise title, summary, and key points using multilingual [`AiTaskContext`].
+///
+/// # Errors
+/// Returns privacy, input validation, HTTP, or JSON parsing errors.
+pub async fn generate_title_and_summary_with_context(
+    client: &AiClient,
+    settings: &AiSettings,
+    note: &Note,
+    ctx: &AiTaskContext,
+) -> Result<AiTitleSummary, AiError> {
     ensure_note_ai_allowed(note, settings)?;
     let body = note_body_as_markdown(note);
     if body.is_empty() && note.title.trim().is_empty() {
@@ -395,7 +642,11 @@ pub async fn generate_title_and_summary(
         ));
     }
 
-    let system = "You are a note summarization assistant. Respond ONLY with a valid JSON object matching: {\"title\": string, \"summary\": string, \"key_points\": string[]}. Use the same language as the note.";
+    let system = append_language_directive(
+        "You are a note summarization assistant. Respond ONLY with a valid JSON object matching: {\"title\": string, \"summary\": string, \"key_points\": string[]}.",
+        ctx,
+        "title, summary, and key_points",
+    );
     let user = format!(
         "Current title: {}\n\nNote content (Markdown):\n{}\n\nGenerate a concise title, a 1-3 sentence TL;DR summary, and 3-5 key points as strict JSON.",
         note.title.trim(),
@@ -424,6 +675,19 @@ pub async fn generate_title(
     settings: &AiSettings,
     note: &Note,
 ) -> Result<String, AiError> {
+    generate_title_with_context(client, settings, note, &AiTaskContext::default()).await
+}
+
+/// Generates only a suggested title using multilingual [`AiTaskContext`].
+///
+/// # Errors
+/// Returns privacy, input validation, HTTP, or JSON parsing errors.
+pub async fn generate_title_with_context(
+    client: &AiClient,
+    settings: &AiSettings,
+    note: &Note,
+    ctx: &AiTaskContext,
+) -> Result<String, AiError> {
     ensure_note_ai_allowed(note, settings)?;
     let body = note_body_as_markdown(note);
     if body.is_empty() && note.title.trim().is_empty() {
@@ -432,7 +696,11 @@ pub async fn generate_title(
         ));
     }
 
-    let system = "You generate concise, descriptive note titles in the same language as the note. Respond ONLY with strict JSON: {\"title\": string}.";
+    let system = append_language_directive(
+        "You generate concise, descriptive note titles. Respond ONLY with strict JSON: {\"title\": string}.",
+        ctx,
+        "the title",
+    );
     let user = format!(
         "Current title: {}\n\nNote content:\n{}\n\nSuggest a single concise title (<= 80 characters) as strict JSON.",
         note.title.trim(),
@@ -470,7 +738,20 @@ pub async fn summarize_note(
     settings: &AiSettings,
     note: &Note,
 ) -> Result<AiTitleSummary, AiError> {
-    generate_title_and_summary(client, settings, note).await
+    summarize_note_with_context(client, settings, note, &AiTaskContext::default()).await
+}
+
+/// Summarizes `note` into a TL;DR summary and key points using multilingual [`AiTaskContext`].
+///
+/// # Errors
+/// Returns privacy, input validation, HTTP, or JSON parsing errors.
+pub async fn summarize_note_with_context(
+    client: &AiClient,
+    settings: &AiSettings,
+    note: &Note,
+    ctx: &AiTaskContext,
+) -> Result<AiTitleSummary, AiError> {
+    generate_title_and_summary_with_context(client, settings, note, ctx).await
 }
 
 fn parse_title_summary(val: &Value, fallback_title: &str) -> Result<AiTitleSummary, AiError> {
@@ -529,6 +810,29 @@ pub async fn suggest_tags_and_notebook(
     existing_tags: &[String],
     existing_notebooks: &[(ObjectId, String)],
 ) -> Result<AiTagSuggestion, AiError> {
+    suggest_tags_and_notebook_with_context(
+        client,
+        settings,
+        note,
+        existing_tags,
+        existing_notebooks,
+        &AiTaskContext::default(),
+    )
+    .await
+}
+
+/// Suggests tags and an optional destination notebook with multilingual [`AiTaskContext`].
+///
+/// # Errors
+/// Returns privacy, HTTP, or JSON parsing errors.
+pub async fn suggest_tags_and_notebook_with_context(
+    client: &AiClient,
+    settings: &AiSettings,
+    note: &Note,
+    existing_tags: &[String],
+    existing_notebooks: &[(ObjectId, String)],
+    ctx: &AiTaskContext,
+) -> Result<AiTagSuggestion, AiError> {
     ensure_note_ai_allowed(note, settings)?;
     let body = note_body_as_markdown(note);
     if body.is_empty() && note.title.trim().is_empty() {
@@ -542,7 +846,8 @@ pub async fn suggest_tags_and_notebook(
         .map(|(id, title)| serde_json::json!({ "id": id.as_str(), "title": title }))
         .collect();
 
-    let system = "You are a personal knowledge organizer. Strongly prefer reusing existing tags (especially nested hierarchical tags like 'project/backend/rust') before proposing new tags. Only suggest a notebook from the provided notebook list. Respond ONLY with strict JSON: {\"existing_tags\": string[], \"new_tags\": string[], \"suggested_notebook_id\": string|null, \"suggested_notebook_title\": string|null, \"rationale\": string}.";
+    let base_system = "You are a personal knowledge organizer. Strongly prefer reusing existing tags (especially nested hierarchical tags like 'project/backend/rust') before proposing new tags. Only suggest a notebook from the provided notebook list. Respond ONLY with strict JSON: {\"existing_tags\": string[], \"new_tags\": string[], \"suggested_notebook_id\": string|null, \"suggested_notebook_title\": string|null, \"rationale\": string}.";
+    let system = append_language_directive(base_system, ctx, "new_tags and rationale");
     let user = format!(
         "Note title: {}\nCurrent notebook id: {}\nCurrent tags: {}\n\nExisting tag catalog:\n{}\n\nExisting notebooks:\n{}\n\nNote content:\n{}\n\nReturn strict JSON.",
         note.title.trim(),
@@ -579,7 +884,7 @@ fn parse_tag_suggestion(
 
     let existing_lookup: HashMap<String, String> = existing_tags_catalog
         .iter()
-        .map(|t| (t.trim().to_ascii_lowercase(), t.trim().to_owned()))
+        .map(|t| (t.trim().to_lowercase(), t.trim().to_owned()))
         .filter(|(k, _)| !k.is_empty())
         .collect();
 
@@ -598,7 +903,7 @@ fn parse_tag_suggestion(
                 if trimmed.is_empty() {
                     continue;
                 }
-                let key = trimmed.to_ascii_lowercase();
+                let key = trimmed.to_lowercase();
                 if let Some(canonical) = existing_lookup.get(&key) {
                     if seen_existing.insert(key) {
                         matched_existing.push(canonical.clone());
@@ -667,6 +972,24 @@ pub async fn extract_todos(
     note: &Note,
     current_utc_date: &str,
 ) -> Result<Vec<AiExtractedTodo>, AiError> {
+    let mut ctx = AiTaskContext::from_settings(settings, None);
+    let trimmed = current_utc_date.trim();
+    if !trimmed.is_empty() {
+        ctx.local_date = Some(trimmed.to_owned());
+    }
+    extract_todos_with_context(client, settings, note, &ctx).await
+}
+
+/// Extracts structured actionable to-do items using local-date, timezone, and language context.
+///
+/// # Errors
+/// Returns privacy, input validation, HTTP, or JSON parsing errors.
+pub async fn extract_todos_with_context(
+    client: &AiClient,
+    settings: &AiSettings,
+    note: &Note,
+    ctx: &AiTaskContext,
+) -> Result<Vec<AiExtractedTodo>, AiError> {
     ensure_note_ai_allowed(note, settings)?;
     let body = note_body_as_markdown(note);
     if body.is_empty() && note.title.trim().is_empty() {
@@ -675,10 +998,13 @@ pub async fn extract_todos(
         ));
     }
 
-    let system = "You extract concrete action items from notes. Respond ONLY with strict JSON: {\"todos\": [{\"title\": string, \"priority\": \"none\"|\"low\"|\"medium\"|\"high\", \"due_date\": \"YYYY-MM-DD\"|unix_seconds|null, \"subtasks\": string[], \"comment\": string}]}. Return {\"todos\": []} if there are no actionable items.";
+    let (ref_date, tz_label, _) = ctx.effective_clock();
+    let base_system = "You extract concrete action items from notes. Respond ONLY with strict JSON: {\"todos\": [{\"title\": string, \"priority\": \"none\"|\"low\"|\"medium\"|\"high\", \"due_date\": \"YYYY-MM-DD\"|unix_seconds|null, \"subtasks\": string[], \"comment\": string}]}. Return {\"todos\": []} if there are no actionable items.";
+    let system = append_language_directive(base_system, ctx, "title, subtasks, and comment");
     let user = format!(
-        "Reference UTC date: {}\nNote title: {}\n\nNote content:\n{}\n\nExtract actionable to-dos as strict JSON.",
-        current_utc_date.trim(),
+        "Reference local date: {} (timezone: {})\nNote title: {}\n\nNote content:\n{}\n\nExtract actionable to-dos as strict JSON.",
+        ref_date,
+        tz_label,
         note.title.trim(),
         body
     );
@@ -728,8 +1054,15 @@ fn parse_flexible_timestamp(val: Option<&Value>) -> Option<i64> {
             if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
                 return Some(dt.timestamp());
             }
-            if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-                return date.and_hms_opt(0, 0, 0).map(|ndt| ndt.and_utc().timestamp());
+            for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"] {
+                if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+                    return Some(ndt.and_utc().timestamp());
+                }
+            }
+            for fmt in ["%Y-%m-%d", "%Y/%m/%d"] {
+                if let Ok(date) = NaiveDate::parse_from_str(trimmed, fmt) {
+                    return date.and_hms_opt(0, 0, 0).map(|ndt| ndt.and_utc().timestamp());
+                }
             }
             None
         }
@@ -807,6 +1140,29 @@ pub async fn synthesize_notes(
     notes: &[Note],
     custom_instruction: Option<&str>,
 ) -> Result<AiSynthesizedNote, AiError> {
+    synthesize_notes_with_context(
+        client,
+        settings,
+        notes,
+        custom_instruction,
+        &AiTaskContext::default(),
+    )
+    .await
+}
+
+/// Synthesizes multiple notes into a single coherent Markdown draft using bounded fair context
+/// allocation across notes and multilingual [`AiTaskContext`].
+///
+/// # Errors
+/// Returns [`AiError::EncryptedNoteForbidden`], [`AiError::ExcludedByPrivacyPolicy`],
+/// [`AiError::InvalidInput`], HTTP, or JSON parsing errors.
+pub async fn synthesize_notes_with_context(
+    client: &AiClient,
+    settings: &AiSettings,
+    notes: &[Note],
+    custom_instruction: Option<&str>,
+    ctx: &AiTaskContext,
+) -> Result<AiSynthesizedNote, AiError> {
     if notes.is_empty() {
         return Err(AiError::InvalidInput(
             "at least one note is required for synthesis".to_owned(),
@@ -816,8 +1172,9 @@ pub async fn synthesize_notes(
         ensure_content_not_encrypted(inst)?;
     }
 
-    let mut combined = String::new();
-    for (idx, note) in notes.iter().enumerate() {
+    let mut bodies = Vec::with_capacity(notes.len());
+    let mut total_body_chars = 0usize;
+    for note in notes {
         ensure_note_ai_allowed(note, settings)?;
         let md = note_body_as_markdown(note);
         if note.empty || md.trim().is_empty() {
@@ -826,6 +1183,18 @@ pub async fn synthesize_notes(
                 note.title, note.object_id
             )));
         }
+        total_body_chars += md.chars().count();
+        bodies.push(md);
+    }
+
+    let per_note_budget = if total_body_chars > MAX_SYNTHESIS_TOTAL_CHARS {
+        (MAX_SYNTHESIS_TOTAL_CHARS / notes.len()).clamp(2_000, MAX_NOTE_CONTEXT_CHARS)
+    } else {
+        MAX_NOTE_CONTEXT_CHARS
+    };
+
+    let mut combined = String::new();
+    for (idx, (note, md)) in notes.iter().zip(bodies.iter()).enumerate() {
         if idx > 0 {
             combined.push_str("\n\n---\n\n");
         }
@@ -834,10 +1203,21 @@ pub async fn synthesize_notes(
             let _ = writeln!(combined, "Tags: {}", note.tags.join(", "));
         }
         combined.push('\n');
-        combined.push_str(&md);
+        let char_len = md.chars().count();
+        if char_len > per_note_budget {
+            combined.push_str(&truncate_chars(md, per_note_budget));
+            let omitted = char_len.saturating_sub(per_note_budget);
+            let _ = write!(
+                combined,
+                "\n\n[... truncated {omitted} chars to fit multi-note synthesis budget ...]"
+            );
+        } else {
+            combined.push_str(md);
+        }
     }
 
-    let system = "You synthesize multiple personal notes into one clean, well-structured Markdown note in the source notes' primary language. Respond ONLY with strict JSON: {\"title\": string, \"markdown\": string, \"suggested_tags\": string[]}.";
+    let base_system = "You synthesize multiple personal notes into one clean, well-structured Markdown note. Respond ONLY with strict JSON: {\"title\": string, \"markdown\": string, \"suggested_tags\": string[]}.";
+    let system = append_language_directive(base_system, ctx, "title and markdown");
     let mut user = String::new();
     if let Some(inst) = custom_instruction.map(str::trim).filter(|s| !s.is_empty()) {
         let _ = writeln!(user, "Additional user instruction:\n{inst}\n");
@@ -889,7 +1269,7 @@ fn parse_synthesized_note(val: &Value) -> Result<AiSynthesizedNote, AiError> {
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(|s| s.trim().trim_start_matches('#').trim())
-                .filter(|s| !s.is_empty() && seen.insert(s.to_ascii_lowercase()))
+                .filter(|s| !s.is_empty() && seen.insert(s.to_lowercase()))
                 .map(ToOwned::to_owned)
                 .collect()
         })
@@ -914,12 +1294,26 @@ pub async fn merge_conflict(
     client: &AiClient,
     conflict: &ConflictInfo,
 ) -> Result<AiConflictMerge, AiError> {
+    merge_conflict_with_context(client, conflict, &AiTaskContext::default()).await
+}
+
+/// Performs an AI-assisted lossless conflict merge with multilingual [`AiTaskContext`] for the
+/// merge `summary`.
+///
+/// # Errors
+/// Returns [`AiError::EncryptedNoteForbidden`], HTTP, or JSON parsing errors.
+pub async fn merge_conflict_with_context(
+    client: &AiClient,
+    conflict: &ConflictInfo,
+    ctx: &AiTaskContext,
+) -> Result<AiConflictMerge, AiError> {
     ensure_conflict_not_encrypted(conflict)?;
 
     let local_md = truncate_chars(html_to_markdown(&conflict.local_content).trim(), MAX_NOTE_CONTEXT_CHARS);
     let server_md = truncate_chars(html_to_markdown(&conflict.server_content).trim(), MAX_NOTE_CONTEXT_CHARS);
 
-    let system = "You resolve note sync conflicts without data loss. Merge BOTH local and server versions, preserving every valid edit from both sides and avoiding duplicate paragraphs. Respond ONLY with strict JSON: {\"merged_title\": string, \"merged_markdown\": string, \"summary\": string}.";
+    let system_base = "You resolve note sync conflicts without data loss. Merge BOTH local and server versions, preserving every valid edit, language script, and bilingual passage from both sides while avoiding duplicate paragraphs. Respond ONLY with strict JSON: {\"merged_title\": string, \"merged_markdown\": string, \"summary\": string}.";
+    let system = append_language_directive(system_base, ctx, "the conflict `summary` (keeping merged note content in the note's original language(s))");
     let user = format!(
         "=== LOCAL VERSION (mtime: {}) ===\nTitle: {}\n\n{}\n\n=== SERVER VERSION (mtime: {}, ver: {}) ===\nTitle: {}\n\n{}\n\nProduce a lossless merged note as strict JSON.",
         conflict.local_mtime,
@@ -997,6 +1391,27 @@ pub async fn natural_language_to_smart_query(
     current_utc_timestamp: i64,
     catalog: &AiSmartQueryCatalog,
 ) -> Result<AiSmartQueryDraft, AiError> {
+    let ctx = AiTaskContext {
+        now_epoch_secs: Some(current_utc_timestamp),
+        local_date: DateTime::<Utc>::from_timestamp(current_utc_timestamp, 0)
+            .map(|dt| dt.format("%Y-%m-%d").to_string()),
+        timezone_label: Some("+00:00".to_owned()),
+        ..AiTaskContext::default()
+    };
+    natural_language_to_smart_query_with_context(client, natural_language, catalog, &ctx).await
+}
+
+/// Converts a multilingual natural-language query into a validated [`AiSmartQueryDraft`]
+/// anchored to local date/timezone and catalog names via Unicode case folding.
+///
+/// # Errors
+/// Returns [`AiError::InvalidInput`], [`AiError::EncryptedNoteForbidden`], HTTP, or parsing errors.
+pub async fn natural_language_to_smart_query_with_context(
+    client: &AiClient,
+    natural_language: &str,
+    catalog: &AiSmartQueryCatalog,
+    ctx: &AiTaskContext,
+) -> Result<AiSmartQueryDraft, AiError> {
     ensure_content_not_encrypted(natural_language)?;
     let nl = natural_language.trim();
     if nl.is_empty() {
@@ -1005,6 +1420,7 @@ pub async fn natural_language_to_smart_query(
         ));
     }
 
+    let (local_date, tz_label, current_utc_timestamp) = ctx.effective_clock();
     let utc_iso = DateTime::<Utc>::from_timestamp(current_utc_timestamp, 0)
         .map(|dt| dt.to_rfc3339())
         .unwrap_or_else(|| current_utc_timestamp.to_string());
@@ -1014,9 +1430,12 @@ pub async fn natural_language_to_smart_query(
         .map(|(id, title)| serde_json::json!({ "id": id.as_str(), "title": title }))
         .collect();
 
-    let system = "You convert natural-language note search requests into a structured Note Station SearchQuery JSON object. Only use notebook IDs and stack names from the supplied catalog. Respond ONLY with strict JSON: {\"title\": string, \"explanation\": string, \"query\": {\"keyword\": string, \"title\": string|null, \"tags\": string[], \"intersect_tags\": bool, \"notebook_id\": string|null, \"notebook_ids\": string[], \"stack\": string|null, \"include_archive\": bool, \"archive_filter\": bool|null, \"include_subtags\": bool, \"date_field\": \"mtime\"|\"ctime\"|null, \"date_from\": unix_seconds|null, \"date_to\": unix_seconds|null, \"mtime_from\": unix_seconds|null, \"mtime_to\": unix_seconds|null, \"ctime_from\": unix_seconds|null, \"ctime_to\": unix_seconds|null, \"encrypt\": bool|null, \"owner\": string|null, \"recycle\": bool|null}}.";
+    let system_base = "You convert natural-language note search requests (in any language) into a structured Note Station SearchQuery JSON object. Only use notebook IDs and stack names from the supplied catalog. Respond ONLY with strict JSON: {\"title\": string, \"explanation\": string, \"query\": {\"keyword\": string, \"title\": string|null, \"tags\": string[], \"intersect_tags\": bool, \"notebook_id\": string|null, \"notebook_ids\": string[], \"stack\": string|null, \"include_archive\": bool, \"archive_filter\": bool|null, \"include_subtags\": bool, \"date_field\": \"mtime\"|\"ctime\"|null, \"date_from\": unix_seconds|null, \"date_to\": unix_seconds|null, \"mtime_from\": unix_seconds|null, \"mtime_to\": unix_seconds|null, \"ctime_from\": unix_seconds|null, \"ctime_to\": unix_seconds|null, \"encrypt\": bool|null, \"owner\": string|null, \"recycle\": bool|null}}.";
+    let system = append_language_directive(system_base, ctx, "title and explanation");
     let user = format!(
-        "Current UTC timestamp: {} ({})\nAvailable notebooks: {}\nAvailable tags: {}\nAvailable stacks: {}\n\nUser request: {}\n\nReturn strict JSON.",
+        "Current local date: {} (timezone: {})\nCurrent UTC timestamp: {} ({})\nAvailable notebooks: {}\nAvailable tags: {}\nAvailable stacks: {}\n\nUser request: {}\n\nReturn strict JSON.",
+        local_date,
+        tz_label,
         current_utc_timestamp,
         utc_iso,
         serde_json::to_string(&nb_catalog).unwrap_or_else(|_| "[]".to_owned()),
@@ -1062,17 +1481,17 @@ fn parse_smart_query_draft(
     let nb_by_title: HashMap<String, &ObjectId> = catalog
         .notebooks
         .iter()
-        .map(|(id, title)| (title.trim().to_ascii_lowercase(), id))
+        .map(|(id, title)| (title.trim().to_lowercase(), id))
         .collect();
     let stack_lookup: HashMap<String, &String> = catalog
         .stacks
         .iter()
-        .map(|s| (s.trim().to_ascii_lowercase(), s))
+        .map(|s| (s.trim().to_lowercase(), s))
         .collect();
     let tag_lookup: HashMap<String, &String> = catalog
         .tags
         .iter()
-        .map(|t| (t.trim().to_ascii_lowercase(), t))
+        .map(|t| (t.trim().to_lowercase(), t))
         .collect();
 
     let resolve_nb = |raw: &str| -> Option<ObjectId> {
@@ -1083,7 +1502,7 @@ fn parse_smart_query_draft(
         nb_by_id
             .get(trimmed)
             .copied()
-            .or_else(|| nb_by_title.get(&trimmed.to_ascii_lowercase()).copied())
+            .or_else(|| nb_by_title.get(&trimmed.to_lowercase()).copied())
             .cloned()
     };
 
@@ -1110,7 +1529,7 @@ fn parse_smart_query_draft(
                 .map(|s| s.trim().trim_start_matches('#').trim())
                 .filter(|s| !s.is_empty())
                 .filter_map(|s| {
-                    let key = s.to_ascii_lowercase();
+                    let key = s.to_lowercase();
                     if !seen_tags.insert(key.clone()) {
                         return None;
                     }
@@ -1151,7 +1570,7 @@ fn parse_smart_query_draft(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|s| stack_lookup.get(&s.to_ascii_lowercase()).copied())
+        .and_then(|s| stack_lookup.get(&s.to_lowercase()).copied())
         .cloned();
 
     let include_archive = q

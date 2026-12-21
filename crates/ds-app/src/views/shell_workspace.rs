@@ -7,6 +7,7 @@ use crate::state::{
     ActiveModal, AppState, EditorMode, MoveCopyOutcome, NewItemKind, NotebookDragResult,
     NotebookDropTarget, NoteListMode,
 };
+use crate::state_types::SidebarNav;
 use crate::theme::DsTheme;
 use crate::views::editor::{EditorCallbacks, render_editor_pane};
 use crate::views::note_list::{NoteListCallbacks, render_note_list};
@@ -176,6 +177,16 @@ impl DsNoteShell {
                 }),
                 on_toggle_stack: Box::new(|this, stack, cx| {
                     this.state.toggle_stack_collapsed(stack);
+                    this.state.persist_ui_geometry();
+                    cx.notify();
+                }),
+                on_toggle_tags_section: Box::new(|this, cx| {
+                    this.state.toggle_tags_section_collapsed();
+                    this.state.persist_ui_geometry();
+                    cx.notify();
+                }),
+                on_toggle_tag_collapse: Box::new(|this, tag_path, cx| {
+                    this.state.toggle_tag_collapsed(tag_path);
                     this.state.persist_ui_geometry();
                     cx.notify();
                 }),
@@ -450,6 +461,7 @@ impl DsNoteShell {
                     this.show_toast(this.state.locale.pick("Emptied Recycle Bin", "已清空回收站"), false, cx);
                 }),
                 on_apply_adv_search: Box::new(|this, cx| this.apply_advanced_search(cx)),
+                on_clear_adv_search: Box::new(|this, cx| this.clear_advanced_search(cx)),
                 on_select_adv_notebook: Box::new(|this, nb, cx| {
                     this.list_ui.adv_notebook_id = nb;
                     cx.notify();
@@ -481,20 +493,61 @@ impl DsNoteShell {
                     let ids = this.state.selected_note_ids.clone();
                     this.handle_ai_action(crate::ai_state::AiAction::OpenSynthesize(ids), cx);
                 }),
-                on_clear_selection: Box::new(|this, _, _, cx| {
+                on_toggle_selection_mode: Box::new(|this, _, _, cx| {
+                    let next = !this.list_ui.selection_mode;
+                    this.list_ui.selection_mode = next;
+                    if !next {
+                        this.reset_selection_to_active_note();
+                    }
+                    cx.notify();
+                }),
+                on_select_all_visible: Box::new(|this, _, _, cx| {
+                    this.list_ui.selection_mode = true;
                     this.state.selected_note_ids = this
                         .state
-                        .active_note
-                        .as_ref()
-                        .filter(|n| {
-                            this.state
-                                .note_summaries
-                                .iter()
-                                .any(|s| s.object_id == n.object_id)
-                        })
-                        .map(|n| vec![n.object_id.clone()])
-                        .unwrap_or_default();
+                        .note_summaries
+                        .iter()
+                        .map(|n| n.object_id.clone())
+                        .collect();
                     this.list_ui.anchor_note_id = this.state.selected_note_ids.first().cloned();
+                    cx.notify();
+                }),
+                on_ai_batch_list: Box::new(|this, _, _, cx| {
+                    let has_filter = this.state.has_active_list_filters();
+                    let scope = if let SidebarNav::Notebook(nb_id) = &this.state.nav
+                        && !has_filter
+                    {
+                        crate::ai_state::BatchAiScope::Notebook(nb_id.clone())
+                    } else {
+                        let note_ids = this
+                            .state
+                            .note_summaries
+                            .iter()
+                            .map(|n| n.object_id.clone())
+                            .collect();
+                        crate::ai_state::BatchAiScope::CurrentList {
+                            label: crate::views::note_list::nav_heading(&this.state),
+                            note_ids,
+                        }
+                    };
+                    this.handle_ai_action(crate::ai_state::AiAction::OpenBatch(scope), cx);
+                }),
+                on_ai_batch_selected: Box::new(|this, _, _, cx| {
+                    let ids = this.state.selected_note_ids.clone();
+                    this.handle_ai_action(
+                        crate::ai_state::AiAction::OpenBatch(
+                            crate::ai_state::BatchAiScope::Selected(ids),
+                        ),
+                        cx,
+                    );
+                }),
+                on_clear_selection: Box::new(|this, _, _, cx| {
+                    if this.list_ui.selection_mode {
+                        this.state.selected_note_ids.clear();
+                        this.list_ui.anchor_note_id = None;
+                    } else {
+                        this.reset_selection_to_active_note();
+                    }
                     cx.notify();
                 }),
                 on_start_resize: Box::new(|this, _, _, cx| {
@@ -504,6 +557,22 @@ impl DsNoteShell {
                 }),
             },
         )
+    }
+
+    fn reset_selection_to_active_note(&mut self) {
+        self.state.selected_note_ids = self
+            .state
+            .active_note
+            .as_ref()
+            .filter(|n| {
+                self.state
+                    .note_summaries
+                    .iter()
+                    .any(|s| s.object_id == n.object_id)
+            })
+            .map(|n| vec![n.object_id.clone()])
+            .unwrap_or_default();
+        self.list_ui.anchor_note_id = self.state.selected_note_ids.first().cloned();
     }
 
     pub(crate) fn render_editor_pane_view(

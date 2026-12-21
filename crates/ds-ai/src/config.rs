@@ -3,8 +3,9 @@
 use crate::error::AiError;
 use ds_core::crypto::is_salted_ciphertext;
 use ds_types::{
-    AiProviderProfile, AiSettings, ConflictInfo, Note, VaultStore, is_loopback_endpoint,
+    AiProviderProfile, AiSettings, ConflictInfo, Note, ObjectId, VaultStore, is_loopback_endpoint,
 };
+use std::collections::HashSet;
 use url::{Host, Url};
 use zeroize::Zeroizing;
 
@@ -135,6 +136,106 @@ pub fn ensure_content_not_encrypted(content: &str) -> Result<(), AiError> {
     Ok(())
 }
 
+fn tag_matches_excluded_lower(tag_lower: &str, ex_lower: &str) -> bool {
+    tag_lower == ex_lower
+        || tag_lower
+            .strip_prefix(ex_lower)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Precomputed privacy exclusion matcher for batch scans across many notes.
+pub struct AiExclusionMatcher<'a> {
+    excluded_notebooks: HashSet<&'a ObjectId>,
+    excluded_tags_lower: Vec<String>,
+}
+
+impl<'a> AiExclusionMatcher<'a> {
+    /// Builds a matcher by indexing excluded notebook IDs and lowercasing excluded tags once.
+    #[must_use]
+    pub fn from_settings(settings: &'a AiSettings) -> Self {
+        let excluded_notebooks = settings.excluded_notebook_ids.iter().collect();
+        let excluded_tags_lower = settings
+            .excluded_tags
+            .iter()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        Self {
+            excluded_notebooks,
+            excluded_tags_lower,
+        }
+    }
+
+    /// Returns `true` when `parent_id` or any tag matches the exclusion policy.
+    #[must_use]
+    pub fn is_metadata_excluded(&self, parent_id: &ObjectId, tags: &[String]) -> bool {
+        if self.excluded_notebooks.contains(parent_id) {
+            return true;
+        }
+        if self.excluded_tags_lower.is_empty() {
+            return false;
+        }
+        for note_tag in tags {
+            let tag_lower = note_tag.trim().to_lowercase();
+            if self
+                .excluded_tags_lower
+                .iter()
+                .any(|ex| tag_matches_excluded_lower(&tag_lower, ex))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Verifies that note metadata (`parent_id` and `tags`) complies with configured notebook/tag exclusions.
+///
+/// # Errors
+/// Returns [`AiError::ExcludedByPrivacyPolicy`] if `parent_id` is in
+/// `settings.excluded_notebook_ids` or any tag matches `settings.excluded_tags` (exact or nested
+/// `prefix/...` match, case-insensitive).
+pub fn check_note_metadata_ai_allowed(
+    parent_id: &ObjectId,
+    tags: &[String],
+    settings: &AiSettings,
+) -> Result<(), AiError> {
+    if settings
+        .excluded_notebook_ids
+        .iter()
+        .any(|excluded| excluded == parent_id)
+    {
+        return Err(AiError::ExcludedByPrivacyPolicy(format!(
+            "notebook '{parent_id}' is excluded"
+        )));
+    }
+    if settings.excluded_tags.is_empty() {
+        return Ok(());
+    }
+    let excluded_lower: Vec<(&str, String)> = settings
+        .excluded_tags
+        .iter()
+        .filter_map(|excluded| {
+            let ex_lower = excluded.trim().to_lowercase();
+            (!ex_lower.is_empty()).then_some((excluded.as_str(), ex_lower))
+        })
+        .collect();
+    if excluded_lower.is_empty() {
+        return Ok(());
+    }
+    for note_tag in tags {
+        let tag_lower = note_tag.trim().to_lowercase();
+        for &(excluded, ref ex_lower) in &excluded_lower {
+            if tag_matches_excluded_lower(&tag_lower, ex_lower) {
+                return Err(AiError::ExcludedByPrivacyPolicy(format!(
+                    "tag '{note_tag}' matches excluded tag '{excluded}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verifies that `note` is allowed to be processed by AI under both the unconditional
 /// encrypted-note prohibition and user-configured notebook/tag exclusions.
 ///
@@ -148,35 +249,7 @@ pub fn ensure_note_ai_allowed(note: &Note, settings: &AiSettings) -> Result<(), 
     if is_note_encrypted(note) {
         return Err(AiError::EncryptedNoteForbidden);
     }
-    if settings
-        .excluded_notebook_ids
-        .iter()
-        .any(|excluded| excluded == &note.parent_id)
-    {
-        return Err(AiError::ExcludedByPrivacyPolicy(format!(
-            "notebook '{}' is excluded",
-            note.parent_id
-        )));
-    }
-    for note_tag in &note.tags {
-        let tag_lower = note_tag.trim().to_ascii_lowercase();
-        for excluded in &settings.excluded_tags {
-            let ex_lower = excluded.trim().to_ascii_lowercase();
-            if ex_lower.is_empty() {
-                continue;
-            }
-            if tag_lower == ex_lower
-                || tag_lower
-                    .strip_prefix(&ex_lower)
-                    .is_some_and(|rest| rest.starts_with('/'))
-            {
-                return Err(AiError::ExcludedByPrivacyPolicy(format!(
-                    "tag '{note_tag}' matches excluded tag '{excluded}'"
-                )));
-            }
-        }
-    }
-    Ok(())
+    check_note_metadata_ai_allowed(&note.parent_id, &note.tags, settings)
 }
 
 /// Rejects a [`ConflictInfo`] if either the local or server body is encrypted ciphertext.

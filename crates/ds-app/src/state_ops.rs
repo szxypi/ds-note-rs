@@ -331,6 +331,7 @@ impl AppState {
         }
         self.active_note = Some(note);
         self.editor_dirty = false;
+        self.bump_ai_bg_revision();
         self.refresh_note_list();
         Ok(())
     }

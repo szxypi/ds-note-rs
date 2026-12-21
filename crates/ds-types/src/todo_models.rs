@@ -320,6 +320,12 @@ pub struct UserSetting {
     /// Collapsed sidebar stack names.
     #[serde(default)]
     pub collapsed_stacks: Vec<String>,
+    /// Whether the sidebar Tags section is collapsed.
+    #[serde(default)]
+    pub tags_section_collapsed: bool,
+    /// Collapsed nested sidebar tag paths (parent prefixes such as `"work"` or `"work/proj"`).
+    #[serde(default)]
+    pub collapsed_tags: Vec<String>,
     /// Expanded sidebar section identifiers.
     #[serde(default)]
     pub expanded_sections: Vec<String>,
@@ -381,6 +387,8 @@ impl Default for UserSetting {
             sort_by: default_sort_by(),
             sort_dir: default_sort_dir(),
             collapsed_stacks: Vec::new(),
+            tags_section_collapsed: false,
+            collapsed_tags: Vec::new(),
             expanded_sections: Vec::new(),
             window_width: default_window_width(),
             window_height: default_window_height(),
@@ -437,6 +445,9 @@ impl UserSetting {
         let mut seen_stacks = std::collections::HashSet::with_capacity(self.stack_order.len());
         self.stack_order
             .retain(|name| !name.trim().is_empty() && seen_stacks.insert(name.clone()));
+        let mut seen_tags = std::collections::HashSet::with_capacity(self.collapsed_tags.len());
+        self.collapsed_tags
+            .retain(|path| !path.trim().is_empty() && seen_tags.insert(path.clone()));
         self.ai.sanitize();
     }
 }
@@ -532,6 +543,28 @@ mod tests {
         assert_eq!(parsed.default_editor_mode, DefaultEditorMode::RichText);
         assert!(!parsed.md_focus_mode);
         assert!(parsed.md_auto_pair);
+        assert!(!parsed.tags_section_collapsed);
+        assert!(parsed.collapsed_tags.is_empty());
+    }
+
+    #[test]
+    fn tag_collapse_settings_round_trip_and_sanitize() {
+        let mut original = UserSetting {
+            tags_section_collapsed: true,
+            collapsed_tags: vec![
+                "work".to_owned(),
+                "  ".to_owned(),
+                "work".to_owned(),
+                "work/q1".to_owned(),
+            ],
+            ..UserSetting::default()
+        };
+        original.sanitize();
+        assert_eq!(original.collapsed_tags, vec!["work", "work/q1"]);
+        let json = serde_json::to_string(&original).expect("serialize UserSetting");
+        let restored: UserSetting = serde_json::from_str(&json).expect("deserialize UserSetting");
+        assert!(restored.tags_section_collapsed);
+        assert_eq!(restored.collapsed_tags, vec!["work", "work/q1"]);
     }
 
     #[test]

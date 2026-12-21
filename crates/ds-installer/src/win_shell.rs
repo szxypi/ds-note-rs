@@ -394,7 +394,7 @@ $ErrorActionPreference = 'Stop'
 $key = $env:DS_REG_KEY
 New-Item -Path $key -Force | Out-Null
 Set-ItemProperty -Path $key -Name 'DisplayName' -Value 'DS Note RS'
-Set-ItemProperty -Path $key -Name 'DisplayVersion' -Value '0.1.0'
+Set-ItemProperty -Path $key -Name 'DisplayVersion' -Value $env:DS_VER
 Set-ItemProperty -Path $key -Name 'Publisher' -Value 'ds-note-rs'
 Set-ItemProperty -Path $key -Name 'InstallLocation' -Value $env:DS_DIR
 Set-ItemProperty -Path $key -Name 'DisplayIcon' -Value $env:DS_ICON
@@ -408,6 +408,7 @@ New-ItemProperty -Path $key -Name 'EstimatedSize' -PropertyType DWord -Value ([i
         script,
         &[
             ("DS_REG_KEY", UNINSTALL_REG_KEY),
+            ("DS_VER", env!("CARGO_PKG_VERSION")),
             ("DS_DIR", &dir_str),
             ("DS_ICON", &icon_str),
             ("DS_UNINST", &uninst_exe),

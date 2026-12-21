@@ -95,7 +95,7 @@ impl DsNoteShell {
         let focused = window.is_window_active()
             && self.global_search_input.read(cx).focus_handle.is_focused(window);
         let empty = self.global_search_input.read(cx).text.is_empty();
-        let filtering = self.state.advanced_search_open;
+        let filtering = self.state.advanced_search_open || self.state.has_active_list_filters();
         let search = div()
             .id("global-search")
             .flex()
@@ -138,6 +138,65 @@ impl DsNoteShell {
                         .text_size(px(11.0)).text_color(theme.muted).child("Ctrl+Shift+F"),
                 )
             });
+
+        let ai_counts = self.state.ai_bg_queue_counts_cached();
+        let ai_queued = ai_counts.queued + ai_counts.running;
+        let ai_failed = ai_counts.failed;
+        let ai_badge_spec = if self.ai_bg_running || ai_queued > 0 {
+            Some((
+                "top-ai-bg-status-btn",
+                "icons/sparkles.svg",
+                format!(
+                    "{} ({ai_queued})",
+                    crate::ai_i18n::ai_t(locale, crate::ai_i18n::AiText::TopbarAiRunning)
+                ),
+                theme.primary,
+                theme.primary_soft,
+                theme.primary_border,
+            ))
+        } else if ai_failed > 0 {
+            Some((
+                "top-ai-bg-failed-btn",
+                "icons/warning.svg",
+                format!(
+                    "{} ({ai_failed})",
+                    crate::ai_i18n::ai_t(locale, crate::ai_i18n::AiText::TopbarAiFailed)
+                ),
+                theme.danger,
+                theme.danger_soft,
+                theme.danger,
+            ))
+        } else {
+            None
+        };
+        let ai_badge = match ai_badge_spec {
+            Some((id, icon, label, fg, bg, border)) => div()
+                .id(id)
+                .h(px(24.0))
+                .px_2p5()
+                .rounded_full()
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(fg)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ai_refresh_key_status();
+                    this.ai_ui.session.settings_section =
+                        crate::ai_state::AiSettingsSection::BgTasks;
+                    this.state.active_modal = Some(ActiveModal::Settings(SettingsTab::Ai));
+                    cx.notify();
+                }))
+                .child(svg_icon(icon, 12.0, fg))
+                .child(label)
+                .into_any_element(),
+            None => div().into_any_element(),
+        };
 
         let sync_badge = match &self.state.sync_status {
             SyncStatus::Idle if self.state.offline_demo_mode => div().into_any_element(),
@@ -274,6 +333,7 @@ impl DsNoteShell {
                     .when(!compact, |el| el.child(locale.pick("Filter", "筛选"))),
             )
             .child(drag_region("titlebar-drag-spacer").min_w(px(20.0)).flex_1())
+            .child(ai_badge)
             .child(sync_badge)
             .child(
                 tool_button("top-sync-btn", format!("{}  F5", tr(locale, "sync_now")), false, theme)

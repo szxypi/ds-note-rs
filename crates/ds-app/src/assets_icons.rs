@@ -163,6 +163,10 @@ pub const EXTRA_SVG_ASSETS: &[(&str, &[u8])] = &[
     ("icons/table-col-right.svg", line_icon!(r#"<rect x="3" y="3" width="10" height="18" rx="2"/><line x1="8" y1="3" x2="8" y2="21"/><line x1="16" y1="12" x2="21" y2="12"/><line x1="18.5" y1="9.5" x2="18.5" y2="14.5"/>"#)),
     ("icons/table-col-delete.svg", line_icon!(r#"<rect x="4" y="3" width="7" height="18" rx="1.5"/><path d="M15 9l6 6m0-6-6 6"/>"#)),
     ("icons/sparkles.svg", line_icon!(r#"<path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8zM5 2l.6 1.4L7 4l-1.4.6L5 6l-.6-1.4L3 4l1.4-.6z"/>"#)),
+    ("icons/check-square.svg", line_icon!(r#"<rect x="3" y="3" width="18" height="18" rx="3"/><polyline points="8 12 11 15 16 9"/>"#)),
+    ("icons/pause.svg", line_icon!(r#"<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>"#)),
+    ("icons/play.svg", line_icon!(r#"<polygon points="6 4 20 12 6 20 6 4"/>"#)),
+    ("icons/layers.svg", line_icon!(r#"<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/>"#)),
     ("icons/table-transpose.svg", line_icon!(r#"<path d="M4 17V7a2 2 0 0 1 2-2h10"/><path d="M14 2l3 3-3 3"/><path d="M20 7v10a2 2 0 0 1-2 2H8"/><path d="M10 22l-3-3 3-3"/>"#)),
 ];
 
@@ -197,6 +201,10 @@ mod tests {
             "icons/table-col-right.svg",
             "icons/table-col-delete.svg",
             "icons/table-transpose.svg",
+            "icons/check-square.svg",
+            "icons/pause.svg",
+            "icons/play.svg",
+            "icons/layers.svg",
         ];
 
         let mut seen = HashSet::new();

@@ -180,6 +180,143 @@ const fn locale_slot_index(locale: Locale) -> usize {
     }
 }
 
+impl Locale {
+    /// Human-readable native endonym (e.g. `"简体中文"`, `"日本語"`, `"Deutsch"`).
+    #[must_use]
+    pub const fn native_name(self) -> &'static str {
+        match self {
+            Self::En => "English",
+            Self::ZhCn => "简体中文",
+            Self::ZhTw => "繁體中文",
+            Self::Ja => "日本語",
+            Self::Ko => "한국어",
+            Self::De => "Deutsch",
+            Self::Fr => "Français",
+            Self::Es => "Español",
+            Self::It => "Italiano",
+            Self::Nl => "Nederlands",
+            Self::PtBr => "Português (Brasil)",
+            Self::PtPt => "Português (Portugal)",
+            Self::Ru => "Русский",
+            Self::Pl => "Polski",
+            Self::Cs => "Čeština",
+            Self::Da => "Dansk",
+            Self::Hu => "Magyar",
+            Self::No => "Norsk",
+            Self::Sv => "Svenska",
+            Self::Th => "ไทย",
+            Self::Tr => "Türkçe",
+        }
+    }
+
+    /// Standard English language name for unambiguous LLM prompting.
+    #[must_use]
+    pub const fn english_name(self) -> &'static str {
+        match self {
+            Self::En => "English",
+            Self::ZhCn => "Simplified Chinese",
+            Self::ZhTw => "Traditional Chinese",
+            Self::Ja => "Japanese",
+            Self::Ko => "Korean",
+            Self::De => "German",
+            Self::Fr => "French",
+            Self::Es => "Spanish",
+            Self::It => "Italian",
+            Self::Nl => "Dutch",
+            Self::PtBr => "Brazilian Portuguese",
+            Self::PtPt => "European Portuguese",
+            Self::Ru => "Russian",
+            Self::Pl => "Polish",
+            Self::Cs => "Czech",
+            Self::Da => "Danish",
+            Self::Hu => "Hungarian",
+            Self::No => "Norwegian",
+            Self::Sv => "Swedish",
+            Self::Th => "Thai",
+            Self::Tr => "Turkish",
+        }
+    }
+
+    /// Canonical BCP-47 language tag (e.g. `"zh-CN"`, `"pt-BR"`, `"ja"`).
+    #[must_use]
+    pub const fn bcp47(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::ZhCn => "zh-CN",
+            Self::ZhTw => "zh-TW",
+            Self::Ja => "ja",
+            Self::Ko => "ko",
+            Self::De => "de",
+            Self::Fr => "fr",
+            Self::Es => "es",
+            Self::It => "it",
+            Self::Nl => "nl",
+            Self::PtBr => "pt-BR",
+            Self::PtPt => "pt-PT",
+            Self::Ru => "ru",
+            Self::Pl => "pl",
+            Self::Cs => "cs",
+            Self::Da => "da",
+            Self::Hu => "hu",
+            Self::No => "no",
+            Self::Sv => "sv",
+            Self::Th => "th",
+            Self::Tr => "tr",
+        }
+    }
+
+    /// Concise descriptor passed in LLM instructions (e.g. `"Traditional Chinese (zh-TW)"`).
+    #[must_use]
+    pub fn ai_language_descriptor(self) -> String {
+        format!("{} ({})", self.english_name(), self.bcp47())
+    }
+
+    /// Parses a locale code, BCP-47 tag, or English/native language name strictly without silent fallback.
+    #[must_use]
+    pub fn parse_exact(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let lower = trimmed.to_lowercase().replace('_', "-");
+        match lower.as_str() {
+            "en" | "en-us" | "en-gb" | "english" | "英文" | "英语" => Some(Self::En),
+            "zh-cn" | "zh-hans" | "zh-sg" | "zh" | "chs" | "chinese"
+            | "simplified chinese" | "简体中文" | "中文" => Some(Self::ZhCn),
+            "zh-tw" | "zh-hant" | "zh-hk" | "zh-mo" | "cht"
+            | "traditional chinese" | "繁體中文" | "繁体中文" => Some(Self::ZhTw),
+            "ja" | "ja-jp" | "jp" | "japanese" | "日本語" | "日语" | "日文" => Some(Self::Ja),
+            "ko" | "ko-kr" | "kr" | "korean" | "한국어" | "韩语" | "韩文" => Some(Self::Ko),
+            "de" | "de-de" | "de-at" | "de-ch" | "german" | "deutsch" | "德语" | "德文" => {
+                Some(Self::De)
+            }
+            "fr" | "fr-fr" | "fr-ca" | "french" | "français" | "francais" | "法语" | "法文" => {
+                Some(Self::Fr)
+            }
+            "es" | "es-es" | "es-419" | "spanish" | "español" | "espanol" | "西班牙语" => {
+                Some(Self::Es)
+            }
+            "it" | "it-it" | "italian" | "italiano" | "意大利语" => Some(Self::It),
+            "nl" | "nl-nl" | "nl-be" | "dutch" | "nederlands" | "荷兰语" => Some(Self::Nl),
+            "pt-br" | "brazilian portuguese" | "português (brasil)" | "巴西葡萄牙语" => {
+                Some(Self::PtBr)
+            }
+            "pt" | "pt-pt" | "portuguese" | "european portuguese" | "português"
+            | "português (portugal)" | "葡萄牙语" => Some(Self::PtPt),
+            "ru" | "ru-ru" | "russian" | "русский" | "俄语" | "俄文" => Some(Self::Ru),
+            "pl" | "pl-pl" | "polish" | "polski" | "波兰语" => Some(Self::Pl),
+            "cs" | "cs-cz" | "czech" | "čeština" | "cestina" | "捷克语" => Some(Self::Cs),
+            "da" | "da-dk" | "danish" | "dansk" | "丹麦语" => Some(Self::Da),
+            "hu" | "hu-hu" | "hungarian" | "magyar" | "匈牙利语" => Some(Self::Hu),
+            "no" | "nb" | "nn" | "nb-no" | "norwegian" | "norsk" | "挪威语" => Some(Self::No),
+            "sv" | "sv-se" | "swedish" | "svenska" | "瑞典语" => Some(Self::Sv),
+            "th" | "th-th" | "thai" | "ไทย" | "泰语" => Some(Self::Th),
+            "tr" | "tr-tr" | "turkish" | "türkçe" | "turkce" | "土耳其语" => Some(Self::Tr),
+            _ => None,
+        }
+    }
+}
+
 fn apply_inverted_key_overrides(locale: Locale, map: &mut HashMap<String, String>) {
     match locale {
         Locale::En | Locale::ZhCn => {

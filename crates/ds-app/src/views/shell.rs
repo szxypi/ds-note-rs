@@ -114,6 +114,9 @@ pub struct DsNoteShell {
     pub md_preview_debounce_task: Option<Task<()>>,
     pub todo_save_debounce_task: Option<Task<()>>,
     pub pending_todo_ids: HashSet<ObjectId>,
+    pub ai_bg_running: bool,
+    pub ai_client_cache: Option<((bool, ds_types::AiProviderProfile, u64), ds_ai::AiClient)>,
+    pub ai_key_generation: u64,
     pub tray_tx: Option<flume::Sender<TrayCommand>>,
     pub _subscriptions: Vec<Subscription>,
 }
@@ -221,6 +224,9 @@ impl DsNoteShell {
             md_preview_debounce_task: None,
             todo_save_debounce_task: None,
             pending_todo_ids: HashSet::new(),
+            ai_bg_running: false,
+            ai_client_cache: None,
+            ai_key_generation: 0,
             tray_tx,
             _subscriptions: subs,
         };
@@ -493,6 +499,10 @@ impl Render for DsNoteShell {
             .on_action(cx.listener(|_, _: &ToggleFullscreen, w, _| w.toggle_fullscreen()))
             .on_action(cx.listener(|this, _: &DismissOrEscape, w, cx| {
                 if this.state.active_modal.is_some() {
+                    if matches!(this.state.active_modal, Some(ActiveModal::Ai(_))) {
+                        this.ai_ui.session.reset_workflows();
+                    }
+                    this.ai_ui.session.pending_bg_quick = None;
                     this.state.active_modal = None;
                     this.login_ui.clear_sensitive_inputs(cx);
                     this.dialog_ui.clear_sensitive_inputs(cx);

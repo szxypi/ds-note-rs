@@ -202,6 +202,7 @@ pub fn render_advanced_search_panel<T: 'static>(
     theme: &DsTheme,
     cx: &mut Context<T>,
     on_apply: impl Fn(&mut T, &mut Context<T>) + 'static,
+    on_clear: impl Fn(&mut T, &mut Context<T>) + 'static,
     on_select_nb: impl Fn(&mut T, Option<ObjectId>, &mut Context<T>) + Clone + 'static,
     on_toggle_intersect: impl Fn(&mut T, &ClickEvent, &mut Window, &mut Context<T>) + 'static,
     on_toggle_archive: impl Fn(&mut T, &ClickEvent, &mut Window, &mut Context<T>) + 'static,
@@ -292,12 +293,33 @@ pub fn render_advanced_search_panel<T: 'static>(
                 .border_t_1()
                 .border_color(theme.divider)
                 .bg(theme.sidebar_bg)
+                .flex()
+                .items_center()
+                .gap_2()
                 .child(
                     ui_button("adv-apply-btn", locale.pick("Apply Filter", "应用筛选"), true, theme)
                         .on_click(cx.listener(move |this, _, _, cx| on_apply(this, cx))),
+                )
+                .child(
+                    ui_button("adv-clear-btn", locale.pick("Clear Filters", "清除筛选"), false, theme)
+                        .on_click(cx.listener(move |this, _, _, cx| on_clear(this, cx))),
                 ),
         )
         .into_any_element()
+}
+
+fn selection_checkbox(checked: bool, theme: &DsTheme) -> Div {
+    div()
+        .size(px(16.0))
+        .flex_none()
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(if checked { theme.primary } else { theme.border })
+        .bg(if checked { theme.primary } else { theme.card_bg })
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(checked, |el| el.child(svg_icon("icons/check.svg", 11.0, theme.primary_fg)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -305,6 +327,7 @@ pub fn render_note_card(
     card_idx: usize,
     item: &CachedNoteListItem,
     selected: bool,
+    selection_mode: bool,
     selected_ids: &Arc<Vec<ObjectId>>,
     locale: UiLocale,
     theme: &DsTheme,
@@ -331,6 +354,7 @@ pub fn render_note_card(
         .gap_2(),
         note_id,
         selected,
+        selection_mode,
         selected_ids,
         locale,
         theme,
@@ -345,10 +369,17 @@ pub fn render_note_card(
             .gap_1()
             .child(
                 div()
-                    .text_size(px(12.0))
-                    .font_features(tabular_numerals())
-                    .text_color(theme.muted_subtle)
-                    .child(item.mtime_date.clone()),
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when(selection_mode, |el| el.child(selection_checkbox(selected, theme)))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_features(tabular_numerals())
+                            .text_color(theme.muted_subtle)
+                            .child(item.mtime_date.clone()),
+                    ),
             )
             .child(
                 div()
@@ -371,6 +402,7 @@ pub fn render_note_snippet(
     row_idx: usize,
     item: &CachedNoteListItem,
     selected: bool,
+    selection_mode: bool,
     selected_ids: &Arc<Vec<ObjectId>>,
     locale: UiLocale,
     theme: &DsTheme,
@@ -426,6 +458,7 @@ pub fn render_note_snippet(
                 .flex_none()
                 .items_center()
                 .gap_2()
+                .when(selection_mode, |el| el.child(selection_checkbox(selected, theme)))
                 .child(note_title_el(item, selected, theme).flex_1().min_w_0())
                 .when(item.encrypt, |el| el.child(svg_icon("icons/lock.svg", 14.0, theme.warning))),
         )
@@ -446,6 +479,7 @@ pub fn render_note_snippet(
             .flex_col(),
         note_id,
         selected,
+        selection_mode,
         selected_ids,
         locale,
         theme,
@@ -469,6 +503,7 @@ pub fn render_note_title_row(
     row_idx: usize,
     item: &CachedNoteListItem,
     selected: bool,
+    selection_mode: bool,
     selected_ids: &Arc<Vec<ObjectId>>,
     locale: UiLocale,
     theme: &DsTheme,
@@ -485,6 +520,7 @@ pub fn render_note_title_row(
         .size_full()
         .flex()
         .items_center()
+        .gap_2()
         .px_2p5()
         .rounded(px(6.0))
         .border_1()
@@ -495,6 +531,7 @@ pub fn render_note_title_row(
         })
         .when(selected, |el| el.bg(theme.selected_bg))
         .when(!selected, |el| el.hover(|s| s.bg(theme.card_hover_bg)))
+        .when(selection_mode, |el| el.child(selection_checkbox(selected, theme)))
         .child(
             div()
                 .id("note-title-row-label")
@@ -526,6 +563,7 @@ pub fn render_note_title_row(
             .flex_col(),
         note_id,
         selected,
+        selection_mode,
         selected_ids,
         locale,
         theme,
@@ -642,6 +680,7 @@ fn attach_note_interactions<E: InteractiveElement + StatefulInteractiveElement +
     el: E,
     note_id: ObjectId,
     selected: bool,
+    selection_mode: bool,
     selected_ids: &Arc<Vec<ObjectId>>,
     locale: UiLocale,
     theme: &DsTheme,
@@ -652,7 +691,7 @@ fn attach_note_interactions<E: InteractiveElement + StatefulInteractiveElement +
     let count = drag_ids.len();
     let preview_theme = theme.clone();
     // Defer collapsing an active multi-selection until click so dragging any selected note moves the whole batch.
-    let defer_collapse = selected && selected_ids.len() > 1;
+    let defer_collapse = !selection_mode && selected && selected_ids.len() > 1;
     let on_select = std::rc::Rc::new(on_select);
     let on_select_down = on_select.clone();
     let id_down = note_id.clone();
@@ -666,9 +705,10 @@ fn attach_note_interactions<E: InteractiveElement + StatefulInteractiveElement +
             cx.new(|_| DragPreviewView { count, locale, theme: t })
         })
         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
-            let has_mod = ev.modifiers.control || ev.modifiers.shift;
+            let ctrl = ev.modifiers.control || selection_mode;
+            let has_mod = ctrl || ev.modifiers.shift;
             if !defer_collapse || has_mod {
-                on_select_down(id_down.clone(), ev.modifiers.control, ev.modifiers.shift, cx);
+                on_select_down(id_down.clone(), ctrl, ev.modifiers.shift, cx);
             }
         });
     if defer_collapse {

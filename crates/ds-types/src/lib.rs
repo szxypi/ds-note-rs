@@ -15,8 +15,9 @@ pub mod todo_models;
 pub mod traits;
 
 pub use ai_models::{
-    AiPromptScope, AiPromptTemplate, AiProviderKind, AiProviderProfile, AiSettings,
-    is_loopback_endpoint,
+    AiBackgroundJob, AiBackgroundJobDraft, AiBgTaskKind, AiJobQueueCounts, AiJobStatus,
+    AiNoteTaskState, AiNoteTaskStatus, AiOutputLanguage, AiPromptScope, AiPromptTemplate,
+    AiProviderKind, AiProviderProfile, AiSettings, is_loopback_endpoint,
 };
 pub use error::{AppError, CryptoError, NsxError, ProtocolError, StorageError, SynoErrorCode};
 pub use id::{LocalPrefix, ObjectId, StackId, TagId};

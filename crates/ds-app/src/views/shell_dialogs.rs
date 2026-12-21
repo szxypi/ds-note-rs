@@ -423,6 +423,11 @@ impl DsNoteShell {
                     NewItemKind::Tag => {
                         if self.state.is_active_note_editable() {
                             self.state.add_tag_to_active_note(&name);
+                            if self.state.tags_section_collapsed {
+                                self.state.tags_section_collapsed = false;
+                                self.state.mark_sidebar_view_dirty();
+                                self.state.persist_ui_geometry();
+                            }
                             if self.editor_ui.block_list_state.item_count() > 0 {
                                 self.editor_ui.block_list_state.splice(0..1, 1);
                             }

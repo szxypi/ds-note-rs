@@ -9,11 +9,10 @@ use crate::fts5;
 use crate::migrations::{db_err, run_migrations};
 use crate::search_index::NoteSearchIndex;
 use crate::sqlite_batch::{BatchBlobEffects, apply_blob_cleanup, sync_note_content_blob};
+use crate::sqlite_entity_ops::save_note_in_tx;
 use crate::sqlite_mappers::{fetch_tags_map_for_notes, row_to_note_summary_with_tags};
-use crate::sqlite_mutations::{enqueue_in_tx, note_sync_action};
 use crate::sqlite_note_ops::{
     UpsertNoteOutcome, get_local_version_in_conn, list_local_versions_in_conn,
-    snapshot_previous_note_in_tx, upsert_note_and_fts_in_tx,
 };
 use crate::sqlite_search::{
     execute_search_sql, has_any_files_fts, load_search_attachment_flag, order_clause,
@@ -443,41 +442,24 @@ impl SqliteNoteStore {
         <Self as NoteStore>::delete_notebook(self, notebook_id, enqueue_sync)
     }
 
-    /// Saves a note revision with explicit conflict-check metadata and returns the sync queue ID.
+    /// Saves a note with orthogonal local-snapshot and remote-sync controls.
     ///
     /// # Errors
-    /// Returns [`StorageError`] if persistence or queue insertion fails.
-    pub fn save_note_revision(
+    /// Returns [`StorageError`] if persistence or optional queue insertion fails.
+    pub(crate) fn save_note_inner(
         &self,
         note: &Note,
-        expected_remote_ver: Option<&str>,
-    ) -> Result<i64, StorageError> {
+        record_snapshot: bool,
+        sync_ver: Option<Option<&str>>,
+    ) -> Result<Option<i64>, StorageError> {
         let mut conn = self.lock_conn()?;
         let capture = self.has_live_search_index();
         let tx = conn.transaction().map_err(db_err)?;
-        snapshot_previous_note_in_tx(&tx, note)?;
-        let outcome = upsert_note_and_fts_in_tx(&tx, note, capture)?;
-        let action = note_sync_action(note, outcome.existed);
-        let mut payload = serde_json::json!({
-            "object_id": note.object_id.as_str(),
-            "parent_id": note.parent_id.as_str(),
-            "title": note.title,
-            "ver": expected_remote_ver.unwrap_or(note.ver.as_str()),
-            "check_conflict": true,
-        });
-        if !outcome.removed_remote_files.is_empty()
-            && let Some(obj) = payload.as_object_mut()
-        {
-            obj.insert(
-                "deleted_attachments".into(),
-                serde_json::json!(outcome.removed_remote_files),
-            );
-        }
-        let queue_id = enqueue_in_tx(&tx, action, &note.object_id, &payload.to_string())?;
+        let (outcome, queue_id) =
+            save_note_in_tx(&tx, note, record_snapshot, sync_ver, capture)?;
         tx.commit().map_err(db_err)?;
         self.apply_note_upsert_to_index(&conn, note, &outcome);
         drop(conn);
-
         sync_note_content_blob(self.blobs.as_ref(), note)?;
         apply_blob_cleanup(
             self.blobs.as_ref(),
@@ -488,6 +470,27 @@ impl SqliteNoteStore {
             },
         )?;
         Ok(queue_id)
+    }
+
+    /// Saves a note update locally (without enqueueing sync) after recording a local version snapshot.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if persistence fails.
+    pub fn save_note_with_local_snapshot(&self, note: &Note) -> Result<(), StorageError> {
+        self.save_note_inner(note, true, None).map(|_| ())
+    }
+
+    /// Saves a note revision with explicit conflict-check metadata and returns the sync queue ID.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if persistence or queue insertion fails.
+    pub fn save_note_revision(
+        &self,
+        note: &Note,
+        expected_remote_ver: Option<&str>,
+    ) -> Result<i64, StorageError> {
+        self.save_note_inner(note, true, Some(expected_remote_ver))
+            .map(|id| id.unwrap_or(0))
     }
 
     /// Lists notes across all notebooks (optionally including archived notebooks).
@@ -878,6 +881,64 @@ impl SqliteNoteStore {
                     .prepare_cached(
                         "SELECT object_id FROM note
                          WHERE encrypt = 0 AND content = '' AND empty = 0
+                           AND substr(ltrim(brief, ' ' || char(9) || char(10) || char(13)), 1, 10) != 'U2FsdGVkX1'",
+                    )
+                    .map_err(db_err)?;
+                let crows = cstmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(db_err)?;
+                crows
+                    .map(|r| r.map(ObjectId::from))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?
+            } else {
+                Vec::new()
+            };
+            (out, blob_candidates)
+        };
+        if let Some(ref blobs) = self.blobs {
+            for id in blob_candidates {
+                if let Ok(bytes) = blobs.get_note_content(&id)
+                    && let Ok(html) = std::str::from_utf8(&bytes)
+                    && is_salted_ciphertext_str(html)
+                {
+                    out.insert(id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns IDs of notes that are read-only, recycled, archived, or encrypted.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Database`] if querying SQLite fails.
+    pub(crate) fn list_non_writable_or_encrypted_note_ids_inner(
+        &self,
+    ) -> Result<HashSet<ObjectId>, StorageError> {
+        let (mut out, blob_candidates) = {
+            let conn = self.lock_conn()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT object_id FROM note
+                     WHERE perm != 'rw' OR recycle != 0 OR archive != 0 OR encrypt != 0
+                        OR substr(ltrim(content, ' ' || char(9) || char(10) || char(13)), 1, 10) = 'U2FsdGVkX1'
+                        OR substr(ltrim(brief, ' ' || char(9) || char(10) || char(13)), 1, 10) = 'U2FsdGVkX1'",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(db_err)?;
+            let mut out = HashSet::new();
+            for r in rows {
+                out.insert(ObjectId::from(r.map_err(db_err)?));
+            }
+            let blob_candidates = if self.blobs.is_some() {
+                let mut cstmt = conn
+                    .prepare_cached(
+                        "SELECT object_id FROM note
+                         WHERE perm = 'rw' AND recycle = 0 AND archive = 0
+                           AND encrypt = 0 AND content = '' AND empty = 0
                            AND substr(ltrim(brief, ' ' || char(9) || char(10) || char(13)), 1, 10) != 'U2FsdGVkX1'",
                     )
                     .map_err(db_err)?;

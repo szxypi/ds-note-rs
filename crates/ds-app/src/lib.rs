@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ai_i18n;
 pub mod ai_ops;
 pub mod ai_state;
 pub mod assets;

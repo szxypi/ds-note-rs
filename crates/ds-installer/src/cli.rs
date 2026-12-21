@@ -174,7 +174,10 @@ fn is_windows_absolute_syntax(path: &Path) -> bool {
 }
 
 pub fn help_text() -> &'static str {
-    "DS Note RS 0.1.0 Setup\n\n\
+    concat!(
+        "DS Note RS ",
+        env!("CARGO_PKG_VERSION"),
+        " Setup\n\n\
 Usage: ds-note-rs-setup.exe [OPTIONS]\n\n\
 Options:\n  \
   --install-dir <PATH>   Install or uninstall directory (default: %LOCALAPPDATA%\\DSNoteRS)\n  \
@@ -184,6 +187,7 @@ Options:\n  \
   --no-launch            Do not launch DS Note RS after installation\n  \
   --uninstall            Uninstall DS Note RS (preserves user note data)\n  \
   -h, --help             Show this help message\n"
+    )
 }
 
 #[cfg(test)]

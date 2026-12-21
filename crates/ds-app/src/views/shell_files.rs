@@ -222,6 +222,8 @@ impl DsNoteShell {
         }
         if matches!(action, SettingsAction::SelectTab(crate::state::SettingsTab::Ai)) {
             self.ai_refresh_key_status();
+        } else if matches!(action, SettingsAction::SelectTab(_) | SettingsAction::Close) {
+            self.ai_ui.session.pending_bg_quick = None;
         }
         if matches!(action, SettingsAction::ApplyCustomFontFamily) {
             self.apply_custom_font_from_input(cx);

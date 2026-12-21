@@ -504,3 +504,357 @@ fn local_note_version_snapshots_record_coalesce_cap_remap_and_delete() {
     store.delete_note(&remote_id, true, false).unwrap();
     assert!(store.list_local_note_versions(&remote_id, 30).unwrap().is_empty());
 }
+
+#[test]
+fn ai_job_queue_and_note_state_lifecycle_persists_remaps_and_cleans_up() {
+    use ds_types::{
+        AiBackgroundJobDraft, AiBgTaskKind, AiJobStatus, AiNoteTaskStatus,
+    };
+
+    let store = SqliteNoteStore::open_in_memory().unwrap();
+    store
+        .save_notebook(
+            &Notebook {
+                object_id: ObjectId::from("nb_ai"),
+                remote_object_id: None,
+                title: "AI NB".to_owned(),
+                owner: OwnerInfo { uid: 1, display_name: "scott".to_owned() },
+                acl: None,
+                ver: "1".to_owned(),
+                mtime: 10,
+                ctime: 10,
+                preset: true,
+                stack: None,
+                archive: false,
+                perm: PermissionLevel::Rw,
+                items: 0,
+            },
+            false,
+        )
+        .unwrap();
+
+    let n1 = sample_note("loc_ai_1", "nb_ai", "Note 1", "<p>Body 1</p>", &[]);
+    let n2 = sample_note("loc_ai_2", "nb_ai", "Note 2", "<p>Body 2</p>", &[]);
+    store.save_note(&n1, false).unwrap();
+    store.save_note(&n2, false).unwrap();
+
+    // Enqueue deduplicates identical active jobs.
+    let added = store
+        .enqueue_ai_jobs(&[
+            AiBackgroundJobDraft {
+                note_id: n1.object_id.clone(),
+                kind: AiBgTaskKind::Tag,
+                target_lang: None,
+                overwrite_target: false,
+                prompt_id: None,
+                custom_instruction: None,
+            },
+            AiBackgroundJobDraft {
+                note_id: n1.object_id.clone(),
+                kind: AiBgTaskKind::Tag,
+                target_lang: None,
+                overwrite_target: false,
+                prompt_id: None,
+                custom_instruction: None,
+            },
+            AiBackgroundJobDraft {
+                note_id: n2.object_id.clone(),
+                kind: AiBgTaskKind::Summary,
+                target_lang: None,
+                overwrite_target: false,
+                prompt_id: None,
+                custom_instruction: None,
+            },
+        ])
+        .unwrap();
+    assert_eq!(added, 2);
+
+    // Claim first, simulate crash & reset running jobs back to queued.
+    let first = store.claim_next_ai_job().unwrap().expect("first job");
+    assert_eq!(first.note_id, n1.object_id);
+    assert_eq!(first.status, AiJobStatus::Running);
+    assert_eq!(store.reset_running_ai_jobs().unwrap(), 1);
+
+    // Re-claim and fail first job, then retry it.
+    let reclaimed = store.claim_next_ai_job().unwrap().unwrap();
+    store
+        .complete_ai_job(reclaimed.id, &reclaimed.note_id, reclaimed.kind, 123, Some("timeout"))
+        .unwrap();
+    let states = store.list_ai_note_states().unwrap();
+    assert_eq!(states.len(), 1);
+    assert_eq!(states[0].status, AiNoteTaskStatus::Failed);
+    assert_eq!(states[0].last_error, "timeout");
+
+    assert_eq!(store.retry_failed_ai_jobs(Some(AiBgTaskKind::Summary)).unwrap(), 0);
+    assert_eq!(store.retry_failed_ai_jobs(Some(AiBgTaskKind::Tag)).unwrap(), 1);
+
+    // Succeed both jobs cleanly.
+    for _ in 0..2 {
+        let j = store.claim_next_ai_job().unwrap().unwrap();
+        store
+            .complete_ai_job(j.id, &j.note_id, j.kind, 456, None)
+            .unwrap();
+    }
+    assert!(store.claim_next_ai_job().unwrap().is_none());
+
+    // Local-to-remote ID remap preserves AI note states and jobs.
+    let rem_id = ObjectId::from("1040_REMOTE_AI");
+    store.remap_local_id(&n1.object_id, &rem_id).unwrap();
+    let states_after_remap = store.list_ai_note_states().unwrap();
+    assert!(states_after_remap.iter().any(|s| s.note_id == rem_id));
+    assert!(!states_after_remap.iter().any(|s| s.note_id == n1.object_id));
+
+    // Enqueue translation job & cancel queued, then clear finished history.
+    assert_eq!(
+        store
+            .enqueue_ai_jobs(&[AiBackgroundJobDraft {
+                note_id: n2.object_id.clone(),
+                kind: AiBgTaskKind::Translate,
+                target_lang: Some("ja".to_owned()),
+                overwrite_target: false,
+                prompt_id: None,
+                custom_instruction: None,
+            }])
+            .unwrap(),
+        1
+    );
+    assert_eq!(store.cancel_queued_ai_jobs(Some(AiBgTaskKind::Translate)).unwrap(), 1);
+    assert_eq!(store.clear_finished_ai_jobs().unwrap(), 2);
+
+    // Permanent delete removes AI state for that note.
+    store.delete_note(&rem_id, true, false).unwrap();
+    let remaining_states = store.list_ai_note_states().unwrap();
+    assert_eq!(remaining_states.len(), 1);
+    assert_eq!(remaining_states[0].note_id, n2.object_id);
+}
+
+#[test]
+fn storage_ai_queue_counts_pruning_snapshot_and_freshness_helpers() {
+    use ds_types::AiJobQueueCounts;
+    use ds_types::{AiBackgroundJobDraft, AiBgTaskKind, AiNoteTaskStatus};
+
+    let store = SqliteNoteStore::open_in_memory().unwrap();
+    store
+        .save_notebook(
+            &Notebook {
+                object_id: ObjectId::from("nb_s"),
+                remote_object_id: None,
+                title: "S".to_owned(),
+                owner: OwnerInfo { uid: 1, display_name: "scott".to_owned() },
+                acl: None,
+                ver: "1".to_owned(),
+                mtime: 10,
+                ctime: 10,
+                preset: true,
+                stack: None,
+                archive: false,
+                perm: PermissionLevel::Rw,
+                items: 0,
+            },
+            false,
+        )
+        .unwrap();
+
+    let mut n = sample_note("loc_snap", "nb_s", "Initial", "<p>v1</p>", &[]);
+    n.mtime = 100;
+    store.save_note(&n, false).unwrap();
+    assert!(store.list_local_note_versions(&n.object_id, 10).unwrap().is_empty());
+
+    // save_note_with_local_snapshot records previous note locally without queueing sync.
+    n.content = "<p>v2</p>".to_owned();
+    n.mtime = 200;
+    store.save_note_with_local_snapshot(&n).unwrap();
+    assert_eq!(store.list_local_note_versions(&n.object_id, 10).unwrap().len(), 1);
+    assert_eq!(store.sync_queue_len().unwrap(), 0);
+
+    // advance_fresh_ai_note_states advances only fresh succeeded rows, not failed or stale ones.
+    store
+        .set_ai_note_state(&n.object_id, AiBgTaskKind::Tag, 200, None)
+        .unwrap();
+    store
+        .set_ai_note_state(&n.object_id, AiBgTaskKind::Summary, 100, None)
+        .unwrap();
+    store
+        .set_ai_note_state(&n.object_id, AiBgTaskKind::Title, 200, Some("err"))
+        .unwrap();
+    store
+        .advance_fresh_ai_note_states(&n.object_id, 200, 300)
+        .unwrap();
+    let states = store.list_ai_note_states().unwrap();
+    let by_kind = |k: AiBgTaskKind| states.iter().find(|s| s.kind == k).unwrap();
+    assert_eq!(by_kind(AiBgTaskKind::Tag).note_mtime, 300);
+    assert_eq!(by_kind(AiBgTaskKind::Summary).note_mtime, 100);
+    assert_eq!(by_kind(AiBgTaskKind::Title).status, AiNoteTaskStatus::Failed);
+    assert_eq!(by_kind(AiBgTaskKind::Title).note_mtime, 200);
+
+    // Non-writable / encrypted ID query.
+    let mut ro = sample_note("loc_ro", "nb_s", "RO", "<p>ro</p>", &[]);
+    ro.perm = PermissionLevel::Ro;
+    let mut enc = sample_note("loc_enc", "nb_s", "ENC", "U2FsdGVkX1abc", &[]);
+    enc.encrypt = true;
+    store.save_note(&ro, false).unwrap();
+    store.save_note(&enc, false).unwrap();
+    let blocked = store.list_non_writable_or_encrypted_note_ids().unwrap();
+    assert!(blocked.contains(&ro.object_id));
+    assert!(blocked.contains(&enc.object_id));
+    assert!(!blocked.contains(&n.object_id));
+
+    // >2,000 completed rows get pruned to cap 2,000 on complete_ai_job.
+    let drafts: Vec<_> = (0..2_005)
+        .map(|i| AiBackgroundJobDraft {
+            note_id: n.object_id.clone(),
+            kind: AiBgTaskKind::Translate,
+            target_lang: Some(format!("t-{i}")),
+            overwrite_target: false,
+            prompt_id: None,
+            custom_instruction: None,
+        })
+        .collect();
+    assert_eq!(store.enqueue_ai_jobs(&drafts).unwrap(), 2_005);
+    for _ in 0..2_005 {
+        let j = store.claim_next_ai_job().unwrap().unwrap();
+        store
+            .complete_ai_job(j.id, &j.note_id, j.kind, 300, None)
+            .unwrap();
+    }
+    assert_eq!(
+        store.ai_job_queue_counts().unwrap(),
+        AiJobQueueCounts {
+            queued: 0,
+            running: 0,
+            completed: 2_000,
+            failed: 0,
+        }
+    );
+
+    // list_failed_ai_job_note_ids filters strictly by kind.
+    store
+        .enqueue_ai_jobs(&[AiBackgroundJobDraft {
+            note_id: n.object_id.clone(),
+            kind: AiBgTaskKind::Translate,
+            target_lang: Some("ko".into()),
+            overwrite_target: false,
+            prompt_id: None,
+            custom_instruction: None,
+        }])
+        .unwrap();
+    let j = store.claim_next_ai_job().unwrap().unwrap();
+    store
+        .complete_ai_job(j.id, &j.note_id, j.kind, 300, Some("fail"))
+        .unwrap();
+    assert_eq!(
+        store.list_failed_ai_job_note_ids(AiBgTaskKind::Translate).unwrap(),
+        std::collections::HashSet::from([n.object_id.clone()])
+    );
+    assert!(store.list_failed_ai_job_note_ids(AiBgTaskKind::Tag).unwrap().is_empty());
+}
+
+#[test]
+fn ai_rewrite_jobs_persist_templates_dedup_and_migrate_v7_to_v8() {
+    use ds_types::{AiBackgroundJobDraft, AiBgTaskKind, AiJobStatus};
+
+    // Verify upgrading a V7 database with an existing queued job preserves the row cleanly.
+    let mut conn = Connection::open_in_memory().unwrap();
+    run_migrations(&mut conn).unwrap();
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_ai_job_active_unique;
+         ALTER TABLE ai_job_queue RENAME TO ai_job_queue_v8;
+         CREATE TABLE ai_job_queue (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             note_object_id TEXT NOT NULL,
+             task_kind TEXT NOT NULL,
+             target_lang TEXT NOT NULL DEFAULT '',
+             overwrite_target INTEGER NOT NULL DEFAULT 0,
+             status TEXT NOT NULL DEFAULT 'queued',
+             error_msg TEXT NOT NULL DEFAULT '',
+             created_at INTEGER NOT NULL DEFAULT 0,
+             updated_at INTEGER NOT NULL DEFAULT 0
+         );
+         DROP TABLE ai_job_queue_v8;
+         CREATE UNIQUE INDEX idx_ai_job_active_unique
+             ON ai_job_queue(note_object_id, task_kind, target_lang)
+             WHERE status IN ('queued', 'running');
+         INSERT INTO ai_job_queue (note_object_id, task_kind, target_lang, overwrite_target, status, error_msg, created_at, updated_at)
+             VALUES ('loc_v7', 'translate', 'en', 0, 'queued', '', 10, 10);
+         UPDATE meta SET value = '7' WHERE key = 'schema_version';
+         PRAGMA user_version = 7;",
+    )
+    .unwrap();
+    assert_eq!(current_schema_version(&conn).unwrap(), 7);
+    assert_eq!(run_migrations(&mut conn).unwrap(), CURRENT_SCHEMA_VERSION);
+    let preserved: (String, String, String, String) = conn
+        .query_row(
+            "SELECT note_object_id, task_kind, prompt_id, custom_instruction FROM ai_job_queue WHERE note_object_id = 'loc_v7'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(preserved, ("loc_v7".to_owned(), "translate".to_owned(), String::new(), String::new()));
+
+    // Verify rewrite job persistence, active deduplication, distinct template concurrency, and failure tracking.
+    let store = SqliteNoteStore::open_in_memory().unwrap();
+    let note_id = ObjectId::from("loc_rw_1");
+    let drafts = [
+        AiBackgroundJobDraft {
+            note_id: note_id.clone(),
+            kind: AiBgTaskKind::Rewrite,
+            target_lang: None,
+            overwrite_target: false,
+            prompt_id: Some("rewrite_polish".to_owned()),
+            custom_instruction: None,
+        },
+        // Exact duplicate must be ignored.
+        AiBackgroundJobDraft {
+            note_id: note_id.clone(),
+            kind: AiBgTaskKind::Rewrite,
+            target_lang: None,
+            overwrite_target: false,
+            prompt_id: Some("  rewrite_polish  ".to_owned()),
+            custom_instruction: Some("  ".to_owned()),
+        },
+        // Distinct custom template for the same note is allowed concurrently.
+        AiBackgroundJobDraft {
+            note_id: note_id.clone(),
+            kind: AiBgTaskKind::Rewrite,
+            target_lang: None,
+            overwrite_target: true,
+            prompt_id: Some("custom_formal".to_owned()),
+            custom_instruction: None,
+        },
+        // Custom ad-hoc instruction for the same note is also distinct.
+        AiBackgroundJobDraft {
+            note_id: note_id.clone(),
+            kind: AiBgTaskKind::Rewrite,
+            target_lang: None,
+            overwrite_target: false,
+            prompt_id: None,
+            custom_instruction: Some("Tighten paragraphs".to_owned()),
+        },
+    ];
+    assert_eq!(store.enqueue_ai_jobs(&drafts).unwrap(), 3);
+
+    let listed = store.list_ai_jobs(10).unwrap();
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed[0].prompt_id.as_deref(), Some("rewrite_polish"));
+    assert_eq!(listed[0].custom_instruction, None);
+    assert!(!listed[0].overwrite_target);
+    assert_eq!(listed[1].prompt_id.as_deref(), Some("custom_formal"));
+    assert!(listed[1].overwrite_target);
+    assert_eq!(listed[2].prompt_id, None);
+    assert_eq!(listed[2].custom_instruction.as_deref(), Some("Tighten paragraphs"));
+
+    let claimed = store.claim_next_ai_job().unwrap().unwrap();
+    assert_eq!(claimed.status, AiJobStatus::Running);
+    assert_eq!(claimed.kind, AiBgTaskKind::Rewrite);
+    assert_eq!(claimed.prompt_id.as_deref(), Some("rewrite_polish"));
+    store
+        .complete_ai_job(claimed.id, &claimed.note_id, claimed.kind, 99, Some("rate limit"))
+        .unwrap();
+    assert!(store.list_ai_note_states().unwrap().is_empty());
+    assert_eq!(
+        store.list_failed_ai_job_note_ids(AiBgTaskKind::Rewrite).unwrap(),
+        std::collections::HashSet::from([note_id.clone()])
+    );
+    assert_eq!(store.retry_failed_ai_jobs(Some(AiBgTaskKind::Rewrite)).unwrap(), 1);
+    assert!(store.list_failed_ai_job_note_ids(AiBgTaskKind::Rewrite).unwrap().is_empty());
+}

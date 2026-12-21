@@ -321,6 +321,69 @@ impl AiPromptTemplate {
 /// Persisted AI configuration nested inside [`crate::UserSetting`].
 ///
 /// Never contains plaintext API keys.
+/// Policy controlling which natural language AI tasks should write their output in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum AiOutputLanguage {
+    /// Automatically match the dominant language of the source note or selection.
+    #[default]
+    MatchSource,
+    /// Follow the active application UI locale (e.g. `zh-CN`, `ja`, `de`).
+    FollowAppLocale,
+    /// Always produce generated prose in an explicit language code or name (e.g. `"en"`, `"zh-CN"`, `"ja"`).
+    Specific {
+        /// Language tag (BCP-47 / locale code) or display language name.
+        code: String,
+    },
+}
+
+impl AiOutputLanguage {
+    /// Builds an explicit target output language policy.
+    #[must_use]
+    pub fn specific(code: impl Into<String>) -> Self {
+        Self::Specific { code: code.into() }
+    }
+
+    /// Parses user/CLI input (`auto`/`match`, `ui`/`app`, or a language code/name).
+    #[must_use]
+    pub fn from_user_input(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Self::MatchSource;
+        }
+        let lower = trimmed.to_lowercase();
+        match lower.as_str() {
+            "auto" | "match" | "match_source" | "match-source" | "source" => Self::MatchSource,
+            "ui" | "app" | "follow" | "follow_app" | "follow-app" | "follow_app_locale"
+            | "follow-app-locale" | "locale" => Self::FollowAppLocale,
+            _ => Self::Specific {
+                code: trimmed.to_owned(),
+            },
+        }
+    }
+
+    /// Trims custom language codes and falls back to `MatchSource` if blank.
+    pub fn sanitize(&mut self) {
+        if let Self::Specific { code } = self {
+            let trimmed = code.trim().to_owned();
+            if trimmed.is_empty() {
+                *self = Self::MatchSource;
+            } else {
+                *code = trimmed;
+            }
+        }
+    }
+
+    /// Returns the explicit language code when configured as `Specific`.
+    #[must_use]
+    pub fn specific_code(&self) -> Option<&str> {
+        match self {
+            Self::Specific { code } if !code.trim().is_empty() => Some(code.trim()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct AiSettings {
     /// Master switch for AI actions across UI and CLI.
@@ -344,6 +407,187 @@ pub struct AiSettings {
     /// Tag names (or nested prefixes) excluded from all AI processing.
     #[serde(default)]
     pub excluded_tags: Vec<String>,
+    /// Preferred output language policy for structured/generative AI tasks.
+    #[serde(default)]
+    pub output_language: AiOutputLanguage,
+    /// When `true`, pauses dequeuing and executing background AI tasks.
+    #[serde(default)]
+    pub bg_queue_paused: bool,
+    /// When `true`, background auto-tagging also moves notes into AI-suggested notebooks.
+    #[serde(default)]
+    pub bg_tags_auto_move: bool,
+}
+
+/// Kind of asynchronous background AI task queued for a note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiBgTaskKind {
+    Tag,
+    Summary,
+    Title,
+    Todos,
+    Translate,
+    Rewrite,
+}
+
+impl AiBgTaskKind {
+    /// Returns the canonical lowercase persistence identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tag => "tag",
+            Self::Summary => "summary",
+            Self::Title => "title",
+            Self::Todos => "todos",
+            Self::Translate => "translate",
+            Self::Rewrite => "rewrite",
+        }
+    }
+
+    /// Parses a persistence identifier into an [`AiBgTaskKind`].
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tag" | "tags" => Some(Self::Tag),
+            "summary" | "summarize" => Some(Self::Summary),
+            "title" => Some(Self::Title),
+            "todos" | "todo" => Some(Self::Todos),
+            "translate" | "translation" => Some(Self::Translate),
+            "rewrite" | "polish" => Some(Self::Rewrite),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this task kind maintains persistent per-note processed/failed status.
+    #[must_use]
+    pub const fn tracks_note_state(self) -> bool {
+        !matches!(self, Self::Translate | Self::Rewrite)
+    }
+
+    /// Returns `true` when executing this task kind requires write access to the target note.
+    #[must_use]
+    pub const fn requires_writable(self, overwrite_target: bool) -> bool {
+        matches!(self, Self::Tag | Self::Summary | Self::Title)
+            || (matches!(self, Self::Translate | Self::Rewrite) && overwrite_target)
+    }
+}
+
+/// Processing outcome tracked per `(note_id, task_kind)` for pending/failed/all filtering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiNoteTaskStatus {
+    Pending,
+    Succeeded,
+    Failed,
+}
+
+impl AiNoteTaskStatus {
+    /// Returns the canonical lowercase persistence identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Parses a persistence string into an [`AiNoteTaskStatus`].
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" => Some(Self::Pending),
+            "succeeded" | "done" | "ok" => Some(Self::Succeeded),
+            "failed" | "error" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// Persistent per-note AI processing record (`ai_note_state` table).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiNoteTaskState {
+    pub note_id: ObjectId,
+    pub kind: AiBgTaskKind,
+    pub status: AiNoteTaskStatus,
+    pub note_mtime: i64,
+    pub last_error: String,
+    pub updated_at: i64,
+}
+
+/// Lifecycle state of a queued background AI job (`ai_job_queue` table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiJobStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+}
+
+impl AiJobStatus {
+    /// Returns the canonical lowercase persistence identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Parses a persistence string into an [`AiJobStatus`].
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "completed" | "done" => Some(Self::Completed),
+            "failed" | "error" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// Input specification for enqueueing a persistent background AI job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiBackgroundJobDraft {
+    pub note_id: ObjectId,
+    pub kind: AiBgTaskKind,
+    pub target_lang: Option<String>,
+    pub overwrite_target: bool,
+    #[serde(default)]
+    pub prompt_id: Option<String>,
+    #[serde(default)]
+    pub custom_instruction: Option<String>,
+}
+
+/// Aggregate row counts across the persistent background AI job queue.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiJobQueueCounts {
+    pub queued: usize,
+    pub running: usize,
+    pub completed: usize,
+    pub failed: usize,
+}
+
+/// Persisted background AI job row (`ai_job_queue` table).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiBackgroundJob {
+    pub id: i64,
+    pub note_id: ObjectId,
+    pub kind: AiBgTaskKind,
+    pub target_lang: Option<String>,
+    pub overwrite_target: bool,
+    #[serde(default)]
+    pub prompt_id: Option<String>,
+    #[serde(default)]
+    pub custom_instruction: Option<String>,
+    pub status: AiJobStatus,
+    pub error_msg: String,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 impl AiSettings {
@@ -440,11 +684,51 @@ impl AiSettings {
         self.excluded_notebook_ids
             .retain(|id| !id.as_str().trim().is_empty() && seen_notebooks.insert(id.clone()));
 
+        self.output_language.sanitize();
+
         let mut seen_tags = HashSet::with_capacity(self.excluded_tags.len());
         self.excluded_tags.retain_mut(|tag| {
             *tag = tag.trim().to_owned();
-            !tag.is_empty() && seen_tags.insert(tag.to_ascii_lowercase())
+            !tag.is_empty() && seen_tags.insert(tag.to_lowercase())
         });
+    }
+
+    /// Adds or removes a notebook ID from [`Self::excluded_notebook_ids`].
+    pub fn set_notebook_excluded(&mut self, notebook_id: &ObjectId, excluded: bool) {
+        if excluded {
+            if !self.excluded_notebook_ids.iter().any(|id| id == notebook_id) {
+                self.excluded_notebook_ids.push(notebook_id.clone());
+            }
+        } else {
+            self.excluded_notebook_ids.retain(|id| id != notebook_id);
+        }
+    }
+
+    /// Adds a tag (or nested prefix) to [`Self::excluded_tags`] using Unicode case-insensitive dedup.
+    ///
+    /// Returns `true` if inserted.
+    pub fn add_excluded_tag(&mut self, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let lower = trimmed.to_lowercase();
+        if self.excluded_tags.iter().any(|t| t.trim().to_lowercase() == lower) {
+            return false;
+        }
+        self.excluded_tags.push(trimmed.to_owned());
+        true
+    }
+
+    /// Removes a tag from [`Self::excluded_tags`] using Unicode case-insensitive matching.
+    ///
+    /// Returns `true` if any entry was removed.
+    pub fn remove_excluded_tag(&mut self, raw: &str) -> bool {
+        let target = raw.trim().to_lowercase();
+        let before = self.excluded_tags.len();
+        self.excluded_tags
+            .retain(|t| t.trim().to_lowercase() != target);
+        self.excluded_tags.len() != before
     }
 }
 
@@ -530,6 +814,7 @@ mod tests {
                 "secret".to_owned(),
                 "  ".to_owned(),
             ],
+            ..AiSettings::default()
         };
 
         settings.sanitize();
@@ -551,5 +836,81 @@ mod tests {
         assert_eq!(settings.custom_prompts[0].name, "p1");
         assert_eq!(settings.excluded_notebook_ids, vec![ObjectId::from("nb1")]);
         assert_eq!(settings.excluded_tags, vec!["Secret".to_owned()]);
+    }
+
+    #[test]
+    fn ai_output_language_and_unicode_exclusions_behave_cleanly() {
+        assert_eq!(AiOutputLanguage::from_user_input("auto"), AiOutputLanguage::MatchSource);
+        assert_eq!(
+            AiOutputLanguage::from_user_input("follow"),
+            AiOutputLanguage::FollowAppLocale
+        );
+        assert_eq!(
+            AiOutputLanguage::from_user_input("follow-app"),
+            AiOutputLanguage::FollowAppLocale
+        );
+        assert_eq!(
+            AiOutputLanguage::from_user_input(" zh-TW "),
+            AiOutputLanguage::specific("zh-TW")
+        );
+
+        let mut settings = AiSettings {
+            output_language: AiOutputLanguage::Specific {
+                code: "  ja  ".to_owned(),
+            },
+            ..AiSettings::default()
+        };
+        settings.sanitize();
+        assert_eq!(settings.output_language.specific_code(), Some("ja"));
+
+        assert!(settings.add_excluded_tag("Übung"));
+        assert!(!settings.add_excluded_tag("übung"));
+        assert!(settings.remove_excluded_tag("ÜBUNG"));
+        assert!(settings.excluded_tags.is_empty());
+
+        let nb = ObjectId::from("nb-priv");
+        settings.set_notebook_excluded(&nb, true);
+        settings.set_notebook_excluded(&nb, true);
+        assert_eq!(settings.excluded_notebook_ids.len(), 1);
+        settings.set_notebook_excluded(&nb, false);
+        assert!(settings.excluded_notebook_ids.is_empty());
+    }
+
+    #[test]
+    fn ai_background_task_enums_parse_and_round_trip() {
+        for kind in [
+            AiBgTaskKind::Tag,
+            AiBgTaskKind::Summary,
+            AiBgTaskKind::Title,
+            AiBgTaskKind::Todos,
+            AiBgTaskKind::Translate,
+            AiBgTaskKind::Rewrite,
+        ] {
+            assert_eq!(AiBgTaskKind::parse_str(kind.as_str()), Some(kind));
+        }
+        assert_eq!(AiBgTaskKind::parse_str("polish"), Some(AiBgTaskKind::Rewrite));
+        assert!(!AiBgTaskKind::Translate.tracks_note_state());
+        assert!(!AiBgTaskKind::Rewrite.tracks_note_state());
+        assert!(AiBgTaskKind::Tag.tracks_note_state());
+        assert!(!AiBgTaskKind::Rewrite.requires_writable(false));
+        assert!(AiBgTaskKind::Rewrite.requires_writable(true));
+        assert!(!AiBgTaskKind::Translate.requires_writable(false));
+        assert!(AiBgTaskKind::Translate.requires_writable(true));
+
+        for st in [
+            AiNoteTaskStatus::Pending,
+            AiNoteTaskStatus::Succeeded,
+            AiNoteTaskStatus::Failed,
+        ] {
+            assert_eq!(AiNoteTaskStatus::parse_str(st.as_str()), Some(st));
+        }
+        for jst in [
+            AiJobStatus::Queued,
+            AiJobStatus::Running,
+            AiJobStatus::Completed,
+            AiJobStatus::Failed,
+        ] {
+            assert_eq!(AiJobStatus::parse_str(jst.as_str()), Some(jst));
+        }
     }
 }
