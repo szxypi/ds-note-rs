@@ -65,12 +65,9 @@ fn delete_and_restore_note_enqueue_sync_when_requested() {
     store.delete_note(&note.object_id, true, true).unwrap();
 
     let queue = store.list_pending_sync().unwrap();
-    assert_eq!(queue.len(), 3);
+    assert_eq!(queue.len(), 1);
     assert_eq!(queue[0].action, SyncActionKind::DeleteNote);
-    assert!(queue[0].payload_json.contains("\"recycle\":true"));
-    assert_eq!(queue[1].action, SyncActionKind::RestoreNote);
-    assert_eq!(queue[2].action, SyncActionKind::DeleteNote);
-    assert!(queue[2].payload_json.contains("\"recycle\":false"));
+    assert!(queue[0].payload_json.contains("\"recycle\":false"));
 }
 
 #[test]

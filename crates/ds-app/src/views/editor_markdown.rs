@@ -1,6 +1,7 @@
 //! Markdown source editor, styled Markdown preview, and 50/50 live split panes.
 
 use crate::i18n_ui::UiLocaleExt;
+use crate::pdf_cache::PdfInlinePreviewState;
 use crate::rich_model::RichBlock;
 use crate::rich_selection::RichBlockSelection;
 use crate::state::AppState;
@@ -10,6 +11,7 @@ use crate::views::editor_body::{
     EditorCtxTarget, EditorUiState, RcDragHoverBlockCb, RcEditorCtxCb, RcSelectBlockCb,
     render_attachments_section, render_editor_header,
 };
+use crate::views::pdf_viewer::PdfInlineCallbacks;
 use crate::views::widgets::{RcArgCb, RcClickCb, RcTwoArgCb};
 use ds_types::id::ObjectId;
 use ds_types::models::Note;
@@ -19,7 +21,7 @@ use gpui::{
 };
 
 /// Shared `Rc` callbacks used by the Markdown edit/preview/split panes.
-pub struct MdPaneCallbacks<T: 'static> {
+pub struct MdPaneCallbacks<'a, T: 'static> {
     pub on_toggle_meta: RcClickCb<T>,
     pub on_move_active_note: RcClickCb<T>,
     pub on_remove_tag: RcArgCb<T, String>,
@@ -29,6 +31,8 @@ pub struct MdPaneCallbacks<T: 'static> {
     pub on_open_attachment: RcTwoArgCb<T, ObjectId, String>,
     pub on_save_attachment: RcTwoArgCb<T, ObjectId, String>,
     pub on_remove_attachment: RcArgCb<T, ObjectId>,
+    pub pdf_previews: &'a [PdfInlinePreviewState],
+    pub pdf_cb: PdfInlineCallbacks<T>,
     pub on_select_block: RcSelectBlockCb<T>,
     pub on_drag_hover_block: RcDragHoverBlockCb<T>,
     pub on_editor_context_menu: RcEditorCtxCb<T>,
@@ -61,9 +65,13 @@ pub fn render_markdown_edit_pane<T: 'static>(
         .child(header)
         .child(render_md_source_canvas(ui));
     if !note.attachments.is_empty() {
+        let max_pdf_w = (theme.reading_width(state.settings.font_size) - (EDITOR_CONTENT_PAD + 8.0))
+            .clamp(560.0, 920.0);
         inner = inner.child(render_attachments_section(
             note,
+            &[],
             EDITOR_CONTENT_PAD,
+            max_pdf_w,
             editable,
             state.locale,
             theme,
@@ -72,6 +80,8 @@ pub fn render_markdown_edit_pane<T: 'static>(
             cb.on_open_attachment,
             cb.on_save_attachment,
             cb.on_remove_attachment,
+            &cb.pdf_cb,
+            cb.pdf_previews,
         ));
     }
     div()
@@ -117,7 +127,9 @@ pub fn render_markdown_preview_pane<T: 'static>(
     cb: MdPaneCallbacks<T>,
 ) -> AnyElement {
     let header = render_md_header(state, ui, note, nb_name, editable, theme, window, cx, &cb);
-    let preview_body = render_md_preview_blocks(state, ui, note, editable, theme, window, cx, &cb);
+    let max_content_w = (theme.reading_width(state.settings.font_size) - (EDITOR_CONTENT_PAD + 8.0))
+        .clamp(320.0, 920.0);
+    let preview_body = render_md_preview_blocks(state, ui, note, editable, max_content_w, theme, window, cx, &cb);
     div()
         .id("md-preview-scroll")
         .track_scroll(&ui.md_preview_scroll)
@@ -159,7 +171,9 @@ pub fn render_markdown_split_pane<T: 'static>(
 ) -> AnyElement {
     let locale = state.locale;
     let header = render_md_header(state, ui, note, nb_name, editable, theme, window, cx, &cb);
-    let preview_body = render_md_preview_blocks(state, ui, note, editable, theme, window, cx, &cb);
+    let max_content_w = (crate::views::shell_workspace::PaneWidths::new(state, window).editor * 0.5 - 48.0)
+        .clamp(260.0, 820.0);
+    let preview_body = render_md_preview_blocks(state, ui, note, editable, max_content_w, theme, window, cx, &cb);
     let ctx_edit = cb.on_editor_context_menu.clone();
 
     div()
@@ -290,6 +304,7 @@ fn render_md_preview_blocks<T: 'static>(
     ui: &EditorUiState,
     note: &Note,
     editable: bool,
+    max_content_w: f32,
     theme: &DsTheme,
     window: &Window,
     cx: &mut Context<T>,
@@ -325,6 +340,14 @@ fn render_md_preview_blocks<T: 'static>(
         } else {
             None
         };
+        let pdf_preview = if let RichBlock::InlinePdf { pdf_ref, .. } = block.as_ref() {
+            note.attachments
+                .values()
+                .find(|a| crate::views::shell_pdf::attachment_matches_pdf_ref(a, pdf_ref))
+                .and_then(|a| cb.pdf_previews.iter().find(|p| p.file_id == a.file_id))
+        } else {
+            None
+        };
         let sel_cb = cb.on_select_block.clone();
         let drag_cb = cb.on_drag_hover_block.clone();
         let chk_cb = cb.on_toggle_check.clone();
@@ -339,6 +362,7 @@ fn render_md_preview_blocks<T: 'static>(
             editable,
             state.locale,
             ui.hydrating_images,
+            max_content_w,
             find_query_s.as_deref(),
             active_occ.as_ref(),
             idx,
@@ -352,6 +376,7 @@ fn render_md_preview_blocks<T: 'static>(
             ui.active_table_cell.filter(|_| ui.active_block_idx == idx),
             &ui.block_input,
             img,
+            pdf_preview,
             theme,
             cx,
             move |this, i, cell, ev, w, cx| sel_cb(this, i, cell, ev, w, cx),
@@ -359,6 +384,7 @@ fn render_md_preview_blocks<T: 'static>(
             move |_, _, _, _, _| {},
             move |this, i, cx| chk_cb(this, i, cx),
             move |this, t, r, cx| img_cb(this, t, r, cx),
+            Some(&cb.pdf_cb),
             move |this, u, cx| link_cb(this, u, cx),
             move |this, target, lnk, x, y, cx| ctx_cb(this, target, lnk, x, y, cx),
             move |this, txt, cx| copy_cb(this, txt, cx),
@@ -367,9 +393,18 @@ fn render_md_preview_blocks<T: 'static>(
     }
 
     if !note.attachments.is_empty() {
+        let inline_pdf_refs: Vec<String> = blocks
+            .iter()
+            .filter_map(|b| match b.as_ref() {
+                RichBlock::InlinePdf { pdf_ref, .. } => Some(pdf_ref.clone()),
+                _ => None,
+            })
+            .collect();
         col = col.child(render_attachments_section(
             note,
+            &inline_pdf_refs,
             EDITOR_CONTENT_PAD,
+            max_content_w,
             editable,
             state.locale,
             theme,
@@ -378,6 +413,8 @@ fn render_md_preview_blocks<T: 'static>(
             cb.on_open_attachment.clone(),
             cb.on_save_attachment.clone(),
             cb.on_remove_attachment.clone(),
+            &cb.pdf_cb,
+            cb.pdf_previews,
         ));
     }
     col
@@ -391,6 +428,7 @@ pub(crate) fn md_preview_block_style<'a>(
     editable: bool,
     locale: crate::i18n_ui::UiLocale,
     image_loading: bool,
+    max_content_width: f32,
     find_query: Option<&'a str>,
     active_occ: Option<&crate::rich_find::BlockMatch>,
     idx: usize,
@@ -403,7 +441,7 @@ pub(crate) fn md_preview_block_style<'a>(
         editable,
         locale,
         image_loading,
-        max_image_width: 820.0,
+        max_image_width: max_content_width,
         find_query,
         is_active_find_block: active_occ.is_some_and(|o| o.block_idx == idx),
         active_find_cell: active_occ
@@ -429,6 +467,7 @@ mod tests {
             false,
             UiLocale::En,
             false,
+            640.0,
             Some("test"),
             None,
             0,
@@ -437,7 +476,7 @@ mod tests {
         assert!(!ro.editable);
         assert!(!ro.show_gutter);
         assert!(ro.highlight_match);
-        assert_eq!(ro.max_image_width, 820.0);
+        assert_eq!(ro.max_image_width, 640.0);
     }
 
     #[test]
@@ -449,6 +488,7 @@ mod tests {
             true,
             UiLocale::En,
             false,
+            820.0,
             None,
             None,
             0,

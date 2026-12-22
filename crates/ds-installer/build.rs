@@ -90,9 +90,9 @@ fn compile_windows_resources(out_dir: &Path, ico_path: &Path) {
     let rc_path = out_dir.join("ds_note_rs_setup.rc");
     let res_path = out_dir.join("ds_note_rs_setup.res");
 
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.0".to_owned());
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.0".to_owned());
     let ver_major = env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".to_owned());
-    let ver_minor = env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "2".to_owned());
+    let ver_minor = env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "3".to_owned());
     let ver_patch = env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".to_owned());
 
     let manifest_content = format!(

@@ -9,8 +9,10 @@
 //!    pending queue entries when an offline entity is created on the server.
 
 use crate::migrations::db_err;
-use ds_types::{ObjectId, StorageError, SyncActionKind, SyncQueueItem};
-use rusqlite::{Connection, Transaction, params};
+use ds_types::{
+    ConflictMarkResult, ObjectId, StorageError, SyncActionKind, SyncConflictRecord, SyncQueueItem,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 
@@ -127,9 +129,9 @@ pub fn list_all(conn: &Connection) -> Result<Vec<SyncQueueItem>, StorageError> {
 
 /// Returns the oldest eligible sync queue item ready at `now_epoch` without head-of-line deadlock.
 ///
-/// Items in backoff (`next_retry_at > now_epoch`) block only subsequent items targeting
-/// the same `source_id` or referencing a blocked local ID in their JSON payload, while
-/// independent items later in the queue remain eligible for immediate execution.
+/// Items in backoff (`next_retry_at > now_epoch`) or quarantined in `status = 'conflict'`
+/// block only subsequent items targeting the same `source_id` or referencing a blocked local ID
+/// in their JSON payload, while independent items later in the queue remain eligible for execution.
 ///
 /// # Errors
 /// Returns [`StorageError`] if reading the queue fails.
@@ -137,9 +139,21 @@ pub fn peek_eligible_head(
     conn: &Connection,
     now_epoch: i64,
 ) -> Result<Option<SyncQueueItem>, StorageError> {
+    Ok(peek_eligible_head_with_revision(conn, now_epoch)?.map(|(item, _)| item))
+}
+
+/// Returns the oldest eligible sync queue item alongside its monotonic `revision`.
+///
+/// # Errors
+/// Returns [`StorageError`] if reading the queue fails.
+pub fn peek_eligible_head_with_revision(
+    conn: &Connection,
+    now_epoch: i64,
+) -> Result<Option<(SyncQueueItem, i64)>, StorageError> {
     let mut stmt = conn
         .prepare_cached(
-            "SELECT id, action, source, data, ctime, retry_count, next_retry_at, last_error
+            "SELECT id, action, source, data, ctime, retry_count, next_retry_at,
+                    last_error, revision, status
              FROM sync
              ORDER BY id ASC",
         )
@@ -157,10 +171,12 @@ pub fn peek_eligible_head(
         let retry_i64: i64 = row.get(5).map_err(db_err)?;
         let next_retry_at: i64 = row.get(6).map_err(db_err)?;
         let last_error: Option<String> = row.get(7).map_err(db_err)?;
+        let revision: i64 = row.get(8).map_err(db_err)?;
+        let status: String = row.get(9).map_err(db_err)?;
 
         let refs = extract_referenced_local_ids(&payload_json);
 
-        if next_retry_at > now_epoch {
+        if status == "conflict" || next_retry_at > now_epoch {
             blocked_ids.insert(source_raw);
             continue;
         }
@@ -183,7 +199,7 @@ pub fn peek_eligible_head(
             next_retry_at,
             last_error,
         };
-        return Ok(Some(item));
+        return Ok(Some((item, revision)));
     }
 
     Ok(None)
@@ -205,7 +221,7 @@ pub fn mark_retry(
              SET retry_count = retry_count + 1,
                  next_retry_at = ?1,
                  last_error = ?2
-             WHERE id = ?3",
+             WHERE id = ?3 AND status != 'conflict'",
         )
         .map_err(db_err)?;
     let affected = stmt
@@ -213,6 +229,15 @@ pub fn mark_retry(
         .map_err(db_err)?;
 
     if affected == 0 {
+        let status: Option<String> = conn
+            .prepare_cached("SELECT status FROM sync WHERE id = ?1")
+            .map_err(db_err)?
+            .query_row(params![queue_id], |r| r.get(0))
+            .optional()
+            .map_err(db_err)?;
+        if status.as_deref() == Some("conflict") {
+            return Ok(());
+        }
         return Err(StorageError::NotFound(format!("sync item {queue_id}")));
     }
     Ok(())
@@ -230,7 +255,230 @@ pub fn complete(conn: &Connection, queue_id: i64) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Completes `queue_id` only if its `revision` still equals `expected_revision`;
+/// otherwise leaves the row pending with already-pushed state stripped.
+pub(crate) fn complete_checked_in_tx(
+    tx: &Transaction<'_>,
+    queue_id: i64,
+    expected_revision: i64,
+    sent_deleted_attachments: &[String],
+    remapped_from_create: bool,
+) -> Result<bool, StorageError> {
+    let row: Option<(String, String, String, i64, String)> = tx
+        .prepare_cached("SELECT action, source, data, revision, status FROM sync WHERE id = ?1")
+        .map_err(db_err)?
+        .query_row(params![queue_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+            ))
+        })
+        .optional()
+        .map_err(db_err)?;
+
+    let Some((action_raw, source, payload_json, current_revision, status)) = row else {
+        return Ok(true);
+    };
+    // A row quarantined by another runner (possible after a lease handover) must not be
+    // completed or silently rewritten back to pending by a stale in-flight push.
+    if status == "conflict" {
+        return Ok(false);
+    }
+    if current_revision == expected_revision {
+        complete(tx, queue_id)?;
+        return Ok(true);
+    }
+
+    let mut action = str_to_action(&action_raw)?;
+    if remapped_from_create {
+        action = match action {
+            SyncActionKind::CreateNote => SyncActionKind::SetNote,
+            SyncActionKind::CreateNoteWithFile => SyncActionKind::SetNoteWithFile,
+            SyncActionKind::CreateNotebook => SyncActionKind::SetNotebook,
+            SyncActionKind::CreateSmart => SyncActionKind::SetSmart,
+            SyncActionKind::CreateTodo => SyncActionKind::SetTodo,
+            other => other,
+        };
+    }
+
+    let sent_set: HashSet<&str> = sent_deleted_attachments
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let latest_ver: Option<String> = tx
+        .prepare_cached("SELECT ver FROM note WHERE object_id = ?1")
+        .map_err(db_err)?
+        .query_row(params![source], |r| r.get::<_, String>(0))
+        .optional()
+        .map_err(db_err)?
+        .filter(|v| !v.is_empty());
+
+    let next_payload = match serde_json::from_str::<Value>(&payload_json) {
+        Ok(Value::Object(mut map)) => {
+            if !sent_set.is_empty()
+                && let Some(Value::Array(arr)) = map.get_mut("deleted_attachments")
+            {
+                arr.retain(|v| v.as_str().is_none_or(|s| !sent_set.contains(s)));
+                if arr.is_empty() {
+                    map.remove("deleted_attachments");
+                }
+            }
+            if let Some(ver) = latest_ver {
+                map.insert("ver".into(), Value::String(ver));
+            }
+            Value::Object(map).to_string()
+        }
+        _ => payload_json,
+    };
+
+    let next_action_str = action_to_str(action)?;
+    tx.prepare_cached(
+        "UPDATE sync
+         SET action = ?1,
+             data = ?2,
+             retry_count = 0,
+             next_retry_at = 0,
+             status = 'pending',
+             conflict_json = NULL,
+             last_error = NULL
+         WHERE id = ?3",
+    )
+    .map_err(db_err)?
+    .execute(params![next_action_str, next_payload, queue_id])
+    .map_err(db_err)?;
+    Ok(false)
+}
+
+/// Quarantines `queue_id` as `status = 'conflict'` when `revision == expected_revision`
+/// and the row is still `'pending'`.
+pub(crate) fn mark_conflict(
+    conn: &mut Connection,
+    queue_id: i64,
+    expected_revision: i64,
+    record: &SyncConflictRecord,
+) -> Result<ConflictMarkResult, StorageError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(db_err)?;
+    let row: Option<(i64, String)> = tx
+        .prepare_cached("SELECT revision, status FROM sync WHERE id = ?1")
+        .map_err(db_err)?
+        .query_row(params![queue_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(db_err)?;
+    if row
+        .as_ref()
+        .is_none_or(|(rev, status)| *rev != expected_revision || status != "pending")
+    {
+        return Ok(ConflictMarkResult::StaleRevision);
+    }
+    let json = serde_json::to_string(record).map_err(|e| StorageError::Serde(e.to_string()))?;
+    let affected = tx
+        .prepare_cached(
+            "UPDATE sync
+             SET status = 'conflict',
+                 conflict_json = ?1,
+                 last_error = '1064 NoteConflict',
+                 retry_count = 0,
+                 next_retry_at = 0
+             WHERE id = ?2 AND revision = ?3 AND status != 'conflict'",
+        )
+        .map_err(db_err)?
+        .execute(params![json, queue_id, expected_revision])
+        .map_err(db_err)?;
+    tx.commit().map_err(db_err)?;
+    if affected == 0 {
+        Ok(ConflictMarkResult::StaleRevision)
+    } else {
+        Ok(ConflictMarkResult::Quarantined)
+    }
+}
+
+/// Lists all quarantined conflict records in FIFO (`id ASC`) order.
+pub(crate) fn list_conflicts(conn: &Connection) -> Result<Vec<SyncConflictRecord>, StorageError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id, conflict_json FROM sync
+             WHERE status = 'conflict' AND conflict_json IS NOT NULL
+             ORDER BY id ASC",
+        )
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+        .map_err(db_err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (qid, raw) = row.map_err(db_err)?;
+        if let Ok(mut rec) = serde_json::from_str::<SyncConflictRecord>(&raw) {
+            rec.queue_id = qid;
+            out.push(rec);
+        }
+    }
+    Ok(out)
+}
+
+/// Loads the quarantined conflict record for `note_id`, if any.
+pub(crate) fn get_conflict_for_note(
+    conn: &Connection,
+    note_id: &ObjectId,
+) -> Result<Option<SyncConflictRecord>, StorageError> {
+    let row: Option<(i64, String)> = conn
+        .prepare_cached(
+            "SELECT id, conflict_json FROM sync
+             WHERE source = ?1 AND status = 'conflict' AND conflict_json IS NOT NULL
+             ORDER BY id ASC
+             LIMIT 1",
+        )
+        .map_err(db_err)?
+        .query_row(params![note_id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(db_err)?;
+    Ok(row.and_then(|(qid, raw)| {
+        let mut rec = serde_json::from_str::<SyncConflictRecord>(&raw).ok()?;
+        rec.queue_id = qid;
+        Some(rec)
+    }))
+}
+
+/// Removes any quarantined conflict rows targeting `note_id`.
+pub(crate) fn clear_conflict_for_note(
+    conn: &Connection,
+    note_id: &ObjectId,
+) -> Result<usize, StorageError> {
+    conn.prepare_cached("DELETE FROM sync WHERE source = ?1 AND status = 'conflict'")
+        .map_err(db_err)?
+        .execute(params![note_id.as_str()])
+        .map_err(db_err)
+}
+
+/// Returns the number of queued mutations excluding quarantined conflict rows.
+pub(crate) fn pending_non_conflict_len(conn: &Connection) -> Result<usize, StorageError> {
+    let count: i64 = conn
+        .prepare_cached("SELECT COUNT(*) FROM sync WHERE status != 'conflict'")
+        .map_err(db_err)?
+        .query_row([], |row| row.get(0))
+        .map_err(db_err)?;
+    Ok(usize::try_from(count.max(0)).unwrap_or(0))
+}
+
+/// Returns the number of quarantined conflict rows currently in `sync`.
+pub(crate) fn conflict_count(conn: &Connection) -> Result<usize, StorageError> {
+    let count: i64 = conn
+        .prepare_cached(
+            "SELECT COUNT(*) FROM sync WHERE status = 'conflict' AND conflict_json IS NOT NULL",
+        )
+        .map_err(db_err)?
+        .query_row([], |row| row.get(0))
+        .map_err(db_err)?;
+    Ok(usize::try_from(count.max(0)).unwrap_or(0))
+}
+
 /// Clears transient retry counters and backoff timestamps so recovery can retry immediately.
+///
+/// Quarantined conflict rows remain paused until explicitly resolved or superseded by a local edit.
 ///
 /// # Errors
 /// Returns [`StorageError::Database`] if updating the queue fails.
@@ -240,7 +488,7 @@ pub fn reset_backoff(conn: &Connection) -> Result<usize, StorageError> {
             "UPDATE sync
              SET retry_count = 0,
                  next_retry_at = 0
-             WHERE retry_count > 0 OR next_retry_at > 0",
+             WHERE status != 'conflict' AND (retry_count > 0 OR next_retry_at > 0)",
         )
         .map_err(db_err)?;
     stmt.execute([]).map_err(db_err)
@@ -259,6 +507,8 @@ pub(crate) fn pending_source_ids_in_tx(
     rows.collect::<Result<HashSet<String>, _>>().map_err(db_err)
 }
 
+const NOTE_ENTITY_ACTIONS_SQL: &str = "('create_note','create_note_with_file','set_note','set_note_with_file','delete_note','restore_note','copy_note')";
+
 /// Deletes all pending `sync` rows targeting `source_id`.
 pub(crate) fn delete_for_source_in_tx(
     tx: &Transaction<'_>,
@@ -268,6 +518,48 @@ pub(crate) fn delete_for_source_in_tx(
         .map_err(db_err)?
         .execute(params![source_id.as_str()])
         .map_err(db_err)
+}
+
+/// Deletes note-entity mutations (and any quarantined conflict row) targeting `note_id`,
+/// preserving orthogonal shortcut and permission rows sharing the same `source`.
+pub(crate) fn delete_note_actions_for_source_in_tx(
+    tx: &Transaction<'_>,
+    note_id: &ObjectId,
+) -> Result<usize, StorageError> {
+    let sql = format!(
+        "DELETE FROM sync WHERE source = ?1 AND (status = 'conflict' OR action IN {NOTE_ENTITY_ACTIONS_SQL})"
+    );
+    tx.prepare_cached(&sql)
+        .map_err(db_err)?
+        .execute(params![note_id.as_str()])
+        .map_err(db_err)
+}
+
+/// Returns `true` if `note_id` has a note-entity mutation (or quarantined conflict row),
+/// ignoring orthogonal shortcut and permission rows and optionally excluding `exclude_queue_id`.
+pub(crate) fn has_note_sync_for_source_in_tx(
+    tx: &Transaction<'_>,
+    note_id: &ObjectId,
+    exclude_queue_id: Option<i64>,
+) -> Result<bool, StorageError> {
+    let exists: bool = if let Some(excluded) = exclude_queue_id {
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM sync WHERE source = ?1 AND id != ?2 AND (status = 'conflict' OR action IN {NOTE_ENTITY_ACTIONS_SQL}))"
+        );
+        tx.prepare_cached(&sql)
+            .map_err(db_err)?
+            .query_row(params![note_id.as_str(), excluded], |row| row.get(0))
+            .map_err(db_err)?
+    } else {
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM sync WHERE source = ?1 AND (status = 'conflict' OR action IN {NOTE_ENTITY_ACTIONS_SQL}))"
+        );
+        tx.prepare_cached(&sql)
+            .map_err(db_err)?
+            .query_row(params![note_id.as_str()], |row| row.get(0))
+            .map_err(db_err)?
+    };
+    Ok(exists)
 }
 
 /// Returns `true` if `source_id` has any pending row matching `actions`.
@@ -320,7 +612,11 @@ fn update_queued_row_in_tx(
              data = ?2,
              ctime = ?3,
              retry_count = 0,
-             next_retry_at = 0
+             next_retry_at = 0,
+             revision = revision + 1,
+             status = 'pending',
+             conflict_json = NULL,
+             last_error = NULL
          WHERE id = ?4",
     )
     .map_err(db_err)?
@@ -389,18 +685,17 @@ fn merge_set_note_payload(existing_json: &str, incoming_json: &str) -> String {
 
     let mut deleted: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for src in [existing_val.as_ref(), None] {
-        if let Some(arr) = src
-            .and_then(|v| v.get("deleted_attachments"))
-            .and_then(Value::as_array)
-        {
-            for item in arr {
-                if let Some(s) = item.as_str()
-                    && !s.is_empty()
-                    && seen.insert(s.to_owned())
-                {
-                    deleted.push(s.to_owned());
-                }
+    if let Some(arr) = existing_val
+        .as_ref()
+        .and_then(|v| v.get("deleted_attachments"))
+        .and_then(Value::as_array)
+    {
+        for item in arr {
+            if let Some(s) = item.as_str()
+                && !s.is_empty()
+                && seen.insert(s.to_owned())
+            {
+                deleted.push(s.to_owned());
             }
         }
     }
@@ -423,6 +718,22 @@ fn merge_set_note_payload(existing_json: &str, incoming_json: &str) -> String {
 
 /// Inserts a sync queue mutation transactionally while coalescing redundant offline edits
 /// and cancelling local-only create+delete cycles that would otherwise deadlock sync.
+pub(crate) fn find_coalescable_row(
+    existing: &[(i64, SyncActionKind, String)],
+    matches_target: impl Fn(SyncActionKind) -> bool,
+    is_barrier: impl Fn(SyncActionKind) -> bool,
+) -> Option<&(i64, SyncActionKind, String)> {
+    for row in existing.iter().rev() {
+        if matches_target(row.1) {
+            return Some(row);
+        }
+        if is_barrier(row.1) {
+            return None;
+        }
+    }
+    None
+}
+
 pub(crate) fn enqueue_coalesced_in_tx(
     tx: &Transaction<'_>,
     item: &SyncQueueItem,
@@ -457,22 +768,21 @@ pub(crate) fn enqueue_coalesced_in_tx(
                 update_queued_row_in_tx(tx, *id, next_act, &item.payload_json, item.ctime)?;
                 return Ok(*id);
             }
-            if let Some((last_id, last_act, last_data)) = existing.last()
-                && matches!(
-                    last_act,
-                    SyncActionKind::SetNote | SyncActionKind::SetNoteWithFile
-                )
-            {
-                let next_act = if *last_act == SyncActionKind::SetNoteWithFile
+            if let Some((prev_id, prev_act, prev_data)) = find_coalescable_row(
+                &existing,
+                |a| matches!(a, SyncActionKind::SetNote | SyncActionKind::SetNoteWithFile),
+                |a| matches!(a, SyncActionKind::DeleteNote | SyncActionKind::RestoreNote),
+            ) {
+                let next_act = if *prev_act == SyncActionKind::SetNoteWithFile
                     || item.action == SyncActionKind::SetNoteWithFile
                 {
                     SyncActionKind::SetNoteWithFile
                 } else {
                     SyncActionKind::SetNote
                 };
-                let merged_payload = merge_set_note_payload(last_data, &item.payload_json);
-                update_queued_row_in_tx(tx, *last_id, next_act, &merged_payload, item.ctime)?;
-                return Ok(*last_id);
+                let merged_payload = merge_set_note_payload(prev_data, &item.payload_json);
+                update_queued_row_in_tx(tx, *prev_id, next_act, &merged_payload, item.ctime)?;
+                return Ok(*prev_id);
             }
             enqueue(tx, item)
         }
@@ -496,6 +806,8 @@ pub(crate) fn enqueue_coalesced_in_tx(
                             a,
                             SyncActionKind::SetNote
                                 | SyncActionKind::SetNoteWithFile
+                                | SyncActionKind::DeleteNote
+                                | SyncActionKind::RestoreNote
                                 | SyncActionKind::SetShortcut
                         )
                     })
@@ -531,15 +843,19 @@ pub(crate) fn enqueue_coalesced_in_tx(
                 )?;
                 return Ok(*id);
             }
-            if let Some((last_id, SyncActionKind::SetNotebook, _)) = existing.last() {
+            if let Some((prev_id, SyncActionKind::SetNotebook, _)) = find_coalescable_row(
+                &existing,
+                |a| a == SyncActionKind::SetNotebook,
+                |a| a == SyncActionKind::DeleteNotebook,
+            ) {
                 update_queued_row_in_tx(
                     tx,
-                    *last_id,
+                    *prev_id,
                     SyncActionKind::SetNotebook,
                     &item.payload_json,
                     item.ctime,
                 )?;
-                return Ok(*last_id);
+                return Ok(*prev_id);
             }
             enqueue(tx, item)
         }
@@ -581,15 +897,19 @@ pub(crate) fn enqueue_coalesced_in_tx(
                 )?;
                 return Ok(*id);
             }
-            if let Some((last_id, SyncActionKind::SetSmart, _)) = existing.last() {
+            if let Some((prev_id, SyncActionKind::SetSmart, _)) = find_coalescable_row(
+                &existing,
+                |a| a == SyncActionKind::SetSmart,
+                |a| a == SyncActionKind::DeleteSmart,
+            ) {
                 update_queued_row_in_tx(
                     tx,
-                    *last_id,
+                    *prev_id,
                     SyncActionKind::SetSmart,
                     &item.payload_json,
                     item.ctime,
                 )?;
-                return Ok(*last_id);
+                return Ok(*prev_id);
             }
             enqueue(tx, item)
         }
@@ -623,15 +943,19 @@ pub(crate) fn enqueue_coalesced_in_tx(
                 )?;
                 return Ok(*id);
             }
-            if let Some((last_id, SyncActionKind::SetTodo, _)) = existing.last() {
+            if let Some((prev_id, SyncActionKind::SetTodo, _)) = find_coalescable_row(
+                &existing,
+                |a| a == SyncActionKind::SetTodo,
+                |a| a == SyncActionKind::DeleteTodo,
+            ) {
                 update_queued_row_in_tx(
                     tx,
-                    *last_id,
+                    *prev_id,
                     SyncActionKind::SetTodo,
                     &item.payload_json,
                     item.ctime,
                 )?;
-                return Ok(*last_id);
+                return Ok(*prev_id);
             }
             enqueue(tx, item)
         }
@@ -669,11 +993,19 @@ pub(crate) fn enqueue_coalesced_in_tx(
         }
         SyncActionKind::DeleteShortcut => {
             let cat = payload_category(&item.payload_json);
-            if let Some((last_id, SyncActionKind::SetShortcut, last_data)) = existing.last()
-                && (cat.is_empty() || payload_category(last_data) == cat)
-            {
-                complete(tx, *last_id)?;
-                return Ok(0);
+            let mut matched_set = None;
+            for row in existing.iter().rev() {
+                if row.1 == SyncActionKind::SetShortcut
+                    && (cat.is_empty() || payload_category(&row.2) == cat)
+                {
+                    matched_set = Some(row.0);
+                    break;
+                }
+                if row.1 == SyncActionKind::DeleteShortcut
+                    && (cat.is_empty() || payload_category(&row.2) == cat)
+                {
+                    break;
+                }
             }
             if existing.iter().any(|(_, a, _)| {
                 matches!(
@@ -684,6 +1016,19 @@ pub(crate) fn enqueue_coalesced_in_tx(
                         | SyncActionKind::CreateSmart
                 )
             }) {
+                let to_remove: Vec<i64> = existing
+                    .iter()
+                    .filter(|(_, a, d)| {
+                        *a == SyncActionKind::SetShortcut
+                            && (cat.is_empty() || payload_category(d) == cat)
+                    })
+                    .map(|(id, _, _)| *id)
+                    .collect();
+                delete_rows_by_id_in_tx(tx, &to_remove)?;
+                return Ok(0);
+            }
+            if let Some(set_id) = matched_set {
+                complete(tx, set_id)?;
                 return Ok(0);
             }
             enqueue(tx, item)

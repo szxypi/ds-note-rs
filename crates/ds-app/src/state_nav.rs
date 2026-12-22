@@ -1,10 +1,11 @@
 //! Navigation, list filtering, UI geometry persistence, and image handle caching for [`AppState`].
 
-use crate::note_list_cache::{CachedNoteListItem, CardGridRow, NoteListSnippetPool};
+use crate::note_list_cache::{CardGridSnapshot, CachedNoteListItem, NoteListSnippetPool};
 use crate::sidebar_tree::{SidebarRow, SidebarTreeInput};
 use crate::state::{AppState, NoteListMode, SidebarNav};
+use ds_storage::{NoteListScope, SqliteNoteStore};
 use ds_types::id::ObjectId;
-use ds_types::models::{NoteSortBy, SearchQuery, SortDirection};
+use ds_types::models::{Note, NoteSortBy, NoteSummary, SearchQuery, SortDirection};
 use gpui::{Image, ImageFormat};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -43,6 +44,215 @@ pub(crate) fn cmp_str_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
         i += 1;
     }
     ab.len().cmp(&bb.len())
+}
+
+/// Shared summary ordering matching `ds-storage::sqlite_search::order_clause`.
+#[must_use]
+pub(crate) fn compare_note_summaries(
+    a: &NoteSummary,
+    b: &NoteSummary,
+    sort_by: NoteSortBy,
+    sort_dir: SortDirection,
+) -> std::cmp::Ordering {
+    let ord = match sort_by {
+        NoteSortBy::Title => cmp_str_case_insensitive(&a.title, &b.title),
+        NoteSortBy::Ctime => a.ctime.cmp(&b.ctime),
+        NoteSortBy::Mtime => a.mtime.cmp(&b.mtime),
+    };
+    match sort_dir {
+        SortDirection::Asc => ord,
+        SortDirection::Desc => ord.reverse(),
+    }
+}
+
+/// Owned snapshot executed on a background thread to load note summaries from SQLite.
+#[doc(hidden)]
+pub struct AsyncNoteListRequest {
+    sqlite: Arc<SqliteNoteStore>,
+    nav: SidebarNav,
+    sort_by: NoteSortBy,
+    sort_dir: SortDirection,
+    include_subtags: bool,
+    search_query: SearchQuery,
+    has_adv_filters: bool,
+    owner_name: String,
+    notebooks_meta: Vec<(ObjectId, Option<String>, String)>,
+    smart_queries: Vec<(ObjectId, String)>,
+    fav_note_ids: HashSet<String>,
+}
+
+/// Executes [`AsyncNoteListRequest`] against SQLite without touching GPUI state.
+#[doc(hidden)]
+#[must_use]
+pub fn load_note_list_for_sqlite(req: &AsyncNoteListRequest) -> Vec<NoteSummary> {
+    let (mut list, already_sorted) = if matches!(req.nav, SidebarNav::SmartNotebook(_)) {
+        let mut smart_list = Vec::new();
+        if let SidebarNav::SmartNotebook(smart_id) = &req.nav {
+            if let Ok(res) = req.sqlite.evaluate_smart_notebook(smart_id) {
+                smart_list = res;
+            } else if let Some((_, query_json)) =
+                req.smart_queries.iter().find(|(id, _)| id == smart_id)
+                && let Ok(parsed) = serde_json::from_str::<SearchQuery>(query_json)
+            {
+                smart_list = ds_types::traits::NoteStore::search_notes(&*req.sqlite, &parsed)
+                    .unwrap_or_default();
+            }
+        }
+        if req.has_adv_filters {
+            let mut search_hits =
+                ds_types::traits::NoteStore::search_notes(&*req.sqlite, &req.search_query)
+                    .unwrap_or_default();
+            let allowed: HashSet<ObjectId> =
+                smart_list.into_iter().map(|n| n.object_id).collect();
+            search_hits.retain(|n| allowed.contains(&n.object_id));
+            smart_list = search_hits;
+        }
+        (
+            smart_list,
+            req.sort_by == NoteSortBy::Mtime && req.sort_dir == SortDirection::Desc,
+        )
+    } else if req.has_adv_filters {
+        let mut eff = req.search_query.clone();
+        let store: &dyn ds_types::traits::NoteStore = &*req.sqlite;
+        let hits = match &req.nav {
+            SidebarNav::AllNotes => store.search_notes(&eff).unwrap_or_default(),
+            SidebarNav::RecycleBin => {
+                if eff.recycle == Some(false) {
+                    Vec::new()
+                } else {
+                    eff.recycle = Some(true);
+                    store.search_notes(&eff).unwrap_or_default()
+                }
+            }
+            SidebarNav::Notebook(nb_id) | SidebarNav::ArchiveNotebook(nb_id) => {
+                let conflict = eff
+                    .notebook_id
+                    .as_ref()
+                    .is_some_and(|existing| existing != nb_id)
+                    || (!eff.notebook_ids.is_empty()
+                        && !eff.notebook_ids.iter().any(|id| id == nb_id));
+                if conflict {
+                    Vec::new()
+                } else {
+                    eff.notebook_id = Some(nb_id.clone());
+                    eff.notebook_ids.clear();
+                    if matches!(req.nav, SidebarNav::ArchiveNotebook(_))
+                        && eff.archive_filter != Some(false)
+                    {
+                        eff.include_archive = true;
+                    }
+                    store.search_notes(&eff).unwrap_or_default()
+                }
+            }
+            SidebarNav::Stack(stack_name) => {
+                let nb_ids: HashSet<ObjectId> = req
+                    .notebooks_meta
+                    .iter()
+                    .filter(|(_, stack, _)| stack.as_deref() == Some(stack_name.as_str()))
+                    .map(|(id, _, _)| id.clone())
+                    .collect();
+                AppState::search_scoped_notebooks(store, &mut eff, &nb_ids)
+            }
+            SidebarNav::JoinedOwner(owner) => {
+                let nb_ids: HashSet<ObjectId> = req
+                    .notebooks_meta
+                    .iter()
+                    .filter(|(_, _, owner_name)| owner_name == owner)
+                    .map(|(id, _, _)| id.clone())
+                    .collect();
+                AppState::search_scoped_notebooks(store, &mut eff, &nb_ids)
+            }
+            SidebarNav::Tag(tag) => {
+                if eff.tags.is_empty() {
+                    eff.tags.push(tag.clone());
+                    eff.include_subtags = req.include_subtags;
+                    eff.intersect_tags = true;
+                    store.search_notes(&eff).unwrap_or_default()
+                } else {
+                    let mut res = store.search_notes(&eff).unwrap_or_default();
+                    let prefix = format!("{tag}/");
+                    res.retain(|n| {
+                        n.tags.iter().any(|t| {
+                            t == tag || (req.include_subtags && t.starts_with(&prefix))
+                        })
+                    });
+                    res
+                }
+            }
+            SidebarNav::Favorites => {
+                if req.fav_note_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut res = store.search_notes(&eff).unwrap_or_default();
+                    res.retain(|n| req.fav_note_ids.contains(n.object_id.as_str()));
+                    res
+                }
+            }
+            SidebarNav::SharedNotes => {
+                let joined_ids: HashSet<&ObjectId> = req
+                    .notebooks_meta
+                    .iter()
+                    .filter(|(_, _, owner_name)| owner_name != &req.owner_name)
+                    .map(|(id, _, _)| id)
+                    .collect();
+                let shared_ids = store.list_shared_note_ids().unwrap_or_default();
+                if joined_ids.is_empty() && shared_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut res = store.search_notes(&eff).unwrap_or_default();
+                    res.retain(|n| {
+                        joined_ids.contains(&n.parent_id) || shared_ids.contains(&n.object_id)
+                    });
+                    res
+                }
+            }
+            SidebarNav::SmartNotebook(_) => unreachable!(),
+            SidebarNav::TodoAll
+            | SidebarNav::TodoStarred
+            | SidebarNav::TodoOverdue
+            | SidebarNav::TodoToday
+            | SidebarNav::TodoNext7Days => store.search_notes(&eff).unwrap_or_default(),
+        };
+        (
+            hits,
+            req.sort_by == NoteSortBy::Mtime && req.sort_dir == SortDirection::Desc,
+        )
+    } else {
+        let scope = match &req.nav {
+            SidebarNav::AllNotes => NoteListScope::AllActive,
+            SidebarNav::RecycleBin => NoteListScope::RecycleBin,
+            SidebarNav::Notebook(id) | SidebarNav::ArchiveNotebook(id) => {
+                NoteListScope::Notebook(id.clone())
+            }
+            SidebarNav::Favorites => NoteListScope::Favorites,
+            SidebarNav::Stack(stack) => NoteListScope::Stack(stack.clone()),
+            SidebarNav::JoinedOwner(owner) => NoteListScope::JoinedOwner(owner.clone()),
+            SidebarNav::Tag(tag) => NoteListScope::Tag {
+                tag: tag.clone(),
+                include_subtags: req.include_subtags,
+            },
+            SidebarNav::SharedNotes => NoteListScope::SharedNotes {
+                owner_name: req.owner_name.clone(),
+            },
+            SidebarNav::SmartNotebook(_) => unreachable!(),
+            SidebarNav::TodoAll
+            | SidebarNav::TodoStarred
+            | SidebarNav::TodoOverdue
+            | SidebarNav::TodoToday
+            | SidebarNav::TodoNext7Days => NoteListScope::AllNonRecycled,
+        };
+        (
+            req.sqlite
+                .list_notes_in_scope(&scope, req.sort_by, req.sort_dir)
+                .unwrap_or_default(),
+            true,
+        )
+    };
+
+    if !already_sorted {
+        list.sort_by(|a, b| compare_note_summaries(a, b, req.sort_by, req.sort_dir));
+    }
+    list
 }
 
 fn touch_lru_key(order: &mut VecDeque<String>, key: &str) {
@@ -457,7 +667,187 @@ impl AppState {
         self.refresh_note_list_inner(false);
     }
 
+    /// Returns the active account username used for shared/joined notebook matching.
+    #[must_use]
+    pub(crate) fn current_owner_name(&self) -> &str {
+        self.server_info
+            .as_ref()
+            .map(|s| s.username.as_str())
+            .unwrap_or("scott")
+    }
+
+    /// Replaces `note_summaries`, clears the snippet pool, and bumps `note_list_revision`.
+    pub fn replace_note_summaries(&mut self, list: Vec<NoteSummary>) {
+        self.note_list_cache.clear_snippet_pool();
+        self.note_summaries = Arc::new(list);
+        self.note_list_revision = self.note_list_revision.wrapping_add(1);
+    }
+
+    /// Captures an owned SQLite query request for background execution, or `None` for non-SQLite stores.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn build_async_note_list_request(&self) -> Option<AsyncNoteListRequest> {
+        let sqlite = self.sqlite_store.as_ref()?.clone();
+        let notebooks_meta = self
+            .notebooks
+            .iter()
+            .map(|n| (n.object_id.clone(), n.stack.clone(), n.owner.display_name.clone()))
+            .collect();
+        let smart_queries = self
+            .smart_notebooks
+            .iter()
+            .map(|s| (s.object_id.clone(), s.query.clone()))
+            .collect();
+        let fav_note_ids = self
+            .shortcuts
+            .iter()
+            .filter(|s| s.category == "note")
+            .map(|s| s.ref_object_id.clone())
+            .collect();
+        Some(AsyncNoteListRequest {
+            sqlite,
+            nav: self.nav.clone(),
+            sort_by: self.sort_by,
+            sort_dir: self.sort_dir,
+            include_subtags: self.include_subtags,
+            search_query: self.search_query.clone(),
+            has_adv_filters: self.has_active_list_filters(),
+            owner_name: self.current_owner_name().to_owned(),
+            notebooks_meta,
+            smart_queries,
+            fav_note_ids,
+        })
+    }
+
+    /// Incrementally updates, removes, or inserts `saved` inside `note_summaries` without
+    /// re-querying SQLite. Returns `false` when the caller should fall back to `refresh_note_list`.
+    pub fn upsert_note_summary_in_place(
+        &mut self,
+        saved: &Note,
+        previous_id: Option<&ObjectId>,
+    ) -> bool {
+        if self.has_active_list_filters()
+            || matches!(self.nav, SidebarNav::SmartNotebook(_))
+            || self.nav.is_todo()
+        {
+            return false;
+        }
+        let owner_name = self.current_owner_name();
+        let belongs = match &self.nav {
+            SidebarNav::AllNotes => {
+                !saved.recycle
+                    && !saved.archive
+                    && !self
+                        .notebooks
+                        .iter()
+                        .any(|n| n.object_id == saved.parent_id && n.archive)
+            }
+            SidebarNav::RecycleBin => saved.recycle,
+            SidebarNav::Notebook(id) | SidebarNav::ArchiveNotebook(id) => {
+                !saved.recycle && &saved.parent_id == id
+            }
+            SidebarNav::Favorites => !saved.recycle && self.is_note_favorite(&saved.object_id),
+            SidebarNav::Stack(st) => {
+                !saved.recycle
+                    && self.notebooks.iter().any(|n| {
+                        n.object_id == saved.parent_id && n.stack.as_deref() == Some(st.as_str())
+                    })
+            }
+            SidebarNav::JoinedOwner(owner) => {
+                !saved.recycle
+                    && self
+                        .notebooks
+                        .iter()
+                        .any(|n| n.object_id == saved.parent_id && n.owner.display_name == *owner)
+            }
+            SidebarNav::Tag(tag) => {
+                if saved.recycle {
+                    false
+                } else {
+                    let prefix = format!("{tag}/");
+                    saved.tags.iter().any(|t| {
+                        t == tag || (self.include_subtags && t.starts_with(&prefix))
+                    })
+                }
+            }
+            SidebarNav::SharedNotes => {
+                !saved.recycle
+                    && (saved.individual_shared
+                        || saved.individual_joined
+                        || self.notebooks.iter().any(|n| {
+                            n.object_id == saved.parent_id && n.owner.display_name != owner_name
+                        }))
+            }
+            SidebarNav::SmartNotebook(_)
+            | SidebarNav::TodoAll
+            | SidebarNav::TodoStarred
+            | SidebarNav::TodoOverdue
+            | SidebarNav::TodoToday
+            | SidebarNav::TodoNext7Days => return false,
+        };
+
+        // Drop the cache's Arc reference before Arc::make_mut so strong_count == 1 avoids cloning.
+        self.note_list_cache.clear_snippet_pool();
+        let sort_by = self.sort_by;
+        let sort_dir = self.sort_dir;
+        let list = Arc::make_mut(&mut self.note_summaries);
+        let existing_idx = list
+            .iter()
+            .position(|s| s.object_id == saved.object_id)
+            .or_else(|| {
+                previous_id.and_then(|prev| list.iter().position(|s| &s.object_id == prev))
+            });
+
+        if !belongs {
+            if let Some(idx) = existing_idx {
+                list.remove(idx);
+                self.note_list_revision = self.note_list_revision.wrapping_add(1);
+            }
+            return true;
+        }
+
+        let mut updated = saved.to_summary();
+        updated.tags.sort();
+        updated.tags.dedup();
+        let cmp = |a: &NoteSummary, b: &NoteSummary| compare_note_summaries(a, b, sort_by, sort_dir);
+
+        if let Some(idx) = existing_idx {
+            list[idx] = updated;
+            if idx > 0 && cmp(&list[idx - 1], &list[idx]) == std::cmp::Ordering::Greater {
+                let target = {
+                    let (left, right) = list.split_at(idx);
+                    let moved = &right[0];
+                    left.partition_point(|x| cmp(x, moved) != std::cmp::Ordering::Greater)
+                };
+                list[target..=idx].rotate_right(1);
+            } else if idx + 1 < list.len()
+                && cmp(&list[idx], &list[idx + 1]) == std::cmp::Ordering::Greater
+            {
+                let rel = {
+                    let (left, right) = list.split_at(idx + 1);
+                    let moved = &left[idx];
+                    right.partition_point(|x| cmp(moved, x) == std::cmp::Ordering::Greater)
+                };
+                list[idx..=idx + rel].rotate_left(1);
+            }
+        } else {
+            let pos = list.partition_point(|x| cmp(x, &updated) != std::cmp::Ordering::Greater);
+            list.insert(pos, updated);
+        }
+        self.note_list_revision = self.note_list_revision.wrapping_add(1);
+        true
+    }
+
     fn refresh_note_list_inner(&mut self, update_sync_count: bool) {
+        if let Some(req) = self.build_async_note_list_request() {
+            let list = load_note_list_for_sqlite(&req);
+            self.replace_note_summaries(list);
+            if update_sync_count {
+                self.refresh_pending_sync_count();
+            }
+            return;
+        }
+
         let has_adv_filters = self.has_active_list_filters();
 
         let (mut list, already_sorted) = if matches!(self.nav, SidebarNav::SmartNotebook(_)) {
@@ -690,21 +1080,9 @@ impl AppState {
         };
 
         if !already_sorted {
-            list.sort_by(|a, b| {
-                let ord = match self.sort_by {
-                    NoteSortBy::Title => cmp_str_case_insensitive(&a.title, &b.title),
-                    NoteSortBy::Ctime => a.ctime.cmp(&b.ctime),
-                    NoteSortBy::Mtime => a.mtime.cmp(&b.mtime),
-                };
-                match self.sort_dir {
-                    SortDirection::Asc => ord,
-                    SortDirection::Desc => ord.reverse(),
-                }
-            });
+            list.sort_by(|a, b| compare_note_summaries(a, b, self.sort_by, self.sort_dir));
         }
-        self.note_summaries = list;
-        *self.note_summaries_arc_cache.lock() = None;
-        self.note_list_revision = self.note_list_revision.wrapping_add(1);
+        self.replace_note_summaries(list);
         if update_sync_count {
             self.refresh_pending_sync_count();
         }
@@ -757,14 +1135,15 @@ impl AppState {
         )
     }
 
-    /// Returns cached Level 1 items, Level 2 Card grid rows, and the L2 rebuild counter.
+    /// Returns a lazy snippet pool, Card grid rows, prefix Y offsets, and L2 rebuild counter.
     pub(crate) fn ensure_card_grid_rows(
         &mut self,
         list_width: f32,
-    ) -> (Arc<Vec<CachedNoteListItem>>, usize, Arc<Vec<CardGridRow>>, u64) {
+    ) -> CardGridSnapshot {
+        let shared = self.note_summaries_shared();
         self.note_list_cache.ensure_card_grid(
             self.note_list_revision,
-            &self.note_summaries,
+            shared,
             self.sort_by,
             self.sort_dir,
             self.locale,

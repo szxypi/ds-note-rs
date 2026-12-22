@@ -2,6 +2,8 @@
 //! smart-notebook queries, and queued sync payloads.
 
 use crate::migrations::db_err;
+use crate::sqlite_mutations::now_unix_secs;
+use crate::sqlite_sync_meta::record_id_remap_in_tx;
 use crate::sync_queue;
 use ds_types::{ObjectId, StorageError};
 use rusqlite::{Transaction, params};
@@ -67,6 +69,24 @@ pub(crate) fn remap_all_tables_in_tx(
             .execute(params![local])
             .map_err(db_err)?;
     }
+    changed += tx
+        .prepare_cached(
+            "DELETE FROM note_sync_base WHERE object_id = ?2 AND EXISTS(SELECT 1 FROM note_sync_base WHERE object_id = ?1)",
+        )
+        .map_err(db_err)?
+        .execute(params![local, remote])
+        .map_err(db_err)?;
+    for base_sql in [
+        "UPDATE note_sync_base SET object_id = ?2 WHERE object_id = ?1",
+        "UPDATE note_sync_base SET parent_id = ?2 WHERE parent_id = ?1",
+    ] {
+        changed += tx
+            .prepare_cached(base_sql)
+            .map_err(db_err)?
+            .execute(params![local, remote])
+            .map_err(db_err)?;
+    }
+    record_id_remap_in_tx(tx, local_id, remote_id, now_unix_secs())?;
 
     let old_thumb = format!("blobs/thumbs/{local}.png");
     let new_thumb = format!("blobs/thumbs/{remote}.png");

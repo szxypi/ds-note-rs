@@ -123,6 +123,7 @@ impl DialogUiState {
 pub enum DialogAction {
     Close,
     ResolveConflict(ConflictInfo, ConflictResolution),
+    ResolveAllConflicts(ConflictResolution),
     ConfirmEncrypt(ObjectId),
     ConfirmDecrypt(ObjectId),
     ConfirmNewEncryptedNote,

@@ -41,6 +41,7 @@ impl AppState {
                 self.editor_doc = RichDocument::from_html(&html);
             }
             self.active_note = Some(note);
+            self.active_diverged_from_server = false;
             self.editor_markdown = rich_doc_to_markdown(&self.editor_doc);
             self.editor_dirty = false;
             self.editor_markdown_ahead = false;
@@ -54,6 +55,7 @@ impl AppState {
     /// Clears the active note and resets editor buffers when no note is open.
     pub fn clear_active_note(&mut self) {
         self.active_note = None;
+        self.active_diverged_from_server = false;
         self.selected_note_ids.clear();
         self.editor_title.clear();
         self.editor_doc = RichDocument::empty();
@@ -304,6 +306,8 @@ impl AppState {
         note.commit_msg = Some(DEFAULT_EDIT_COMMIT_MSG.to_owned());
 
         let html = self.editor_doc.to_html();
+        let old_id = note.object_id.clone();
+        let old_parent_id = note.parent_id.clone();
         if note.encrypt {
             let pass = self
                 .unlocked_passphrases
@@ -320,19 +324,52 @@ impl AppState {
                 .editor_doc
                 .plain_brief(ds_core::html_plain::BRIEF_MAX_CHARS);
             note.content = html.clone();
-            let _ = self.blob_store.put_note_content(&note.object_id, html.as_bytes());
+            if self.sqlite_store.is_none() {
+                let _ = self.blob_store.put_note_content(&note.object_id, html.as_bytes());
+            }
         }
 
+        let mut remapped_pair = None;
+        let mut parent_remapped = false;
         if let Some(sqlite) = &self.sqlite_store {
-            let expected = (!note.ver.is_empty()).then_some(note.ver.as_str());
-            sqlite.save_note_revision(&note, expected).map_err(|e| e.to_string())?;
+            let meta = if self.active_diverged_from_server {
+                sqlite
+                    .save_note_revision_forcing_ver(&note)
+                    .map_err(|e| e.to_string())?
+            } else {
+                let expected = (!note.ver.is_empty()).then_some(note.ver.as_str());
+                sqlite
+                    .save_note_revision_meta(&note, expected)
+                    .map_err(|e| e.to_string())?
+            };
+            if meta.object_id != old_id {
+                remapped_pair = Some((old_id, meta.object_id.clone()));
+            }
+            parent_remapped = meta.parent_id != old_parent_id;
+            note.object_id = meta.object_id;
+            note.parent_id = meta.parent_id;
+            note.remote_object_id = meta.remote_object_id;
+            note.ver = meta.ver;
         } else {
             self.note_store.save_note(&note, true).map_err(|e| e.to_string())?;
         }
+        let saved_note = note.clone();
         self.active_note = Some(note);
+        self.active_diverged_from_server = false;
         self.editor_dirty = false;
+        let previous_id = remapped_pair.as_ref().map(|(from_id, _)| from_id.clone());
+        if let Some((from_id, to_id)) = remapped_pair {
+            self.apply_push_updates(&[(from_id, to_id)], &[]);
+        }
         self.bump_ai_bg_revision();
-        self.refresh_note_list();
+        if !parent_remapped
+            && previous_id.is_none()
+            && self.upsert_note_summary_in_place(&saved_note, None)
+        {
+            self.refresh_pending_sync_count();
+        } else {
+            self.refresh_note_list();
+        }
         Ok(())
     }
 

@@ -10,16 +10,23 @@ use crate::state::{
 use crate::state_types::SidebarNav;
 use crate::theme::DsTheme;
 use crate::views::editor::{EditorCallbacks, render_editor_pane};
-use crate::views::note_list::{NoteListCallbacks, render_note_list};
+use crate::views::note_list::{
+    NoteListCallbacks, NoteListToolbarCallbacks, render_note_list, render_note_list_body,
+    render_note_list_toolbar,
+};
 use crate::views::shell::{DsNoteShell, NoteContextMenu, SidebarContextMenu};
 use crate::views::sidebar::{SidebarCallbacks, render_sidebar};
 use gpui::{
-    AnyElement, Context, Entity, IntoElement, ParentElement, Render, StyleRefinement, Styled,
-    Subscription, Window, div,
+    AnyElement, AppContext, Context, Entity, IntoElement, MouseDownEvent, ParentElement, Render,
+    StyleRefinement, Styled, Subscription, Window, div, px,
 };
 
 pub(crate) fn cached_fill_style() -> StyleRefinement {
     StyleRefinement::default().size_full()
+}
+
+pub(crate) fn toolbar_cached_style() -> StyleRefinement {
+    StyleRefinement::default().w_full().h(px(60.0)).flex_none()
 }
 
 /// Isolated cached view entity for the left Sidebar pane.
@@ -45,26 +52,149 @@ impl Render for SidebarPaneView {
     }
 }
 
-/// Isolated cached view entity for the middle Note List pane.
-pub struct NoteListPaneView {
+/// Isolated cached view entity for the `60px` Note List header toolbar.
+pub struct NoteListToolbarView {
     shell: Entity<DsNoteShell>,
     _sub: Subscription,
 }
 
-impl NoteListPaneView {
-    /// Creates a note-list pane wrapper observing `shell` for state invalidations.
+impl NoteListToolbarView {
+    /// Creates a note-list toolbar view observing `shell` for state invalidations.
     pub fn new(shell: Entity<DsNoteShell>, cx: &mut Context<Self>) -> Self {
         let _sub = cx.observe(&shell, |_, _, cx| cx.notify());
         Self { shell, _sub }
     }
 }
 
+impl Render for NoteListToolbarView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.shell.update(cx, |shell, shell_cx| {
+            let theme = shell.theme.clone();
+            render_note_list_toolbar(
+                &shell.state,
+                &shell.list_ui,
+                &theme,
+                shell_cx,
+                NoteListToolbarCallbacks {
+                    on_toggle_selection_mode: Box::new(|this, _, _, cx| {
+                        let next = !this.list_ui.selection_mode;
+                        this.list_ui.selection_mode = next;
+                        if !next {
+                            this.reset_selection_to_active_note();
+                        }
+                        cx.notify();
+                    }),
+                    on_ai_batch_list: Box::new(|this, _, _, cx| {
+                        let has_filter = this.state.has_active_list_filters();
+                        let scope = if let SidebarNav::Notebook(nb_id) = &this.state.nav
+                            && !has_filter
+                        {
+                            crate::ai_state::BatchAiScope::Notebook(nb_id.clone())
+                        } else {
+                            let note_ids = this
+                                .state
+                                .note_summaries
+                                .iter()
+                                .map(|n| n.object_id.clone())
+                                .collect();
+                            crate::ai_state::BatchAiScope::CurrentList {
+                                label: crate::views::note_list::nav_heading(&this.state),
+                                note_ids,
+                            }
+                        };
+                        this.handle_ai_action(crate::ai_state::AiAction::OpenBatch(scope), cx);
+                    }),
+                    on_toggle_view_menu: Box::new(|this, _, _, cx| {
+                        this.list_ui.view_menu_open = !this.list_ui.view_menu_open;
+                        this.list_ui.sort_menu_open = false;
+                        cx.notify();
+                    }),
+                    on_toggle_sort_menu: Box::new(|this, _, _, cx| {
+                        this.list_ui.sort_menu_open = !this.list_ui.sort_menu_open;
+                        this.list_ui.view_menu_open = false;
+                        cx.notify();
+                    }),
+                },
+            )
+        })
+    }
+}
+
+/// Isolated cached view entity for the scrollable Note List body.
+///
+/// Wheel/scrollbar notifications target only this entity so sibling panes and the toolbar
+/// stay cached across scroll frames.
+pub struct NoteListBodyView {
+    shell: Entity<DsNoteShell>,
+    _sub: Subscription,
+}
+
+impl NoteListBodyView {
+    /// Creates a note-list body view observing `shell` for state invalidations.
+    pub fn new(shell: Entity<DsNoteShell>, cx: &mut Context<Self>) -> Self {
+        let _sub = cx.observe(&shell, |_, _, cx| cx.notify());
+        Self { shell, _sub }
+    }
+}
+
+impl Render for NoteListBodyView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shell_entity = self.shell.clone();
+        self.shell.update(cx, |shell, _shell_cx| {
+            let theme = shell.theme.clone();
+            let widths = PaneWidths::new(&shell.state, window);
+            render_note_list_body(
+                &mut shell.state,
+                &shell.list_ui,
+                widths.notes,
+                &theme,
+                shell_entity,
+                DsNoteShell::handle_select_note,
+                DsNoteShell::handle_context_note,
+            )
+        })
+    }
+}
+
+/// Isolated cached view entity for the middle Note List pane.
+pub struct NoteListPaneView {
+    shell: Entity<DsNoteShell>,
+    toolbar_view: Entity<NoteListToolbarView>,
+    body_view: Entity<NoteListBodyView>,
+    _sub: Subscription,
+}
+
+impl NoteListPaneView {
+    /// Creates a note-list pane wrapper observing `shell` for state invalidations.
+    pub fn new(shell: Entity<DsNoteShell>, cx: &mut Context<Self>) -> Self {
+        let toolbar_view = cx.new(|cx| NoteListToolbarView::new(shell.clone(), cx));
+        let body_view = cx.new(|cx| NoteListBodyView::new(shell.clone(), cx));
+        let _sub = cx.observe(&shell, |_, _, cx| cx.notify());
+        Self {
+            shell,
+            toolbar_view,
+            body_view,
+            _sub,
+        }
+    }
+}
+
 impl Render for NoteListPaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let toolbar_el = self
+            .toolbar_view
+            .clone()
+            .cached(toolbar_cached_style())
+            .into_any_element();
+        let body_el = self
+            .body_view
+            .clone()
+            .cached(cached_fill_style())
+            .into_any_element();
         self.shell.update(cx, |shell, shell_cx| {
             let theme = shell.theme.clone();
             let widths = PaneWidths::new(&shell.state, window);
-            shell.render_note_list_pane(widths.notes, &theme, shell_cx)
+            shell.render_note_list_pane(widths.notes, toolbar_el, body_el, &theme, shell_cx)
         })
     }
 }
@@ -154,10 +284,8 @@ impl DsNoteShell {
                 on_select_nav: Box::new(|this, nav, cx| {
                     this.flush_pending_todo_saves();
                     let changed = this.state.nav != nav;
-                    this.state.select_nav(nav);
-                    if changed {
-                        this.list_ui.reset_scroll();
-                    }
+                    this.state.nav = nav;
+                    this.refresh_note_list_async(changed, true, cx);
                     this.context_menu = None;
                     this.sidebar_context_menu = None;
                     cx.notify();
@@ -244,7 +372,10 @@ impl DsNoteShell {
                         .active_note
                         .as_ref()
                         .is_some_and(|n| payload.as_slice().contains(&n.object_id));
-                    let outcome = this.state.copy_or_move_notes(payload.as_slice(), &nb_id, true);
+                    let outcome = {
+                        this.cancel_async_note_list_load();
+                        this.state.copy_or_move_notes(payload.as_slice(), &nb_id, true)
+                    };
                     if active_moved
                         && outcome.moved_or_copied > 0
                         && this.editor_ui.block_list_state.item_count() > 0
@@ -317,6 +448,7 @@ impl DsNoteShell {
                 on_drop_trash: Box::new(|this, payload, cx| {
                     this.sidebar_drop_indicator = None;
                     let deleted_ids = payload.as_slice().to_vec();
+                    this.evict_pdf_for_notes(&deleted_ids, cx);
                     this.state.selected_note_ids = deleted_ids.clone();
                     this.state.delete_selected_notes();
                     for id in deleted_ids {
@@ -344,66 +476,78 @@ impl DsNoteShell {
             .into_any_element()
     }
 
+    pub(crate) fn handle_select_note(
+        &mut self,
+        id: ds_types::id::ObjectId,
+        ctrl: bool,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        if shift {
+            let anchor = self
+                .list_ui
+                .anchor_note_id
+                .clone()
+                .or_else(|| self.state.selected_note_ids.first().cloned());
+            if let Some(a) = anchor
+                && let Some(i1) = self.state.note_summaries.iter().position(|n| n.object_id == a)
+                && let Some(i2) = self.state.note_summaries.iter().position(|n| n.object_id == id)
+            {
+                let (lo, hi) = if i1 <= i2 { (i1, i2) } else { (i2, i1) };
+                self.state.selected_note_ids = self.state.note_summaries[lo..=hi]
+                    .iter()
+                    .map(|n| n.object_id.clone())
+                    .collect();
+            }
+        } else if ctrl {
+            if let Some(pos) = self.state.selected_note_ids.iter().position(|x| x == &id) {
+                self.state.selected_note_ids.remove(pos);
+            } else {
+                self.state.selected_note_ids.push(id.clone());
+            }
+            self.list_ui.anchor_note_id = Some(id);
+        } else {
+            self.flush_pending_todo_saves();
+            self.md_preview_debounce_task = None;
+            self.list_ui.anchor_note_id = Some(id.clone());
+            self.state.open_note(&id);
+            self.sync_editor_inputs_to_active_note(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_context_note(
+        &mut self,
+        id: ds_types::id::ObjectId,
+        ev: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = Some(NoteContextMenu {
+            note_id: id,
+            x: f32::from(ev.position.x),
+            y: f32::from(ev.position.y),
+        });
+        cx.notify();
+    }
+
     pub(crate) fn render_note_list_pane(
         &mut self,
         list_width: f32,
+        toolbar_el: AnyElement,
+        body_el: AnyElement,
         theme: &DsTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         render_note_list(
-            &mut self.state,
+            &self.state,
             &self.list_ui,
             list_width,
+            toolbar_el,
+            body_el,
             theme,
             cx,
             NoteListCallbacks {
-                on_select_note: Box::new(|this, id, ctrl, shift, cx| {
-                    this.context_menu = None;
-                    if shift {
-                        let anchor = this
-                            .list_ui
-                            .anchor_note_id
-                            .clone()
-                            .or_else(|| this.state.selected_note_ids.first().cloned());
-                        if let Some(a) = anchor
-                            && let Some(i1) = this.state.note_summaries.iter().position(|n| n.object_id == a)
-                            && let Some(i2) = this.state.note_summaries.iter().position(|n| n.object_id == id)
-                        {
-                            let (lo, hi) = if i1 <= i2 { (i1, i2) } else { (i2, i1) };
-                            this.state.selected_note_ids = this.state.note_summaries[lo..=hi]
-                                .iter()
-                                .map(|n| n.object_id.clone())
-                                .collect();
-                        }
-                    } else if ctrl {
-                        if let Some(pos) = this.state.selected_note_ids.iter().position(|x| x == &id) {
-                            this.state.selected_note_ids.remove(pos);
-                        } else {
-                            this.state.selected_note_ids.push(id.clone());
-                        }
-                        this.list_ui.anchor_note_id = Some(id);
-                    } else {
-                        this.flush_pending_todo_saves();
-                        this.md_preview_debounce_task = None;
-                        this.list_ui.anchor_note_id = Some(id.clone());
-                        this.state.open_note(&id);
-                        this.sync_editor_inputs_to_active_note(cx);
-                    }
-                    cx.notify();
-                }),
-                on_context_note: Box::new(|this, id, ev, cx| {
-                    this.context_menu = Some(NoteContextMenu {
-                        note_id: id,
-                        x: f32::from(ev.position.x),
-                        y: f32::from(ev.position.y),
-                    });
-                    cx.notify();
-                }),
-                on_toggle_view_menu: Box::new(|this, _, _, cx| {
-                    this.list_ui.view_menu_open = !this.list_ui.view_menu_open;
-                    this.list_ui.sort_menu_open = false;
-                    cx.notify();
-                }),
                 on_dismiss_view_menu: Box::new(|this, _, _, cx| {
                     this.list_ui.view_menu_open = false;
                     cx.notify();
@@ -416,11 +560,6 @@ impl DsNoteShell {
                     }
                     cx.notify();
                 }),
-                on_toggle_sort_menu: Box::new(|this, _, _, cx| {
-                    this.list_ui.sort_menu_open = !this.list_ui.sort_menu_open;
-                    this.list_ui.view_menu_open = false;
-                    cx.notify();
-                }),
                 on_dismiss_sort_menu: Box::new(|this, _, _, cx| {
                     this.list_ui.sort_menu_open = false;
                     cx.notify();
@@ -429,14 +568,13 @@ impl DsNoteShell {
                     this.state.sort_by = by;
                     this.state.sort_dir = dir;
                     this.list_ui.sort_menu_open = false;
-                    this.state.refresh_note_list();
-                    this.list_ui.reset_scroll();
                     this.state.persist_ui_geometry();
+                    this.refresh_note_list_async(true, true, cx);
                     cx.notify();
                 }),
                 on_toggle_subtags: Box::new(|this, _, _, cx| {
                     this.state.include_subtags = !this.state.include_subtags;
-                    this.state.refresh_note_list();
+                    this.refresh_note_list_async(false, true, cx);
                     cx.notify();
                 }),
                 on_empty_trash: Box::new(|this, _, _, cx| {
@@ -453,6 +591,8 @@ impl DsNoteShell {
                         .into_iter()
                         .map(|n| n.object_id)
                         .collect();
+                    this.evict_pdf_for_notes(&trashed_ids, cx);
+                    this.cancel_async_note_list_load();
                     this.state.empty_recycle_bin();
                     for id in trashed_ids {
                         crate::views::note_popout::close_popouts_for_note(id.as_str(), cx);
@@ -512,26 +652,6 @@ impl DsNoteShell {
                     this.list_ui.anchor_note_id = this.state.selected_note_ids.first().cloned();
                     cx.notify();
                 }),
-                on_ai_batch_list: Box::new(|this, _, _, cx| {
-                    let has_filter = this.state.has_active_list_filters();
-                    let scope = if let SidebarNav::Notebook(nb_id) = &this.state.nav
-                        && !has_filter
-                    {
-                        crate::ai_state::BatchAiScope::Notebook(nb_id.clone())
-                    } else {
-                        let note_ids = this
-                            .state
-                            .note_summaries
-                            .iter()
-                            .map(|n| n.object_id.clone())
-                            .collect();
-                        crate::ai_state::BatchAiScope::CurrentList {
-                            label: crate::views::note_list::nav_heading(&this.state),
-                            note_ids,
-                        }
-                    };
-                    this.handle_ai_action(crate::ai_state::AiAction::OpenBatch(scope), cx);
-                }),
                 on_ai_batch_selected: Box::new(|this, _, _, cx| {
                     let ids = this.state.selected_note_ids.clone();
                     this.handle_ai_action(
@@ -581,9 +701,33 @@ impl DsNoteShell {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let pdf_previews: Vec<crate::pdf_cache::PdfInlinePreviewState> = self
+            .state
+            .active_note
+            .as_ref()
+            .map(|note| {
+                note.attachments
+                    .values()
+                    .filter(|a| {
+                        crate::pdf_render::is_pdf_attachment_meta(
+                            &a.mime_type,
+                            &a.filename,
+                            a.pdf_ref.as_deref(),
+                        ) || self.state.editor_doc.blocks.iter().any(|b| match b.as_ref() {
+                            crate::rich_model::RichBlock::InlinePdf { pdf_ref, .. } => {
+                                crate::views::shell_pdf::attachment_matches_pdf_ref(a, pdf_ref)
+                            }
+                            _ => false,
+                        })
+                    })
+                    .filter_map(|a| self.pdf_inline_preview_state(a.file_id.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let editor = render_editor_pane(
             &mut self.state,
             &self.editor_ui,
+            &pdf_previews,
             theme,
             window,
             cx,
@@ -665,6 +809,7 @@ impl DsNoteShell {
                                 b,
                                 RichBlock::HorizontalRule
                                     | RichBlock::InlineImage { .. }
+                                    | RichBlock::InlinePdf { .. }
                                     | RichBlock::Table { .. }
                             )
                         });
@@ -818,6 +963,14 @@ impl DsNoteShell {
                     }
                     cx.notify();
                 }),
+                on_open_pdf: Box::new(|this, (fid, fname, page), cx| {
+                    this.open_pdf_viewer(fid, fname, page, None, cx);
+                }),
+                on_pdf_inline_page: Box::new(|this, (fid, page), cx| {
+                    this.set_pdf_inline_page(fid, page, cx);
+                }),
+                on_pdf_inline_toggle: Box::new(Self::toggle_pdf_inline_collapsed),
+                on_pdf_inline_retry: Box::new(Self::retry_pdf_inline_preview),
                 on_open_link: Box::new(|this, url, cx| this.handle_open_url(&url, cx)),
                 on_editor_context_menu: Box::new(|this, target, lnk, x, y, cx| {
                     this.open_editor_context_menu(target, lnk, x, y, cx);

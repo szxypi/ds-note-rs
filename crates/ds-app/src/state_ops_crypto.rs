@@ -109,7 +109,11 @@ impl AppState {
         if is_active {
             if matches!(
                 self.active_modal,
-                Some(ActiveModal::ImageViewer { .. } | ActiveModal::InsertLink { .. })
+                Some(
+                    ActiveModal::ImageViewer { .. }
+                        | ActiveModal::PdfViewer { .. }
+                        | ActiveModal::InsertLink { .. }
+                )
             ) {
                 self.active_modal = None;
             }
@@ -375,6 +379,11 @@ impl AppState {
         let ref_key = removed
             .ref_id
             .unwrap_or_else(|| file_id.as_str().to_owned());
+        let pdf_ref_key = removed.pdf_ref.clone();
+        let remote_id_key = removed
+            .remote_file_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned());
         self.flush_markdown_to_doc();
         self.remove_image_cache_key(&ref_key);
         self.remove_image_cache_key(file_id.as_str());
@@ -382,12 +391,17 @@ impl AppState {
         self.image_dims_cache.remove(file_id.as_str());
         self.image_dims_cache_order
             .retain(|k| k != &ref_key && k != file_id.as_str());
-        self.editor_doc.blocks.retain(|b| {
-            !matches!(
-                b.as_ref(),
-                RichBlock::InlineImage { ref_id, .. }
-                    if ref_id == &ref_key || ref_id == file_id.as_str()
-            )
+        self.editor_doc.blocks.retain(|b| match b.as_ref() {
+            RichBlock::InlineImage { ref_id, .. } => {
+                ref_id != &ref_key && ref_id != file_id.as_str()
+            }
+            RichBlock::InlinePdf { pdf_ref, .. } => {
+                pdf_ref != file_id.as_str()
+                    && pdf_ref != ref_key.as_str()
+                    && pdf_ref_key.as_deref() != Some(pdf_ref.as_str())
+                    && remote_id_key.as_deref() != Some(pdf_ref.as_str())
+            }
+            _ => true,
         });
         if self.editor_doc.blocks.is_empty() {
             self.editor_doc.push_block(RichBlock::Paragraph {

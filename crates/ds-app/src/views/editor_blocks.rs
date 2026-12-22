@@ -2,6 +2,7 @@
 //! and IME-enabled `TextInput` overlay for the active block).
 
 use crate::i18n_ui::UiLocale;
+use crate::pdf_cache::PdfInlinePreviewState;
 use crate::rich_model::{BlockAlign, RichBlock};
 use crate::state::CachedImageEntry;
 use crate::text_input::TextInput;
@@ -13,6 +14,7 @@ use crate::views::editor_block_cards::{
 use crate::views::editor_block_runs::{render_highlighted_text, render_runs};
 use crate::i18n_ui::UiLocaleExt;
 use crate::views::editor_body::EditorCtxTarget;
+use crate::views::pdf_viewer::{PdfInlineCallbacks, render_inline_pdf_card};
 use crate::views::widgets::{hint, svg_icon};
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -109,6 +111,7 @@ fn block_gutter_badge(block: &RichBlock) -> &'static str {
         RichBlock::Blockquote { .. } => ">",
         RichBlock::HorizontalRule => "—",
         RichBlock::InlineImage { .. } => "□",
+        RichBlock::InlinePdf { .. } => "PDF",
     }
 }
 
@@ -121,6 +124,7 @@ pub fn render_rich_block<T: 'static>(
     active_table_cell: Option<(usize, usize)>,
     block_input: &Entity<TextInput>,
     cached_img: Option<CachedImageEntry>,
+    pdf_preview: Option<&PdfInlinePreviewState>,
     theme: &DsTheme,
     cx: &mut Context<T>,
     on_select: impl Fn(&mut T, usize, Option<(usize, usize)>, &MouseDownEvent, &mut Window, &mut Context<T>) + Clone + 'static,
@@ -128,6 +132,7 @@ pub fn render_rich_block<T: 'static>(
     on_open_block_menu: impl Fn(&mut T, usize, f32, f32, &mut Context<T>) + Clone + 'static,
     on_toggle_check: impl Fn(&mut T, usize, &mut Context<T>) + 'static,
     on_open_image: impl Fn(&mut T, String, String, &mut Context<T>) + 'static,
+    pdf_cb: Option<&PdfInlineCallbacks<T>>,
     on_open_link: impl Fn(&mut T, String, &mut Context<T>) + Clone + 'static,
     on_context_menu: impl Fn(&mut T, EditorCtxTarget, Option<String>, f32, f32, &mut Context<T>) + Clone + 'static,
     on_copy_text: impl Fn(&mut T, String, &mut Context<T>) + Clone + 'static,
@@ -507,6 +512,48 @@ pub fn render_rich_block<T: 'static>(
             cx,
             on_open_image,
         )),
+        RichBlock::InlinePdf { pdf_ref, filename } => {
+            let content = if let (Some(preview), Some(callbacks)) = (pdf_preview, pdf_cb) {
+                render_inline_pdf_card(
+                    idx,
+                    preview,
+                    style.max_image_width,
+                    style.locale,
+                    theme,
+                    cx,
+                    callbacks,
+                )
+            } else {
+                let label = if filename.trim().is_empty() {
+                    pdf_ref.as_str()
+                } else {
+                    filename.as_str()
+                };
+                div()
+                    .w_full()
+                    .max_w(px(style.max_image_width.max(260.0)))
+                    .px_3()
+                    .py_2p5()
+                    .rounded(px(10.0))
+                    .bg(theme.card_bg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(svg_icon("icons/file-pdf.svg", 16.0, theme.primary))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.0))
+                            .text_color(theme.text_secondary)
+                            .child(format!("{label} (PDF)")),
+                    )
+                    .into_any_element()
+            };
+            wrapper.child(content)
+        }
     }
     .into_any_element()
 }

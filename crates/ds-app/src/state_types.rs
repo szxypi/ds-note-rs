@@ -326,6 +326,10 @@ pub enum ActiveModal {
         ref_id: String,
         dimensions: String,
     },
+    PdfViewer {
+        file_id: ObjectId,
+        filename: String,
+    },
     SyncError {
         title: String,
         hint: String,

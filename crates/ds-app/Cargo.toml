@@ -11,6 +11,7 @@ name = "ds-note-rs"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 chrono.workspace = true
 ds-ai.workspace = true
 ds-core.workspace = true

@@ -22,6 +22,7 @@ use crate::views::sidebar::SidebarDropIndicator;
 use crate::views::theme_picker::render_topbar_theme_popover;
 use crate::views::titlebar::render_titlebar;
 use crate::views::todo_center::{TodoUiState, render_todo_center};
+use crate::views::pdf_viewer::PdfViewerState;
 use crate::views::viewer::ImageViewerState;
 use crate::views::widgets::ui_button;
 use ds_types::id::ObjectId;
@@ -88,6 +89,8 @@ pub struct DsNoteShell {
     pub dialog_ui: DialogUiState,
     pub ai_ui: crate::ai_state::AiUiState,
     pub viewer_ui: ImageViewerState,
+    pub pdf_viewer_ui: PdfViewerState,
+    pub pdf_cache: crate::pdf_cache::PdfPreviewCache,
     pub sidebar_view: Entity<SidebarPaneView>,
     pub note_list_view: Entity<NoteListPaneView>,
     pub editor_view: Entity<EditorPaneView>,
@@ -108,6 +111,8 @@ pub struct DsNoteShell {
     pub consecutive_offline_probes: u32,
     pub last_recovery_probe_at: i64,
     pub toast_task: Option<Task<()>>,
+    pub note_list_load_gen: u64,
+    pub note_list_load_task: Option<Task<()>>,
     pub autosave_task: Option<Task<()>>,
     pub auto_sync_debounce_task: Option<Task<()>>,
     pub search_debounce_task: Option<Task<()>>,
@@ -115,6 +120,7 @@ pub struct DsNoteShell {
     pub todo_save_debounce_task: Option<Task<()>>,
     pub pending_todo_ids: HashSet<ObjectId>,
     pub ai_bg_running: bool,
+    pub ai_bg_completed_since_sync: usize,
     pub ai_client_cache: Option<((bool, ds_types::AiProviderProfile, u64), ds_ai::AiClient)>,
     pub ai_key_generation: u64,
     pub tray_tx: Option<flume::Sender<TrayCommand>>,
@@ -168,6 +174,7 @@ impl DsNoteShell {
         let editor_ui = EditorUiState::new(cx);
         let todo_ui = TodoUiState::new(cx);
         let dialog_ui = DialogUiState::new(cx);
+        let pdf_viewer_ui = PdfViewerState::new(cx);
 
         let subs = attach_shell_subscriptions(
             &global_search_input,
@@ -176,6 +183,7 @@ impl DsNoteShell {
             &editor_ui,
             &todo_ui,
             &dialog_ui,
+            &pdf_viewer_ui,
             window,
             cx,
         );
@@ -198,6 +206,8 @@ impl DsNoteShell {
             dialog_ui,
             ai_ui: crate::ai_state::AiUiState::new(cx),
             viewer_ui: ImageViewerState::default(),
+            pdf_viewer_ui,
+            pdf_cache: crate::pdf_cache::PdfPreviewCache::new(),
             sidebar_view,
             note_list_view,
             editor_view,
@@ -218,6 +228,8 @@ impl DsNoteShell {
             consecutive_offline_probes: 0,
             last_recovery_probe_at: 0,
             toast_task: None,
+            note_list_load_gen: 0,
+            note_list_load_task: None,
             autosave_task: None,
             auto_sync_debounce_task: None,
             search_debounce_task: None,
@@ -225,6 +237,7 @@ impl DsNoteShell {
             todo_save_debounce_task: None,
             pending_todo_ids: HashSet::new(),
             ai_bg_running: false,
+            ai_bg_completed_since_sync: 0,
             ai_client_cache: None,
             ai_key_generation: 0,
             tray_tx,
@@ -269,6 +282,10 @@ impl Render for DsNoteShell {
         }
         if std::mem::take(&mut self.editor_ui.pending_focus_md_input) {
             let fh = self.editor_ui.md_input.read(cx).focus_handle.clone();
+            fh.focus(window, cx);
+        }
+        if std::mem::take(&mut self.pdf_viewer_ui.pending_focus) {
+            let fh = self.pdf_viewer_ui.focus_handle.clone();
             fh.focus(window, cx);
         }
         let theme = self.theme.clone();
@@ -481,6 +498,7 @@ impl Render for DsNoteShell {
                     let permanent = this.state.nav == SidebarNav::RecycleBin;
                     this.md_preview_debounce_task = None;
                     let deleted_ids = this.state.selected_note_ids.clone();
+                    this.evict_pdf_for_notes(&deleted_ids, cx);
                     this.state.delete_selected_notes();
                     for id in deleted_ids {
                         crate::views::note_popout::close_popouts_for_note(id.as_str(), cx);
@@ -507,6 +525,7 @@ impl Render for DsNoteShell {
                     this.login_ui.clear_sensitive_inputs(cx);
                     this.dialog_ui.clear_sensitive_inputs(cx);
                     this.ai_ui.clear_sensitive_inputs(cx);
+                    this.pdf_viewer_ui.clear_sensitive_inputs(cx);
                 } else if this.theme_menu_open {
                     this.theme_menu_open = false;
                 } else if this.editor_ui.menu.is_some() {

@@ -273,7 +273,9 @@ pub(crate) fn rich_blocks_have_content(blocks: &[Arc<RichBlock>]) -> bool {
         RichBlock::Table { rows, .. } => {
             rows.iter().any(|row| row.iter().any(|cell| !cell.trim().is_empty()))
         }
-        RichBlock::HorizontalRule | RichBlock::InlineImage { .. } => true,
+        RichBlock::HorizontalRule
+        | RichBlock::InlineImage { .. }
+        | RichBlock::InlinePdf { .. } => true,
     })
 }
 
@@ -627,9 +629,7 @@ impl AppState {
         if !rich_blocks_have_content(&merged_doc.blocks) {
             return Err(AiBlock::EmptyOutput);
         }
-        if self.active_note.as_ref().is_some_and(|a| a.object_id == info.note_id) {
-            self.editor_dirty = false;
-        }
+        let is_active = self.active_note.as_ref().is_some_and(|a| a.object_id == info.note_id);
         let title = merge.merged_title.trim();
         note.title = if title.is_empty() { info.local_title.clone() } else { title.to_owned() };
         note.content = merge.merged_html.clone();
@@ -637,12 +637,33 @@ impl AppState {
         note.ver = info.server_ver.clone();
         note.mtime = chrono::Utc::now().timestamp();
         note.commit_msg = Some(crate::state_ops::DEFAULT_EDIT_COMMIT_MSG.to_owned());
-        let _ = self.blob_store.put_note_content(&note.object_id, note.content.as_bytes());
-        self.clear_pending_sync_for_note(&info.note_id);
-        let _ = self.note_store.save_note(&note, true);
-        self.active_modal = None;
+        let deleted_atts = self
+            .note_store
+            .get_sync_conflict_for_note(&info.note_id)
+            .ok()
+            .flatten()
+            .map(|r| r.deleted_attachments)
+            .unwrap_or_default();
+        if self.sqlite_store.is_none() {
+            self.blob_store
+                .put_note_content(&note.object_id, note.content.as_bytes())
+                .map_err(|e| AiBlock::Storage(e.to_string()))?;
+            self.clear_pending_sync_for_note(&info.note_id);
+        }
+        self.note_store
+            .save_note_resolving_conflict(&note, true, &deleted_atts)
+            .map_err(|e| AiBlock::Storage(e.to_string()))?;
+        if is_active {
+            self.editor_dirty = false;
+        }
         self.refresh_all();
-        self.open_note(&info.note_id);
+        self.refresh_pending_sync_count();
+        self.active_modal = self
+            .next_sync_conflict()
+            .map(|r| crate::state_types::ActiveModal::Conflict(r.info));
+        if is_active || !self.editor_dirty {
+            self.open_note(&info.note_id);
+        }
         Ok(())
     }
 
@@ -1073,14 +1094,8 @@ impl AppState {
             self.refresh_all();
             return;
         }
-        if let Some(summary) = self
-            .note_summaries
-            .iter_mut()
-            .find(|s| s.object_id == saved.object_id)
-        {
-            *summary = saved.to_summary();
-            *self.note_summaries_arc_cache.lock() = None;
-            self.note_list_revision = self.note_list_revision.wrapping_add(1);
+        if !self.upsert_note_summary_in_place(saved, None) {
+            self.refresh_note_list();
         }
         self.bump_ai_bg_revision();
         self.refresh_pending_sync_count();
@@ -1094,6 +1109,12 @@ impl AppState {
             active.parent_id = saved.parent_id.clone();
             active.title = saved.title.clone();
             active.mtime = saved.mtime;
+            if !saved.ver.is_empty() {
+                active.ver = saved.ver.clone();
+            }
+            if saved.remote_object_id.is_some() {
+                active.remote_object_id = saved.remote_object_id.clone();
+            }
         }
     }
 

@@ -168,6 +168,12 @@ pub const EXTRA_SVG_ASSETS: &[(&str, &[u8])] = &[
     ("icons/play.svg", line_icon!(r#"<polygon points="6 4 20 12 6 20 6 4"/>"#)),
     ("icons/layers.svg", line_icon!(r#"<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/>"#)),
     ("icons/table-transpose.svg", line_icon!(r#"<path d="M4 17V7a2 2 0 0 1 2-2h10"/><path d="M14 2l3 3-3 3"/><path d="M20 7v10a2 2 0 0 1-2 2H8"/><path d="M10 22l-3-3 3-3"/>"#)),
+    ("icons/file-pdf.svg", line_icon!(r#"<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><polyline points="14 2 14 8 20 8"/><path d="M8 15h1.5a1.5 1.5 0 0 0 0-3H8v5m4-5v5m0-5h1.2a2 2 0 0 1 0 4H12m4 1v-5h2.5m-2.5 2.5h2"/>"#)),
+    ("icons/win-caption-min.svg", WIN_CAPTION_MIN_SVG),
+    ("icons/win-caption-max.svg", WIN_CAPTION_MAX_SVG),
+    ("icons/win-caption-restore.svg", WIN_CAPTION_RESTORE_SVG),
+    ("icons/win-caption-close.svg", WIN_CAPTION_CLOSE_SVG),
+    ("icons/win-caption-fullscreen.svg", WIN_CAPTION_FULLSCREEN_SVG),
 ];
 
 #[cfg(test)]
@@ -205,6 +211,7 @@ mod tests {
             "icons/pause.svg",
             "icons/play.svg",
             "icons/layers.svg",
+            "icons/file-pdf.svg",
         ];
 
         let mut seen = HashSet::new();

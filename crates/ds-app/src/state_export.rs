@@ -466,7 +466,7 @@ mod tests {
             server_ver: "v2".to_owned(),
         };
         let prev_count = state.note_summaries.len();
-        state.resolve_conflict(&conflict, ConflictResolution::DuplicateBoth);
+        state.resolve_conflict(&conflict, ConflictResolution::DuplicateBoth).unwrap();
         assert_eq!(state.note_store.get_note(&note_id).unwrap().content, "<div>server body</div>");
         assert_eq!(
             String::from_utf8(state.blob_store.get_note_content(&note_id).unwrap()).unwrap(),

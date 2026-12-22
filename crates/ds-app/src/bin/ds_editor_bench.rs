@@ -190,6 +190,14 @@ mod legacy {
                     let w = width_px.map(|px| format!(" width=\"{px}\"")).unwrap_or_default();
                     let _ = write!(out, "<div><img class=\"syno-notestation-image-object\" ref=\"{}\" alt=\"{}\"{w} /></div>", esc(ref_id), esc(alt));
                 }
+                RichBlock::InlinePdf { pdf_ref, filename } => {
+                    let t = if filename.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" title=\"{}\"", esc(filename))
+                    };
+                    let _ = write!(out, "<div><embed type=\"application/pdf\" pdf_ref=\"{}\"{t} /></div>", esc(pdf_ref));
+                }
             }
         }
         ds_core::html::sanitize_note_html(&out)

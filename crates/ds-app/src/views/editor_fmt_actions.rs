@@ -27,6 +27,7 @@ pub fn apply_formatting_action(
                 None | Some(
                     RichBlock::Table { .. }
                         | RichBlock::InlineImage { .. }
+                        | RichBlock::InlinePdf { .. }
                         | RichBlock::HorizontalRule
                 )
             ) {
@@ -129,6 +130,7 @@ pub fn apply_formatting_action(
                 None | Some(
                     RichBlock::Table { .. }
                         | RichBlock::InlineImage { .. }
+                        | RichBlock::InlinePdf { .. }
                         | RichBlock::HorizontalRule
                 )
             ) {

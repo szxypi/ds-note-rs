@@ -82,6 +82,7 @@ impl DsNoteShell {
                 .child(ctx_divider(theme))
                 .child(ctx_item("ctx-del-perm", "icons/trash.svg", locale.pick("Delete Permanently", "彻底删除"), true, theme, cx.listener(move |this, _, _, cx| {
                     this.state.selected_note_ids = vec![nid_del.clone()];
+                    this.evict_pdf_for_notes(std::slice::from_ref(&nid_del), cx);
                     this.state.delete_selected_notes();
                     crate::views::note_popout::close_popouts_for_note(nid_del.as_str(), cx);
                     this.sync_editor_inputs_to_active_note(cx);
@@ -191,6 +192,7 @@ impl DsNoteShell {
                 .child(ctx_divider(theme))
                 .child(ctx_item("ctx-del", "icons/trash.svg", tr(locale, "delete"), true, theme, cx.listener(move |this, _, _, cx| {
                     this.state.selected_note_ids = vec![n_del.clone()];
+                    this.evict_pdf_for_notes(std::slice::from_ref(&n_del), cx);
                     this.state.delete_selected_notes();
                     crate::views::note_popout::close_popouts_for_note(n_del.as_str(), cx);
                     this.sync_editor_inputs_to_active_note(cx);

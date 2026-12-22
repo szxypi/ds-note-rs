@@ -1,9 +1,12 @@
-//! Middle Note List pane: Virtualized `uniform_list` Snippet view & Card view,
-//! `Shift+Click` range select, sort dropdown with outside-click dismiss, and resize handle.
+//! Middle Note List pane: Custom virtualized Snippet, Title, and Card views with smooth
+//! calibrated wheel scrolling, overlay scrollbar, `Shift+Click` range select, and popovers.
 
 use crate::ai_i18n::{AiText, ai_t, ai_t_selected_notes_count};
 use crate::i18n_ui::{UiLocaleExt, tr};
-use crate::note_list_cache::{CARD_GRID_ROW_HEIGHT, CardGridRow};
+use crate::note_list_cache::{
+    CARD_GRID_ROW_HEIGHT, CARD_MONTH_HEADER_HEIGHT, CardGridRow, SNIPPET_ROW_HEIGHT,
+    TITLE_ROW_HEIGHT,
+};
 #[cfg(test)]
 use crate::note_list_cache::{build_card_grid_rows, card_columns_for_width};
 use crate::state::{AppState, NoteListMode, SidebarNav};
@@ -13,9 +16,12 @@ use crate::views::note_list_parts::{
     render_advanced_search_panel, render_note_card, render_note_snippet, render_note_title_row,
     render_sort_popover, render_view_mode_popover,
 };
+use crate::views::note_list_virtual::{
+    CARD_SCROLL_LINE_PX, NoteListRowGeometry, NoteListScrollState, NoteTextLayoutCache,
+    NoteVirtualList, SNIPPET_SCROLL_LINE_PX, TITLE_SCROLL_LINE_PX,
+};
 use crate::views::widgets::{
-    ArgCb, ArgRefCb, ClickCb, RcArgRefCb, TwoArgCb, menu_trigger_button, svg_icon,
-    tabular_numerals, tool_button,
+    ArgCb, ClickCb, TwoArgCb, menu_trigger_button, svg_icon, tabular_numerals, tool_button,
 };
 use ds_types::id::ObjectId;
 use ds_types::models::{NoteSortBy, SortDirection};
@@ -24,13 +30,18 @@ use ds_types::models::NoteSummary;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, ListAlignment, ListOffset, ListSizingBehavior, ListState, MouseButton,
-    MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled, UniformListScrollHandle,
-    Window, div, list, point, px, uniform_list,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, StatefulInteractiveElement, Styled,
+    div, px,
 };
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
+
+#[derive(Default)]
+struct SelectionSnapshot {
+    ids: Arc<Vec<ObjectId>>,
+    set: Option<Arc<HashSet<ObjectId>>>,
+}
 
 /// Local UI state for the note list toolbar, view/sort menus, range select, and advanced search.
 pub struct NoteListUiState {
@@ -39,10 +50,11 @@ pub struct NoteListUiState {
     pub sort_menu_open: bool,
     pub selection_mode: bool,
     pub anchor_note_id: Option<ObjectId>,
-    pub snippet_scroll: UniformListScrollHandle,
-    pub title_scroll: UniformListScrollHandle,
-    pub card_list_state: ListState,
-    pub card_list_version: Cell<u64>,
+    pub snippet_scroll: NoteListScrollState,
+    pub title_scroll: NoteListScrollState,
+    pub card_scroll: NoteListScrollState,
+    pub text_cache: NoteTextLayoutCache,
+    selection_cache: RefCell<SelectionSnapshot>,
     pub adv_title_input: Entity<TextInput>,
     pub adv_tags_input: Entity<TextInput>,
     pub adv_date_from_input: Entity<TextInput>,
@@ -60,10 +72,11 @@ impl NoteListUiState {
             sort_menu_open: false,
             selection_mode: false,
             anchor_note_id: None,
-            snippet_scroll: UniformListScrollHandle::new(),
-            title_scroll: UniformListScrollHandle::new(),
-            card_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
-            card_list_version: Cell::new(0),
+            snippet_scroll: NoteListScrollState::new(),
+            title_scroll: NoteListScrollState::new(),
+            card_scroll: NoteListScrollState::new(),
+            text_cache: NoteTextLayoutCache::new(),
+            selection_cache: RefCell::new(SelectionSnapshot::default()),
             adv_title_input: cx.new(|cx| TextInput::new(cx).with_placeholder("Title contains...")),
             adv_tags_input: cx.new(|cx| TextInput::new(cx).with_placeholder("Tags (comma-separated)...")),
             adv_date_from_input: cx.new(|cx| TextInput::new(cx).with_placeholder("From YYYY-MM-DD")),
@@ -75,15 +88,22 @@ impl NoteListUiState {
 
     /// Resets Snippet, Title, and Card list scroll offsets to the top after navigation or sort changes.
     pub fn reset_scroll(&self) {
-        for handle in [&self.snippet_scroll, &self.title_scroll] {
-            let mut state = handle.0.borrow_mut();
-            state.deferred_scroll_to_item = None;
-            state.base_handle.set_offset(point(px(0.0), px(0.0)));
+        self.snippet_scroll.reset();
+        self.title_scroll.reset();
+        self.card_scroll.reset();
+    }
+
+    fn selection_snapshot(
+        &self,
+        selected: &[ObjectId],
+    ) -> (Arc<Vec<ObjectId>>, Option<Arc<HashSet<ObjectId>>>) {
+        let mut cache = self.selection_cache.borrow_mut();
+        if cache.ids.as_slice() != selected {
+            cache.ids = Arc::new(selected.to_vec());
+            cache.set = (selected.len() > 2)
+                .then(|| Arc::new(selected.iter().cloned().collect::<HashSet<_>>()));
         }
-        self.card_list_state.scroll_to(ListOffset {
-            item_ix: 0,
-            offset_in_item: px(0.0),
-        });
+        (Arc::clone(&cache.ids), cache.set.clone())
     }
 }
 
@@ -100,20 +120,21 @@ fn is_note_selected(
     }
 }
 
-/// Callback bundle for [`render_note_list`].
-type SelectNoteCb<T> = Box<dyn Fn(&mut T, ObjectId, bool, bool, &mut Context<T>)>;
-type RcSelectNoteCb<T> = std::rc::Rc<dyn Fn(&mut T, ObjectId, bool, bool, &mut Context<T>)>;
-type MouseDownCb<T> = Box<dyn Fn(&mut T, &MouseDownEvent, &mut Window, &mut Context<T>)>;
+type MouseDownCb<T> = Box<dyn Fn(&mut T, &MouseDownEvent, &mut gpui::Window, &mut Context<T>)>;
 type VoidCb<T> = Box<dyn Fn(&mut T, &mut Context<T>)>;
 
-/// Callback bundle for [`render_note_list`].
-pub struct NoteListCallbacks<T: 'static> {
-    pub on_select_note: SelectNoteCb<T>,
-    pub on_context_note: ArgRefCb<T, ObjectId, MouseDownEvent>,
+/// Callback bundle for the isolated `60px` note-list toolbar view.
+pub struct NoteListToolbarCallbacks<T: 'static> {
+    pub on_toggle_selection_mode: ClickCb<T>,
+    pub on_ai_batch_list: ClickCb<T>,
     pub on_toggle_view_menu: ClickCb<T>,
+    pub on_toggle_sort_menu: ClickCb<T>,
+}
+
+/// Callback bundle for [`render_note_list`] chrome (batch bar, search panel, popovers, resize).
+pub struct NoteListCallbacks<T: 'static> {
     pub on_dismiss_view_menu: ClickCb<T>,
     pub on_set_view_mode: ArgCb<T, NoteListMode>,
-    pub on_toggle_sort_menu: ClickCb<T>,
     pub on_dismiss_sort_menu: ClickCb<T>,
     pub on_set_sort: TwoArgCb<T, NoteSortBy, SortDirection>,
     pub on_toggle_subtags: ClickCb<T>,
@@ -128,21 +149,18 @@ pub struct NoteListCallbacks<T: 'static> {
     pub on_ai_synthesize: ClickCb<T>,
     pub on_toggle_selection_mode: ClickCb<T>,
     pub on_select_all_visible: ClickCb<T>,
-    pub on_ai_batch_list: ClickCb<T>,
     pub on_ai_batch_selected: ClickCb<T>,
     pub on_clear_selection: ClickCb<T>,
     pub on_start_resize: MouseDownCb<T>,
 }
 
-/// Renders the middle Note List column (`Snippet` virtualized via `uniform_list`, compact
-/// `Title` list via `uniform_list`, or variable-height `Card` grid via `list`).
-pub fn render_note_list<T: 'static>(
-    state: &mut AppState,
+/// Renders the isolated `60px` Note List header toolbar.
+pub fn render_note_list_toolbar<T: 'static>(
+    state: &AppState,
     ui: &NoteListUiState,
-    list_width: f32,
     theme: &DsTheme,
     cx: &mut Context<T>,
-    cb: NoteListCallbacks<T>,
+    cb: NoteListToolbarCallbacks<T>,
 ) -> AnyElement {
     let locale = state.locale;
     let in_trash = state.nav == SidebarNav::RecycleBin;
@@ -152,22 +170,33 @@ pub fn render_note_list<T: 'static>(
         NoteListMode::Title => "icons/list-compact.svg",
         NoteListMode::Card => "icons/grid.svg",
     };
-    let on_toggle_sel_rc = std::rc::Rc::new(cb.on_toggle_selection_mode);
-    let on_toggle_sel_top = on_toggle_sel_rc.clone();
-    let toolbar = div()
-        .h(px(60.0))
+
+    div()
+        .size_full()
         .pl(px(if is_title_mode { 12.0 } else { 20.0 }))
         .pr(px(if is_title_mode { 8.0 } else { 12.0 }))
+        .bg(theme.list_bg)
         .border_b_1()
         .border_color(theme.divider)
         .flex()
         .items_center()
         .gap_1()
-        .flex_none()
         .child(
-            div().flex_1().min_w_0().flex().items_center().gap_1p5()
-                .child(div().min_w_0().truncate().text_size(px(if is_title_mode { 15.5 } else { 17.0 }))
-                    .font_weight(FontWeight::SEMIBOLD).text_color(theme.text).child(nav_heading(state)))
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(if is_title_mode { 15.5 } else { 17.0 }))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text)
+                        .child(nav_heading(state)),
+                )
                 .child(
                     div()
                         .flex_none()
@@ -190,11 +219,15 @@ pub fn render_note_list<T: 'static>(
                     ui.selection_mode,
                     theme,
                 )
-                .on_click(cx.listener(move |this, ev, w, cx| on_toggle_sel_top(this, ev, w, cx)))
+                .on_click(cx.listener(cb.on_toggle_selection_mode))
                 .child(svg_icon(
                     "icons/check-square.svg",
                     16.0,
-                    if ui.selection_mode { theme.primary } else { theme.text_secondary },
+                    if ui.selection_mode {
+                        theme.primary
+                    } else {
+                        theme.text_secondary
+                    },
                 )),
             )
         })
@@ -211,15 +244,287 @@ pub fn render_note_list<T: 'static>(
             )
         })
         .child(
-            menu_trigger_button("note-list-mode-btn", tr(locale, "view_mode"), ui.view_menu_open, theme)
-                .on_click(cx.listener(cb.on_toggle_view_menu))
-                .child(svg_icon(active_mode_icon, 16.0, if ui.view_menu_open { theme.primary } else { theme.text_secondary })),
+            menu_trigger_button(
+                "note-list-mode-btn",
+                tr(locale, "view_mode"),
+                ui.view_menu_open,
+                theme,
+            )
+            .on_click(cx.listener(cb.on_toggle_view_menu))
+            .child(svg_icon(
+                active_mode_icon,
+                16.0,
+                if ui.view_menu_open {
+                    theme.primary
+                } else {
+                    theme.text_secondary
+                },
+            )),
         )
         .child(
-            menu_trigger_button("note-list-sort-btn", tr(locale, "sort_label"), ui.sort_menu_open, theme)
-                .on_click(cx.listener(cb.on_toggle_sort_menu))
-                .child(svg_icon("icons/sort.svg", 16.0, if ui.sort_menu_open { theme.primary } else { theme.text_secondary })),
-        );
+            menu_trigger_button(
+                "note-list-sort-btn",
+                tr(locale, "sort_label"),
+                ui.sort_menu_open,
+                theme,
+            )
+            .on_click(cx.listener(cb.on_toggle_sort_menu))
+            .child(svg_icon(
+                "icons/sort.svg",
+                16.0,
+                if ui.sort_menu_open {
+                    theme.primary
+                } else {
+                    theme.text_secondary
+                },
+            )),
+        )
+        .into_any_element()
+}
+
+#[inline]
+fn text_cache_revision(note_list_revision: u64, locale: crate::i18n_ui::UiLocale) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in locale.code().as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    note_list_revision.rotate_left(17) ^ hash
+}
+
+/// Renders the isolated scrollable Note List body (`Snippet`, `Title`, or `Card` virtual list).
+pub(crate) fn render_note_list_body<T: 'static>(
+    state: &mut AppState,
+    ui: &NoteListUiState,
+    list_width: f32,
+    theme: &DsTheme,
+    target: Entity<T>,
+    on_select: fn(&mut T, ObjectId, bool, bool, &mut Context<T>),
+    on_context: fn(&mut T, ObjectId, &MouseDownEvent, &mut Context<T>),
+) -> AnyElement {
+    let locale = state.locale;
+    let in_trash = state.nav == SidebarNav::RecycleBin;
+    let selection_active = ui.selection_mode && !in_trash;
+    let list_revision = text_cache_revision(state.note_list_revision, locale);
+    let text_cache = ui.text_cache.clone();
+
+    if state.note_summaries.is_empty() {
+        let (icon, message) = if state.search_query.keyword.trim().is_empty() {
+            ("icons/note.svg", locale.pick("No notes in this view", "当前视图下暂无笔记"))
+        } else {
+            ("icons/search.svg", locale.pick("No matching notes", "没有匹配的笔记"))
+        };
+        return div()
+            .size_full()
+            .p_6()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(svg_icon(icon, 32.0, theme.muted_subtle))
+            .child(div().text_size(px(15.0)).text_color(theme.muted).child(message))
+            .into_any_element();
+    }
+
+    let (selected_ids, selected_set) = ui.selection_snapshot(&state.selected_note_ids);
+    let mut thumb_idle = theme.muted_subtle;
+    thumb_idle.a = 0.42;
+    let mut thumb_active = theme.muted;
+    thumb_active.a = 0.72;
+    let theme_c = theme.clone();
+
+    match state.list_mode {
+        NoteListMode::Card => {
+            let (pool, cols, rows, offsets, _rows_version) = state.ensure_card_grid_rows(list_width);
+            NoteVirtualList::new(
+                "note-card-virtual",
+                NoteListRowGeometry::PrefixOffsets { offsets },
+                ui.card_scroll.clone(),
+                CARD_SCROLL_LINE_PX,
+                thumb_idle,
+                thumb_active,
+                move |row_idx, _window, cx| match &rows[row_idx] {
+                    CardGridRow::MonthHeader { display, .. } => div()
+                        .w_full()
+                        .h(px(CARD_MONTH_HEADER_HEIGHT))
+                        .px_2()
+                        .pt(px(if row_idx == 0 { 4.0 } else { 8.0 }))
+                        .pb_1()
+                        .flex()
+                        .flex_col()
+                        .justify_end()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(26.0))
+                                .px_3p5()
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.0))
+                                .bg(theme_c.topbar_bg)
+                                .border_1()
+                                .border_color(theme_c.divider)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme_c.muted)
+                                .child(display.clone()),
+                        )
+                        .into_any_element(),
+                    CardGridRow::CardRow { note_indices } => {
+                        let mut row = div()
+                            .w_full()
+                            .h(px(CARD_GRID_ROW_HEIGHT))
+                            .px_2()
+                            .py_1()
+                            .flex()
+                            .items_stretch()
+                            .gap_2();
+                        for &note_idx in note_indices {
+                            let item = pool.get(note_idx);
+                            let is_selected = is_note_selected(
+                                &item.object_id,
+                                &selected_ids,
+                                selected_set.as_deref(),
+                            );
+                            let t1 = target.clone();
+                            let t2 = target.clone();
+                            row = row.child(render_note_card(
+                                note_idx,
+                                item,
+                                is_selected,
+                                selection_active,
+                                &selected_ids,
+                                list_revision,
+                                list_width,
+                                cols,
+                                &text_cache,
+                                locale,
+                                &theme_c,
+                                cx,
+                                move |id, ctrl, shift, cx| {
+                                    t1.update(cx, |this, cx| on_select(this, id, ctrl, shift, cx));
+                                },
+                                move |id, ev, cx| {
+                                    t2.update(cx, |this, cx| on_context(this, id, ev, cx));
+                                },
+                            ));
+                        }
+                        for _ in note_indices.len()..cols {
+                            row = row.child(div().flex_1().min_w_0());
+                        }
+                        row.into_any_element()
+                    }
+                },
+            )
+            .into_any_element()
+        }
+        NoteListMode::Title => {
+            let pool = state.ensure_note_list_snippet_pool();
+            NoteVirtualList::new(
+                "note-title-virtual",
+                NoteListRowGeometry::Uniform {
+                    count: pool.len(),
+                    row_height: TITLE_ROW_HEIGHT,
+                },
+                ui.title_scroll.clone(),
+                TITLE_SCROLL_LINE_PX,
+                thumb_idle,
+                thumb_active,
+                move |row_idx, _window, cx| {
+                    let item = pool.get(row_idx);
+                    let is_selected = is_note_selected(
+                        &item.object_id,
+                        &selected_ids,
+                        selected_set.as_deref(),
+                    );
+                    let t1 = target.clone();
+                    let t2 = target.clone();
+                    render_note_title_row(
+                        row_idx,
+                        item,
+                        is_selected,
+                        selection_active,
+                        &selected_ids,
+                        list_revision,
+                        list_width,
+                        &text_cache,
+                        locale,
+                        &theme_c,
+                        cx,
+                        move |id, ctrl, shift, cx| {
+                            t1.update(cx, |this, cx| on_select(this, id, ctrl, shift, cx));
+                        },
+                        move |id, ev, cx| {
+                            t2.update(cx, |this, cx| on_context(this, id, ev, cx));
+                        },
+                    )
+                },
+            )
+            .into_any_element()
+        }
+        NoteListMode::Snippet => {
+            let pool = state.ensure_note_list_snippet_pool();
+            NoteVirtualList::new(
+                "note-list-virtual",
+                NoteListRowGeometry::Uniform {
+                    count: pool.len(),
+                    row_height: SNIPPET_ROW_HEIGHT,
+                },
+                ui.snippet_scroll.clone(),
+                SNIPPET_SCROLL_LINE_PX,
+                thumb_idle,
+                thumb_active,
+                move |row_idx, _window, cx| {
+                    let item = pool.get(row_idx);
+                    let is_selected = is_note_selected(
+                        &item.object_id,
+                        &selected_ids,
+                        selected_set.as_deref(),
+                    );
+                    let t1 = target.clone();
+                    let t2 = target.clone();
+                    render_note_snippet(
+                        row_idx,
+                        item,
+                        is_selected,
+                        selection_active,
+                        &selected_ids,
+                        list_revision,
+                        list_width,
+                        &text_cache,
+                        locale,
+                        &theme_c,
+                        cx,
+                        move |id, ctrl, shift, cx| {
+                            t1.update(cx, |this, cx| on_select(this, id, ctrl, shift, cx));
+                        },
+                        move |id, ev, cx| {
+                            t2.update(cx, |this, cx| on_context(this, id, ev, cx));
+                        },
+                    )
+                },
+            )
+            .into_any_element()
+        }
+    }
+}
+
+/// Renders the middle Note List column chrome hosting the cached toolbar and body views.
+#[allow(clippy::too_many_arguments)]
+pub fn render_note_list<T: 'static>(
+    state: &AppState,
+    ui: &NoteListUiState,
+    list_width: f32,
+    toolbar_el: AnyElement,
+    body_el: AnyElement,
+    theme: &DsTheme,
+    cx: &mut Context<T>,
+    cb: NoteListCallbacks<T>,
+) -> AnyElement {
+    let locale = state.locale;
+    let in_trash = state.nav == SidebarNav::RecycleBin;
+    let is_title_mode = state.list_mode == NoteListMode::Title;
 
     let fh_left = ui.focus_handle.clone();
     let fh_right = ui.focus_handle.clone();
@@ -239,7 +544,7 @@ pub fn render_note_list<T: 'static>(
         .flex()
         .flex_col()
         .flex_none()
-        .child(toolbar);
+        .child(toolbar_el);
 
     let selection_active = ui.selection_mode && !in_trash;
     if !in_trash && (ui.selection_mode || state.selected_note_ids.len() > 1) {
@@ -319,13 +624,12 @@ pub fn render_note_list<T: 'static>(
                 );
         }
         if selection_active {
-            let toggle_done = on_toggle_sel_rc.clone();
             bar_actions = bar_actions.child(
                 batch_btn("batch-done-selection-btn")
                     .text_color(theme.text)
                     .font_weight(FontWeight::MEDIUM)
                     .hover(move |s| s.bg(hover_clear))
-                    .on_click(cx.listener(move |this, ev, w, cx| toggle_done(this, ev, w, cx)))
+                    .on_click(cx.listener(cb.on_toggle_selection_mode))
                     .child(ai_t(locale, AiText::DoneSelection)),
             );
         }
@@ -367,7 +671,12 @@ pub fn render_note_list<T: 'static>(
                 .items_center()
                 .justify_between()
                 .gap_1p5()
-                .child(div().text_size(px(12.5)).text_color(theme.danger).child(locale.pick("Notes in Recycle Bin are read-only", "回收站中的笔记为只读")))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme.danger)
+                        .child(locale.pick("Notes in Recycle Bin are read-only", "回收站中的笔记为只读")),
+                )
                 .child(
                     div()
                         .id("empty-trash-btn")
@@ -400,201 +709,7 @@ pub fn render_note_list<T: 'static>(
         ));
     }
 
-    let sel_rc: RcSelectNoteCb<T> = cb.on_select_note.into();
-    let ctx_rc: RcArgRefCb<T, ObjectId, MouseDownEvent> = cb.on_context_note.into();
-
-    if state.note_summaries.is_empty() {
-        let (icon, message) = if state.search_query.keyword.trim().is_empty() {
-            ("icons/note.svg", locale.pick("No notes in this view", "当前视图下暂无笔记"))
-        } else {
-            ("icons/search.svg", locale.pick("No matching notes", "没有匹配的笔记"))
-        };
-        container = container.child(
-            div()
-                .flex_1()
-                .p_6()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(svg_icon(icon, 32.0, theme.muted_subtle))
-                .child(div().text_size(px(15.0)).text_color(theme.muted).child(message)),
-        );
-    } else if state.list_mode == NoteListMode::Card {
-        let (cached_items, cols, rows, rows_version) = state.ensure_card_grid_rows(list_width);
-        if ui.card_list_version.get() != rows_version || ui.card_list_state.item_count() != rows.len() {
-            ui.card_list_state
-                .reset_with_uniform_height(rows.len(), px(CARD_GRID_ROW_HEIGHT));
-            ui.card_list_version.set(rows_version);
-        }
-        let selected_ids = Arc::new(state.selected_note_ids.clone());
-        let selected_set = (selected_ids.len() > 2)
-            .then(|| Arc::new(selected_ids.iter().cloned().collect::<HashSet<_>>()));
-        let theme_c = theme.clone();
-        let view_entity = cx.entity();
-        let list_el = list(ui.card_list_state.clone(), move |row_idx, _window, cx| {
-            match &rows[row_idx] {
-                CardGridRow::MonthHeader { display, .. } => div()
-                    .id(("note-card-month", row_idx))
-                    .w_full()
-                    .px_2()
-                    .pt(px(if row_idx == 0 { 8.0 } else { 14.0 }))
-                    .pb_1()
-                    .child(
-                        div()
-                            .w_full()
-                            .px_3p5()
-                            .py_1p5()
-                            .rounded(px(6.0))
-                            .bg(theme_c.topbar_bg)
-                            .border_1()
-                            .border_color(theme_c.divider)
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme_c.muted)
-                            .child(display.clone()),
-                    )
-                    .into_any_element(),
-                CardGridRow::CardRow { note_indices } => {
-                    let mut row = div()
-                        .id(("note-card-row", row_idx))
-                        .w_full()
-                        .h(px(CARD_GRID_ROW_HEIGHT))
-                        .px_2()
-                        .py_1()
-                        .flex()
-                        .items_stretch()
-                        .gap_2();
-                    for &note_idx in note_indices {
-                        let item = &cached_items[note_idx];
-                        let is_selected = is_note_selected(
-                            &item.object_id,
-                            &selected_ids,
-                            selected_set.as_deref(),
-                        );
-                        let sel = sel_rc.clone();
-                        let ctx_c = ctx_rc.clone();
-                        let ve1 = view_entity.clone();
-                        let ve2 = view_entity.clone();
-                        row = row.child(render_note_card(
-                            note_idx,
-                            item,
-                            is_selected,
-                            selection_active,
-                            &selected_ids,
-                            locale,
-                            &theme_c,
-                            cx,
-                            move |id, ctrl, shift, cx| {
-                                ve1.update(cx, |this, cx| sel(this, id, ctrl, shift, cx));
-                            },
-                            move |id, ev, cx| {
-                                ve2.update(cx, |this, cx| ctx_c(this, id, ev, cx));
-                            },
-                        ));
-                    }
-                    for _ in note_indices.len()..cols {
-                        row = row.child(div().flex_1().min_w(px(144.0)));
-                    }
-                    row.into_any_element()
-                }
-            }
-        })
-        .with_sizing_behavior(ListSizingBehavior::Auto)
-        .flex_1()
-        .w_full()
-        .min_h_0();
-        container = container.child(list_el);
-    } else if state.list_mode == NoteListMode::Title {
-        let pool = state.ensure_note_list_snippet_pool();
-        let selected_ids = Arc::new(state.selected_note_ids.clone());
-        let selected_set = (selected_ids.len() > 2)
-            .then(|| Arc::new(selected_ids.iter().cloned().collect::<HashSet<_>>()));
-        let theme_c = theme.clone();
-        let view_entity = cx.entity();
-        let list_el = uniform_list("note-title-uniform", pool.len(), move |range, _window, cx| {
-            let mut items = Vec::with_capacity(range.len());
-            for row_idx in range {
-                let item = pool.get(row_idx);
-                let is_selected = is_note_selected(
-                    &item.object_id,
-                    &selected_ids,
-                    selected_set.as_deref(),
-                );
-                let sel = sel_rc.clone();
-                let ctx_c = ctx_rc.clone();
-                let ve1 = view_entity.clone();
-                let ve2 = view_entity.clone();
-                items.push(render_note_title_row(
-                    row_idx,
-                    item,
-                    is_selected,
-                    selection_active,
-                    &selected_ids,
-                    locale,
-                    &theme_c,
-                    cx,
-                    move |id, ctrl, shift, cx| {
-                        ve1.update(cx, |this, cx| sel(this, id, ctrl, shift, cx));
-                    },
-                    move |id, ev, cx| {
-                        ve2.update(cx, |this, cx| ctx_c(this, id, ev, cx));
-                    },
-                ));
-            }
-            items
-        })
-        .track_scroll(&ui.title_scroll)
-        .with_sizing_behavior(ListSizingBehavior::Auto)
-        .flex_1()
-        .min_h_0();
-        container = container.child(list_el);
-    } else {
-        let pool = state.ensure_note_list_snippet_pool();
-        let selected_ids = Arc::new(state.selected_note_ids.clone());
-        let selected_set = (selected_ids.len() > 2)
-            .then(|| Arc::new(selected_ids.iter().cloned().collect::<HashSet<_>>()));
-        let theme_c = theme.clone();
-        let view_entity = cx.entity();
-        let list_el = uniform_list("note-list-uniform", pool.len(), move |range, _window, cx| {
-            let mut items = Vec::with_capacity(range.len());
-            for row_idx in range {
-                let item = pool.get(row_idx);
-                let is_selected = is_note_selected(
-                    &item.object_id,
-                    &selected_ids,
-                    selected_set.as_deref(),
-                );
-                let sel = sel_rc.clone();
-                let ctx_c = ctx_rc.clone();
-                let ve1 = view_entity.clone();
-                let ve2 = view_entity.clone();
-                items.push(render_note_snippet(
-                    row_idx,
-                    item,
-                    is_selected,
-                    selection_active,
-                    &selected_ids,
-                    locale,
-                    &theme_c,
-                    cx,
-                    move |id, ctrl, shift, cx| {
-                        ve1.update(cx, |this, cx| sel(this, id, ctrl, shift, cx));
-                    },
-                    move |id, ev, cx| {
-                        ve2.update(cx, |this, cx| ctx_c(this, id, ev, cx));
-                    },
-                ));
-            }
-            items
-        })
-        .track_scroll(&ui.snippet_scroll)
-        .with_sizing_behavior(ListSizingBehavior::Auto)
-        .flex_1()
-        .min_h_0();
-        container = container.child(list_el);
-    }
+    container = container.child(div().flex_1().min_h_0().w_full().child(body_el));
 
     if ui.view_menu_open {
         let set_mode = std::rc::Rc::new(cb.on_set_view_mode);
@@ -715,7 +830,10 @@ mod tests {
     fn card_columns_for_width_clamps_to_at_least_one() {
         assert_eq!(card_columns_for_width(120.0), 1);
         assert_eq!(card_columns_for_width(260.0), 1);
-        assert_eq!(card_columns_for_width(312.0), 2);
+        assert_eq!(card_columns_for_width(312.0), 1);
+        assert_eq!(card_columns_for_width(313.0), 2);
+        assert_eq!(card_columns_for_width(464.0), 2);
+        assert_eq!(card_columns_for_width(465.0), 3);
         assert_eq!(card_columns_for_width(480.0), 3);
     }
 
@@ -782,5 +900,16 @@ mod tests {
         let (_, empty_rows) =
             build_card_grid_rows(&[], NoteSortBy::Mtime, SortDirection::Desc, 320.0);
         assert!(empty_rows.is_empty());
+    }
+
+    #[test]
+    fn text_cache_revision_distinguishes_locale_and_revision() {
+        use crate::i18n_ui::UiLocale;
+        let en_r1 = text_cache_revision(1, UiLocale::En);
+        let zh_r1 = text_cache_revision(1, UiLocale::ZhCn);
+        let en_r2 = text_cache_revision(2, UiLocale::En);
+        assert_ne!(en_r1, zh_r1);
+        assert_ne!(en_r1, en_r2);
+        assert_eq!(en_r1, text_cache_revision(1, UiLocale::En));
     }
 }

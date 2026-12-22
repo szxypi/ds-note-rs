@@ -55,6 +55,7 @@ pub struct AppState {
     pub pending_tls_mismatch: Option<TlsPinMismatchAlert>,
     pub sync_status: SyncStatus,
     pub pending_sync_count: usize,
+    pub conflict_count: usize,
     pub settings: UserSetting,
     pub locale: UiLocale,
     pub theme_mode: ThemeMode,
@@ -65,8 +66,7 @@ pub struct AppState {
     pub tags: Vec<Tag>,
     pub shortcuts: Vec<Shortcut>,
     pub todos: Vec<Todo>,
-    pub note_summaries: Vec<NoteSummary>,
-    pub(crate) note_summaries_arc_cache: parking_lot::Mutex<Option<Arc<Vec<NoteSummary>>>>,
+    pub note_summaries: Arc<Vec<NoteSummary>>,
     pub total_active_notes: usize,
     pub trash_notes: usize,
     pub collapsed_stacks: HashSet<String>,
@@ -104,6 +104,7 @@ pub struct AppState {
     // Selection & editor
     pub selected_note_ids: Vec<ObjectId>,
     pub active_note: Option<Note>,
+    pub active_diverged_from_server: bool,
     pub editor_title: String,
     pub editor_doc: RichDocument,
     pub editor_mode: EditorMode,
@@ -322,6 +323,7 @@ impl AppState {
             pending_tls_mismatch: None,
             sync_status: SyncStatus::Idle,
             pending_sync_count: 0,
+            conflict_count: 0,
             settings,
             locale,
             theme_mode,
@@ -330,8 +332,7 @@ impl AppState {
             tags: Vec::new(),
             shortcuts: Vec::new(),
             todos: Vec::new(),
-            note_summaries: Vec::new(),
-            note_summaries_arc_cache: parking_lot::Mutex::new(None),
+            note_summaries: Arc::new(Vec::new()),
             total_active_notes: 0,
             trash_notes: 0,
             collapsed_stacks,
@@ -365,6 +366,7 @@ impl AppState {
             advanced_search_open: false,
             selected_note_ids: Vec::new(),
             active_note: None,
+            active_diverged_from_server: false,
             editor_title: String::new(),
             editor_doc: RichDocument::empty(),
             editor_mode,
@@ -412,13 +414,7 @@ impl AppState {
     /// Returns a shared `Arc` snapshot of the current filtered and sorted note summaries.
     #[must_use]
     pub fn note_summaries_shared(&self) -> Arc<Vec<NoteSummary>> {
-        let mut guard = self.note_summaries_arc_cache.lock();
-        if let Some(cached) = guard.as_ref() {
-            return Arc::clone(cached);
-        }
-        let shared = Arc::new(self.note_summaries.clone());
-        *guard = Some(Arc::clone(&shared));
-        shared
+        Arc::clone(&self.note_summaries)
     }
 
     /// Bumps the revision counter used to invalidate cached background AI UI summaries.
@@ -426,13 +422,24 @@ impl AppState {
         self.ai_bg_revision = self.ai_bg_revision.wrapping_add(1);
     }
 
-    /// Recomputes `pending_sync_count` from the backing `NoteStore` when linked to a NAS.
+    /// Recomputes `pending_sync_count` and `conflict_count` from the backing `NoteStore`.
     pub fn refresh_pending_sync_count(&mut self) {
-        self.pending_sync_count = if self.offline_demo_mode || self.server_info.is_none() {
-            0
+        if self.offline_demo_mode || self.server_info.is_none() {
+            self.pending_sync_count = 0;
+            self.conflict_count = 0;
         } else {
-            self.note_store.sync_queue_len().unwrap_or(0)
-        };
+            self.pending_sync_count = self.note_store.pending_non_conflict_sync_len().unwrap_or(0);
+            self.conflict_count = self.note_store.sync_conflict_count().unwrap_or(0);
+        }
+    }
+
+    /// Returns the oldest quarantined sync conflict waiting for user resolution, if any.
+    #[must_use]
+    pub fn next_sync_conflict(&self) -> Option<ds_types::SyncConflictRecord> {
+        self.note_store
+            .list_sync_conflicts()
+            .ok()
+            .and_then(|mut list| (!list.is_empty()).then(|| list.remove(0)))
     }
 
     /// Returns cached `(RichDocStats, Arc<Vec<RichOutlineHeading>>)` keyed on `editor_doc_revision`.

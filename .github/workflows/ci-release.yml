@@ -46,6 +46,7 @@ jobs:
             libfreetype-dev \
             libvulkan-dev \
             libasound2-dev \
+            poppler-utils \
             clang \
             libclang-dev \
             cmake
@@ -97,7 +98,7 @@ jobs:
             VER="${GITHUB_REF_NAME#v}"
           else
             VER="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)"
-            VER="${VER:-0.2.0}"
+            VER="${VER:-0.3.0}"
           fi
           echo "RELEASE_VERSION=${VER}" >> "$GITHUB_ENV"
           echo "Resolved release version: ${VER}"
@@ -117,6 +118,7 @@ jobs:
             libfreetype-dev \
             libvulkan-dev \
             libasound2-dev \
+            poppler-utils \
             clang \
             libclang-dev \
             cmake

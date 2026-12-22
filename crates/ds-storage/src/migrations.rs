@@ -6,10 +6,10 @@
 //! `files_fts`) and orphan-tag cleanup triggers.
 
 use ds_types::StorageError;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// Latest SQLite schema version applied by [`run_migrations`].
-pub const CURRENT_SCHEMA_VERSION: u32 = 8;
+pub const CURRENT_SCHEMA_VERSION: u32 = 11;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -317,7 +317,48 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_job_active_unique
     WHERE status IN ('queued', 'running');
 "#;
 
-const MIGRATIONS: [(u32, &str); 8] = [
+const MIGRATION_V9: &str = r#"
+CREATE TABLE IF NOT EXISTS note_sync_base (
+    object_id TEXT PRIMARY KEY,
+    ver TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    parent_id TEXT NOT NULL DEFAULT '',
+    recycle INTEGER NOT NULL DEFAULT 0,
+    source_url TEXT,
+    location TEXT,
+    encrypt INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS id_remap_log (
+    local_id TEXT PRIMARY KEY,
+    remote_id TEXT NOT NULL,
+    remapped_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_sync_status_retry ON sync(status, next_retry_at, id);
+"#;
+
+const MIGRATION_V10: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_note_recycle_ctime ON note(recycle, ctime DESC);
+CREATE INDEX IF NOT EXISTS idx_note_recycle_title ON note(recycle, title COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_note_parent_recycle_ctime ON note(parent_id, recycle, ctime DESC);
+CREATE INDEX IF NOT EXISTS idx_note_recycle_archive_mtime ON note(recycle, archive, mtime DESC);
+CREATE INDEX IF NOT EXISTS idx_shortcut_category_ref ON shortcut(category, ref_object_id);
+"#;
+
+const MIGRATION_V11: &str = r#"
+DROP INDEX IF EXISTS idx_note_recycle_ctime;
+DROP INDEX IF EXISTS idx_note_parent_recycle_ctime;
+DROP INDEX IF EXISTS idx_note_recycle_archive_mtime;
+CREATE INDEX IF NOT EXISTS idx_note_recycle_ctime ON note(recycle, ctime);
+CREATE INDEX IF NOT EXISTS idx_note_parent_recycle_ctime ON note(parent_id, recycle, ctime);
+CREATE INDEX IF NOT EXISTS idx_note_parent_recycle_title ON note(parent_id, recycle, title COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_note_recycle_archive_mtime ON note(recycle, archive, mtime);
+CREATE INDEX IF NOT EXISTS idx_sync_source ON sync(source, id);
+"#;
+
+const MIGRATIONS: [(u32, &str); 11] = [
     (1, MIGRATION_V1),
     (2, MIGRATION_V2),
     (3, MIGRATION_V3),
@@ -326,6 +367,9 @@ const MIGRATIONS: [(u32, &str); 8] = [
     (6, MIGRATION_V6),
     (7, MIGRATION_V7),
     (8, MIGRATION_V8),
+    (9, MIGRATION_V9),
+    (10, MIGRATION_V10),
+    (11, MIGRATION_V11),
 ];
 
 /// Maps a `rusqlite::Error` into [`StorageError::Database`].
@@ -387,12 +431,31 @@ pub fn current_schema_version(conn: &Connection) -> Result<u32, StorageError> {
 /// ```
 pub fn run_migrations(conn: &mut Connection) -> Result<u32, StorageError> {
     let mut version = current_schema_version(conn)?;
+    if version >= CURRENT_SCHEMA_VERSION {
+        return Ok(version);
+    }
     for (target_ver, sql) in MIGRATIONS {
         if version < target_ver {
-            let tx = conn.transaction().map_err(db_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let current_in_tx = current_schema_version(&tx)?;
+            if current_in_tx >= target_ver {
+                version = current_in_tx;
+                continue;
+            }
             if target_ver == 8 {
-                ensure_ai_job_queue_column(&tx, "prompt_id", "TEXT NOT NULL DEFAULT ''")?;
-                ensure_ai_job_queue_column(&tx, "custom_instruction", "TEXT NOT NULL DEFAULT ''")?;
+                ensure_table_column(&tx, "ai_job_queue", "prompt_id", "TEXT NOT NULL DEFAULT ''")?;
+                ensure_table_column(
+                    &tx,
+                    "ai_job_queue",
+                    "custom_instruction",
+                    "TEXT NOT NULL DEFAULT ''",
+                )?;
+            } else if target_ver == 9 {
+                ensure_table_column(&tx, "sync", "revision", "INTEGER NOT NULL DEFAULT 1")?;
+                ensure_table_column(&tx, "sync", "status", "TEXT NOT NULL DEFAULT 'pending'")?;
+                ensure_table_column(&tx, "sync", "conflict_json", "TEXT")?;
             }
             tx.execute_batch(sql).map_err(db_err)?;
             tx.execute(
@@ -410,21 +473,27 @@ pub fn run_migrations(conn: &mut Connection) -> Result<u32, StorageError> {
     Ok(version)
 }
 
-fn ensure_ai_job_queue_column(
+fn ensure_table_column(
     tx: &rusqlite::Transaction<'_>,
+    table_name: &str,
     column_name: &str,
     column_def: &str,
 ) -> Result<(), StorageError> {
+    if !matches!(table_name, "ai_job_queue" | "sync") {
+        return Err(StorageError::Database(format!(
+            "unsupported migration table '{table_name}'"
+        )));
+    }
     let exists: bool = tx
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ai_job_queue') WHERE name = ?1)",
+            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table_name}') WHERE name = ?1)"),
             params![column_name],
             |row| row.get(0),
         )
         .map_err(db_err)?;
     if !exists {
         tx.execute_batch(&format!(
-            "ALTER TABLE ai_job_queue ADD COLUMN {column_name} {column_def};"
+            "ALTER TABLE {table_name} ADD COLUMN {column_name} {column_def};"
         ))
         .map_err(db_err)?;
     }

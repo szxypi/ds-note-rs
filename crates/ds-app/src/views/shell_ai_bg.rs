@@ -93,6 +93,10 @@ impl DsNoteShell {
                 self.state.ai_update_settings(|ai| ai.bg_queue_paused = paused);
                 let loc = self.state.locale;
                 if paused {
+                    if self.ai_bg_completed_since_sync > 0 {
+                        self.ai_bg_completed_since_sync = 0;
+                        self.schedule_auto_sync(cx);
+                    }
                     self.show_toast(ai_t(loc, AiText::BgQueuePausedToast), false, cx);
                 } else {
                     self.ai_ui.session.bg_worker_error = None;
@@ -166,6 +170,10 @@ impl DsNoteShell {
                 let _ = self.state.note_store.cancel_queued_ai_jobs(None);
                 self.ai_ui.session.bg_worker_error = None;
                 self.state.bump_ai_bg_revision();
+                if self.ai_bg_completed_since_sync > 0 {
+                    self.ai_bg_completed_since_sync = 0;
+                    self.schedule_auto_sync(cx);
+                }
             }
             AiAction::OpenBatch(scope) => {
                 if let Err(block) = self.state.ai_readiness() {
@@ -383,12 +391,20 @@ impl DsNoteShell {
         inserted
     }
 
+    fn flush_ai_bg_completed_sync(&mut self, cx: &mut Context<Self>) {
+        if self.ai_bg_completed_since_sync > 0 {
+            self.ai_bg_completed_since_sync = 0;
+            self.schedule_auto_sync(cx);
+        }
+    }
+
     /// Claims at most one queued job and runs it sequentially on the shared tokio runtime.
     pub(crate) fn ensure_ai_bg_worker_running(&mut self, cx: &mut Context<Self>) {
         if self.ai_bg_running || self.state.settings.ai.bg_queue_paused {
             return;
         }
         if self.state.ai_bg_queue_counts_cached().queued == 0 {
+            self.flush_ai_bg_completed_sync(cx);
             return;
         }
         let client = match self.ai_client() {
@@ -399,6 +415,7 @@ impl DsNoteShell {
             Err(err) => {
                 let msg = ai_error_text(&err, self.state.locale);
                 self.ai_ui.session.bg_worker_error = Some(msg.clone());
+                self.flush_ai_bg_completed_sync(cx);
                 self.show_toast(msg, true, cx);
                 return;
             }
@@ -465,6 +482,7 @@ impl DsNoteShell {
         let Some((job, note, claim)) = claimed else {
             self.ai_bg_running = false;
             self.state.bump_ai_bg_revision();
+            self.flush_ai_bg_completed_sync(cx);
             cx.notify();
             return;
         };
@@ -836,7 +854,18 @@ impl DsNoteShell {
                     None,
                 );
                 self.state.bump_ai_bg_revision();
-                self.schedule_auto_sync(cx);
+                let counts = self.state.ai_bg_queue_counts_cached();
+                if counts.queued > 0 && !self.state.settings.ai.bg_queue_paused {
+                    self.ai_bg_completed_since_sync += 1;
+                    self.state.refresh_pending_sync_count();
+                    if self.ai_bg_completed_since_sync >= 10 {
+                        self.ai_bg_completed_since_sync = 0;
+                        self.schedule_auto_sync_with_delay(5000, cx);
+                    }
+                } else {
+                    self.ai_bg_completed_since_sync = 0;
+                    self.schedule_auto_sync(cx);
+                }
             }
             Err(block) => {
                 let msg = if matches!(block, AiBlock::TruncatedOutput) {

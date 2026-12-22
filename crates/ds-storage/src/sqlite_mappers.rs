@@ -58,6 +58,123 @@ pub(crate) fn row_to_notebook(row: &Row<'_>) -> rusqlite::Result<Notebook> {
     })
 }
 
+pub(crate) fn row_to_note_summary_base(row: &Row<'_>) -> Result<NoteSummary, StorageError> {
+    let id_str: String = row.get(0).map_err(db_err)?;
+    let parent_str: String = row.get(1).map_err(db_err)?;
+    let title: String = row.get(2).map_err(db_err)?;
+    let brief: String = row.get(3).map_err(db_err)?;
+    let thumb_path: Option<String> = row.get(4).map_err(db_err)?;
+    let mtime: i64 = row.get(5).map_err(db_err)?;
+    let ctime: i64 = row.get(6).map_err(db_err)?;
+    let recycle: i64 = row.get(7).map_err(db_err)?;
+    let encrypt: i64 = row.get(8).map_err(db_err)?;
+    let archive: i64 = row.get(9).map_err(db_err)?;
+
+    Ok(NoteSummary {
+        object_id: ObjectId::from(id_str),
+        parent_id: ObjectId::from(parent_str),
+        title,
+        brief,
+        thumb_path,
+        mtime,
+        ctime,
+        recycle: recycle != 0,
+        encrypt: encrypt != 0,
+        archive: archive != 0,
+        tags: Vec::new(),
+        attachment_count: 0,
+    })
+}
+
+pub(crate) fn fetch_attachment_counts_all(
+    conn: &Connection,
+) -> Result<HashMap<String, usize>, StorageError> {
+    let mut stmt = conn
+        .prepare_cached("SELECT parent_id, COUNT(*) FROM file GROUP BY parent_id")
+        .map_err(db_err)?;
+    let mut rows = stmt.query([]).map_err(db_err)?;
+    let mut map = HashMap::new();
+    while let Some(row) = rows.next().map_err(db_err)? {
+        let parent_id: String = row.get(0).map_err(db_err)?;
+        let count: i64 = row.get(1).map_err(db_err)?;
+        map.insert(parent_id, usize::try_from(count.max(0)).unwrap_or(0));
+    }
+    Ok(map)
+}
+
+pub(crate) fn fetch_attachment_counts_for_note_ids(
+    conn: &Connection,
+    note_ids: &[&str],
+) -> Result<HashMap<String, usize>, StorageError> {
+    const CHUNK_SIZE: usize = 900;
+    let mut map = HashMap::new();
+    if note_ids.is_empty() {
+        return Ok(map);
+    }
+    for chunk in note_ids.chunks(CHUNK_SIZE) {
+        let mut placeholders = String::with_capacity(chunk.len() * 4);
+        for idx in 1..=chunk.len() {
+            if idx > 1 {
+                placeholders.push_str(", ");
+            }
+            let _ = write!(placeholders, "?{idx}");
+        }
+        let sql = format!(
+            "SELECT parent_id, COUNT(*) FROM file WHERE parent_id IN ({placeholders}) GROUP BY parent_id"
+        );
+        let mut collect_chunk = |stmt: &mut rusqlite::Statement<'_>| -> Result<(), StorageError> {
+            let mut rows = stmt
+                .query(params_from_iter(chunk.iter().copied()))
+                .map_err(db_err)?;
+            while let Some(row) = rows.next().map_err(db_err)? {
+                let parent_id: String = row.get(0).map_err(db_err)?;
+                let count: i64 = row.get(1).map_err(db_err)?;
+                map.insert(parent_id, usize::try_from(count.max(0)).unwrap_or(0));
+            }
+            Ok(())
+        };
+        if chunk.len() <= 32 {
+            let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
+            collect_chunk(&mut stmt)?;
+        } else {
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            collect_chunk(&mut stmt)?;
+        }
+    }
+    Ok(map)
+}
+
+pub(crate) fn hydrate_note_summaries(
+    conn: &Connection,
+    summaries: &mut [NoteSummary],
+    bulk_parent_filter: Option<&str>,
+    bulk_recycle: Option<bool>,
+) -> Result<(), StorageError> {
+    const SMALL_HYDRATE_LIMIT: usize = 512;
+    if summaries.is_empty() {
+        return Ok(());
+    }
+    let (mut tags_map, att_map) = match bulk_recycle {
+        Some(recycle) if summaries.len() > SMALL_HYDRATE_LIMIT => (
+            fetch_tags_map_for_notes(conn, bulk_parent_filter, recycle)?,
+            fetch_attachment_counts_all(conn)?,
+        ),
+        _ => {
+            let id_refs: Vec<&str> = summaries.iter().map(|s| s.object_id.as_str()).collect();
+            (
+                fetch_tags_map_for_note_ids(conn, &id_refs)?,
+                fetch_attachment_counts_for_note_ids(conn, &id_refs)?,
+            )
+        }
+    };
+    for summary in summaries {
+        let key = summary.object_id.as_str();
+        summary.tags = tags_map.remove(key).unwrap_or_default();
+        summary.attachment_count = att_map.get(key).copied().unwrap_or(0);
+    }
+    Ok(())
+}
+
 pub(crate) fn row_to_note_summary_with_tags(
     row: &Row<'_>,
     tags_map: &mut HashMap<String, Vec<String>>,

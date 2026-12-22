@@ -102,6 +102,9 @@ pub(crate) struct TagAttrs<'a> {
     pub style: Option<&'a str>,
     pub href: Option<&'a str>,
     pub ref_attr: Option<&'a str>,
+    pub pdf_ref: Option<&'a str>,
+    pub type_attr: Option<&'a str>,
+    pub title: Option<&'a str>,
     pub alt: Option<&'a str>,
     pub width: Option<&'a str>,
     pub align: Option<&'a str>,
@@ -149,6 +152,12 @@ impl<'a> TagAttrs<'a> {
                 out.href = Some(val);
             } else if key.eq_ignore_ascii_case("ref") {
                 out.ref_attr = Some(val);
+            } else if key.eq_ignore_ascii_case("pdf_ref") {
+                out.pdf_ref = Some(val);
+            } else if key.eq_ignore_ascii_case("type") {
+                out.type_attr = Some(val);
+            } else if key.eq_ignore_ascii_case("title") {
+                out.title = Some(val);
             } else if key.eq_ignore_ascii_case("alt") {
                 out.alt = Some(val);
             } else if key.eq_ignore_ascii_case("width") {

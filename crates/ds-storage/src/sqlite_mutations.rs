@@ -60,7 +60,7 @@ pub(crate) fn prepare_upsert_attachment_stmt(
             type, ctime, ref, pdf_ref, url, progress, parent_id, encrypt, extra
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          ON CONFLICT(file_id) DO UPDATE SET
-            remote_file_id = excluded.remote_file_id,
+            remote_file_id = COALESCE(excluded.remote_file_id, file.remote_file_id),
             md5 = excluded.md5,
             path = excluded.path,
             filename = excluded.filename,

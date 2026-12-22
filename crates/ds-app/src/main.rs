@@ -320,6 +320,9 @@ fn run_tray_background_sync(data_dir: &Path) -> Result<bool, String> {
         .map_err(|e| e.to_string())?;
     rt.block_on(async {
         let _ = sqlite.reset_sync_backoff();
+        let mut had_conflict = false;
+        let mut seen_conflict_keys: std::collections::HashSet<(ds_types::id::ObjectId, String)> =
+            std::collections::HashSet::new();
         for batch in 0..16 {
             let now = chrono::Utc::now().timestamp();
             let res = sync_with_recovery(
@@ -339,20 +342,36 @@ fn run_tray_background_sync(data_dir: &Path) -> Result<bool, String> {
             if let Some(updated) = res.updated_server_info {
                 info = updated;
             }
+            had_conflict |= !res.conflicts.is_empty()
+                || matches!(res.outcome, SyncRunOutcome::Conflict(_));
+            let mut saw_repeated_conflict = false;
+            for c in &res.conflicts {
+                if !seen_conflict_keys.insert((c.note_id.clone(), c.server_ver.clone())) {
+                    saw_repeated_conflict = true;
+                }
+            }
             match res.outcome {
-                SyncRunOutcome::Completed => {
-                    if res.remaining_pending == 0 || res.pushed_count == 0 || batch + 1 == 16 {
-                        return Ok(true);
+                SyncRunOutcome::Completed | SyncRunOutcome::Conflict(_) => {
+                    let has_more = !matches!(
+                        res.pull,
+                        ds_sync::engine::PullOutcome::Completed(_)
+                    ) && !saw_repeated_conflict
+                        && res.remaining_pending > 0
+                        && (res.pushed_count > 0 || !res.conflicts.is_empty());
+                    if !has_more || batch + 1 == 16 {
+                        return Ok(!had_conflict
+                            && res.remaining_pending == 0
+                            && matches!(res.outcome, SyncRunOutcome::Completed));
                     }
                 }
-                SyncRunOutcome::Offline { .. }
-                | SyncRunOutcome::Conflict(_)
+                SyncRunOutcome::Busy
+                | SyncRunOutcome::Offline { .. }
                 | SyncRunOutcome::AuthRequired
                 | SyncRunOutcome::OtpRequired => return Ok(false),
                 SyncRunOutcome::PushDeferred { error } => return Err(error),
             }
         }
-        Ok(true)
+        Ok(!had_conflict)
     })
 }
 

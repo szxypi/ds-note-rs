@@ -120,7 +120,9 @@ impl AppState {
                 self.push_blocks_undo(old_title, old_blocks);
                 Some((prev_idx, 0))
             }
-            RichBlock::InlineImage { .. } | RichBlock::Table { .. } => {
+            RichBlock::InlineImage { .. }
+            | RichBlock::InlinePdf { .. }
+            | RichBlock::Table { .. } => {
                 if cur_empty {
                     self.editor_doc.blocks.remove(idx);
                     self.push_blocks_undo(old_title, old_blocks);
@@ -387,6 +389,12 @@ impl AppState {
         override_text: Option<String>,
     ) -> Option<(usize, usize)> {
         let cur = self.editor_doc.blocks.get(idx)?.clone();
+        if matches!(
+            cur.as_ref(),
+            RichBlock::InlinePdf { .. } | RichBlock::InlineImage { .. }
+        ) {
+            return None;
+        }
         let old_title = self.editor_title.clone();
         let old_blocks = self.editor_doc.blocks.clone();
 
@@ -568,7 +576,10 @@ impl AppState {
                         code.truncate(cut);
                         kept_len = Some(code.len());
                     }
-                    RichBlock::HorizontalRule | RichBlock::InlineImage { .. } | RichBlock::Table { .. } => {}
+                    RichBlock::HorizontalRule
+                    | RichBlock::InlineImage { .. }
+                    | RichBlock::InlinePdf { .. }
+                    | RichBlock::Table { .. } => {}
                 }
                 if let Some(len) = kept_len {
                     self.editor_doc.blocks.drain((lo + 1)..=hi);
@@ -602,7 +613,10 @@ impl AppState {
                         *code = code[cut..].to_owned();
                         trimmed_text = true;
                     }
-                    RichBlock::HorizontalRule | RichBlock::InlineImage { .. } | RichBlock::Table { .. } => {}
+                    RichBlock::HorizontalRule
+                    | RichBlock::InlineImage { .. }
+                    | RichBlock::InlinePdf { .. }
+                    | RichBlock::Table { .. } => {}
                 }
                 if trimmed_text {
                     self.editor_doc.blocks.drain(lo..hi);

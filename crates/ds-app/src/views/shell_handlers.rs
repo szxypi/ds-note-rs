@@ -94,6 +94,106 @@ impl DsNoteShell {
         }
     }
 
+    pub(crate) fn splice_attachments_list_item(&self) {
+        let has_att = self
+            .state
+            .active_note
+            .as_ref()
+            .is_some_and(|n| !n.attachments.is_empty());
+        if !has_att {
+            return;
+        }
+        let item = 1 + self.state.editor_doc.blocks.len();
+        if item < self.editor_ui.block_list_state.item_count() {
+            self.editor_ui.block_list_state.splice(item..item + 1, 1);
+        }
+    }
+
+    /// Cancels any in-flight background note-list refresh and pending search debounce
+    /// so older queries cannot overwrite a newer navigation or synchronous refresh.
+    pub(crate) fn cancel_async_note_list_load(&mut self) {
+        self.search_debounce_task = None;
+        self.note_list_load_gen = self.note_list_load_gen.wrapping_add(1);
+        self.note_list_load_task = None;
+    }
+
+    /// Refreshes the note list off the UI thread when backed by SQLite, discarding stale results.
+    pub(crate) fn refresh_note_list_async(
+        &mut self,
+        reset_scroll: bool,
+        update_sync_count: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_note_list_async_inner(reset_scroll, update_sync_count, 3, cx);
+    }
+
+    fn refresh_note_list_async_inner(
+        &mut self,
+        reset_scroll: bool,
+        update_sync_count: bool,
+        retries_left: u8,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_async_note_list_load();
+
+        if let Some(req) = self.state.build_async_note_list_request() {
+            let load_gen = self.note_list_load_gen;
+            let start_rev = self.state.note_list_revision;
+            self.note_list_load_task = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move { crate::state_nav::load_note_list_for_sqlite(&req) })
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.note_list_load_gen != load_gen {
+                        return;
+                    }
+                    shell.note_list_load_task = None;
+                    if shell.state.note_list_revision != start_rev {
+                        if retries_left > 0 {
+                            shell.refresh_note_list_async_inner(
+                                reset_scroll,
+                                update_sync_count,
+                                retries_left - 1,
+                                cx,
+                            );
+                        } else {
+                            // Exhausted background retries under continuous concurrent mutations:
+                            // converge synchronously so the UI never stays stuck on stale rows.
+                            if update_sync_count {
+                                shell.state.refresh_note_list();
+                            } else {
+                                shell.state.refresh_note_list_for_search();
+                            }
+                            if reset_scroll {
+                                shell.list_ui.reset_scroll();
+                            }
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    shell.state.replace_note_summaries(loaded);
+                    if reset_scroll {
+                        shell.list_ui.reset_scroll();
+                    }
+                    if update_sync_count {
+                        shell.state.refresh_pending_sync_count();
+                    }
+                    cx.notify();
+                });
+            }));
+        } else {
+            if update_sync_count {
+                self.state.refresh_note_list();
+            } else {
+                self.state.refresh_note_list_for_search();
+            }
+            if reset_scroll {
+                self.list_ui.reset_scroll();
+            }
+        }
+    }
+
     pub(crate) fn apply_advanced_search(&mut self, cx: &mut Context<Self>) {
         let t = self.list_ui.adv_title_input.read(cx).text.trim().to_owned();
         self.state.search_query.title = (!t.is_empty()).then_some(t);
@@ -112,7 +212,7 @@ impl DsNoteShell {
             parse_ymd_epoch(&self.list_ui.adv_date_from_input.read(cx).text, false);
         self.state.search_query.mtime_to =
             parse_ymd_epoch(&self.list_ui.adv_date_to_input.read(cx).text, true);
-        self.state.refresh_note_list();
+        self.refresh_note_list_async(true, true, cx);
         cx.notify();
     }
 
@@ -128,7 +228,7 @@ impl DsNoteShell {
         self.list_ui
             .adv_date_to_input
             .update(cx, |inp, cx| inp.clear(cx));
-        self.state.refresh_note_list();
+        self.refresh_note_list_async(true, true, cx);
         cx.notify();
     }
 
@@ -483,6 +583,9 @@ impl DsNoteShell {
             }
             EditorToolbarAction::LockNote(id) => {
                 if self.state.lock_note(&id) {
+                    self.evict_pdf_for_notes(std::slice::from_ref(&id), cx);
+                    self.state.cleanup_temp_previews();
+                    self.pdf_viewer_ui.clear_sensitive_inputs(cx);
                     crate::views::note_popout::close_popouts_for_note(id.as_str(), cx);
                     self.sync_editor_inputs_to_active_note(cx);
                     self.show_toast(
@@ -532,6 +635,7 @@ impl DsNoteShell {
                     self.state.restore_selected_notes();
                     self.show_toast(self.state.locale.pick("Note restored", "已还原笔记"), false, cx);
                 } else {
+                    self.evict_pdf_for_notes(std::slice::from_ref(&target_id), cx);
                     self.state.delete_selected_notes();
                     crate::views::note_popout::close_popouts_for_note(target_id.as_str(), cx);
                     self.show_toast(self.state.locale.pick("Moved to Recycle Bin", "已移入回收站"), false, cx);

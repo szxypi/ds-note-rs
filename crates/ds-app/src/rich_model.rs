@@ -91,6 +91,10 @@ pub enum RichBlock {
         alt: String,
         width_px: Option<u32>,
     },
+    InlinePdf {
+        pdf_ref: String,
+        filename: String,
+    },
 }
 
 impl RichBlock {
@@ -111,6 +115,9 @@ impl RichBlock {
             Self::HorizontalRule => 3,
             Self::InlineImage { alt, ref_id, .. } => {
                 if alt.is_empty() { 9 + ref_id.len() } else { alt.len() }
+            }
+            Self::InlinePdf { filename, pdf_ref } => {
+                if filename.is_empty() { 7 + pdf_ref.len() } else { filename.len() }
             }
         }
     }
@@ -151,6 +158,15 @@ impl RichBlock {
                     out.push_str(alt);
                 }
             }
+            Self::InlinePdf { filename, pdf_ref } => {
+                if filename.is_empty() {
+                    out.push_str("[PDF ");
+                    out.push_str(pdf_ref);
+                    out.push(']');
+                } else {
+                    out.push_str(filename);
+                }
+            }
         }
     }
 
@@ -165,7 +181,7 @@ impl RichBlock {
             Self::ChecklistItem { text, .. } | Self::Blockquote { text } => !text.is_empty(),
             Self::CodeBlock { code, .. } => !code.is_empty(),
             Self::Table { rows, .. } => rows.len() > 1 || rows.iter().any(|r| r.len() > 1 || r.iter().any(|c| !c.is_empty())),
-            Self::HorizontalRule | Self::InlineImage { .. } => true,
+            Self::HorizontalRule | Self::InlineImage { .. } | Self::InlinePdf { .. } => true,
         }
     }
 
@@ -299,7 +315,9 @@ impl RichDocument {
             RichBlock::Table { rows, .. } => rows
                 .iter()
                 .any(|r| r.len() > 1 || r.iter().any(|c| !c.trim().is_empty())),
-            RichBlock::HorizontalRule | RichBlock::InlineImage { .. } => true,
+            RichBlock::HorizontalRule
+            | RichBlock::InlineImage { .. }
+            | RichBlock::InlinePdf { .. } => true,
         })
     }
 
@@ -380,7 +398,9 @@ impl RichDocument {
                     }
                     hit
                 }
-                RichBlock::HorizontalRule | RichBlock::InlineImage { .. } => false,
+                RichBlock::HorizontalRule
+                | RichBlock::InlineImage { .. }
+                | RichBlock::InlinePdf { .. } => false,
             };
             if full {
                 break;

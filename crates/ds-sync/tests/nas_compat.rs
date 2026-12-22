@@ -435,6 +435,187 @@ async fn share_api_permission_user_group_and_paginated_pull_with_loop_guard() {
     assert!(matches!(guard_out, PullOutcome::Completed(s) if s.notes_seen == 1));
 }
 
+fn parse_form_body(req: &str) -> HashMap<String, String> {
+    let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    let mut map = HashMap::new();
+    for pair in body.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            map.insert(percent_decode(k), percent_decode(v));
+        }
+    }
+    map
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (from_hex(bytes[i + 1]), from_hex(bytes[i + 2])) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn from_hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn shortcut_set_and_delete_send_synology_wire_params() {
+    let requests = Arc::new(Mutex::new(Vec::<HashMap<String, String>>::new()));
+    let req_clone = requests.clone();
+    let req_count = Arc::new(Mutex::new(0usize));
+    let count_clone = req_count.clone();
+    let url = spawn_compat_mock(move |req| {
+        let form = parse_form_body(req);
+        req_clone.lock().unwrap().push(form);
+        let mut idx = count_clone.lock().unwrap();
+        *idx += 1;
+        // Return DSM code 114 (NotFound) on the final delete to verify it is tolerated.
+        if *idx == 6 {
+            return (
+                "application/json",
+                br#"{"success":false,"error":{"code":114,"errors":{"synodrive":0}}}"#.to_vec(),
+            );
+        }
+        ("application/json", br#"{"success":true,"data":{}}"#.to_vec())
+    })
+    .await;
+
+    let store = CompatStore::default();
+    let items = [
+        (
+            1,
+            SyncActionKind::SetShortcut,
+            "1036_NOTE1",
+            serde_json::json!({
+                "ref_object_id": "1036_NOTE1",
+                "owner": 1036,
+                "owner_name": "note",
+                "category": "note",
+                "title": "账号和密码"
+            }),
+        ),
+        (
+            2,
+            SyncActionKind::SetShortcut,
+            "work@1036",
+            serde_json::json!({
+                "ref_object_id": "work@1036",
+                "owner": 1036,
+                "owner_name": "note",
+                "category": "tag",
+                "title": "work"
+            }),
+        ),
+        (
+            3,
+            SyncActionKind::SetShortcut,
+            "proj#1036",
+            serde_json::json!({
+                "ref_object_id": "proj#1036",
+                "owner": 1036,
+                "owner_name": "note",
+                "category": "stack",
+                "title": "proj"
+            }),
+        ),
+        (
+            4,
+            SyncActionKind::DeleteShortcut,
+            "1036_NOTE1",
+            serde_json::json!({
+                "ref_object_id": "1036_NOTE1",
+                "category": "note"
+            }),
+        ),
+        (
+            5,
+            SyncActionKind::DeleteShortcut,
+            "work@1036",
+            serde_json::json!({
+                "ref_object_id": "work@1036"
+            }),
+        ),
+        (
+            6,
+            SyncActionKind::DeleteShortcut,
+            "1036_GONE",
+            serde_json::json!({
+                "ref_object_id": "1036_GONE",
+                "category": "note"
+            }),
+        ),
+    ];
+    for (id, action, src, payload) in items {
+        store
+            .enqueue_sync(&SyncQueueItem {
+                id,
+                action,
+                source_id: ObjectId::from(src),
+                payload_json: payload.to_string(),
+                ctime: id,
+                retry_count: 0,
+                next_retry_at: 0,
+                last_error: None,
+            })
+            .unwrap();
+    }
+
+    let engine = SyncEngine::new(new_client(&url));
+    for _ in 0..6 {
+        let out = engine.push_once(&store, 100).await.unwrap();
+        assert!(
+            matches!(out, PushStepOutcome::Pushed { .. }),
+            "expected Pushed, got {out:?}"
+        );
+    }
+    assert!(store.peek_sync_head(i64::MAX).unwrap().is_none());
+
+    let log = requests.lock().unwrap();
+    assert_eq!(log.len(), 6);
+    let expected = [
+        ("set", "object_id", r#"["1036_NOTE1"]"#),
+        ("set", "tag_id", r#"["work@1036"]"#),
+        ("set", "stack_id", r#"["proj#1036"]"#),
+        ("delete", "object_id", r#"["1036_NOTE1"]"#),
+        ("delete", "tag_id", r#"["work@1036"]"#),
+        ("delete", "object_id", r#"["1036_GONE"]"#),
+    ];
+    for (form, (method, key, val)) in log.iter().zip(expected.iter()) {
+        assert_eq!(form.get("api").map(String::as_str), Some("SYNO.NoteStation.Shortcut"));
+        assert_eq!(form.get("version").map(String::as_str), Some("1"));
+        assert_eq!(form.get("method").map(String::as_str), Some(*method));
+        assert_eq!(form.get(*key).map(String::as_str), Some(*val));
+        assert!(!form.contains_key("id"), "unexpected id param: {form:?}");
+        assert!(!form.contains_key("category"), "unexpected category param: {form:?}");
+        assert!(!form.contains_key("title"), "unexpected title param: {form:?}");
+    }
+}
+
 fn sample_note(id: &str) -> Note {
     Note {
         object_id: ObjectId::from(id), remote_object_id: Some(ObjectId::from(id)),

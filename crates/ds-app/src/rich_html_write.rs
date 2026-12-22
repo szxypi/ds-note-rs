@@ -180,6 +180,17 @@ pub fn blocks_to_html(blocks: &[Arc<RichBlock>]) -> String {
                 }
                 out.push_str(" /></div>");
             }
+            RichBlock::InlinePdf { pdf_ref, filename } => {
+                out.push_str("<div><embed type=\"application/pdf\" pdf_ref=\"");
+                push_escaped_html(pdf_ref, &mut out);
+                out.push('"');
+                if !filename.is_empty() {
+                    out.push_str(" title=\"");
+                    push_escaped_html(filename, &mut out);
+                    out.push('"');
+                }
+                out.push_str(" /></div>");
+            }
         }
     }
     close_all_lists(&mut list_stack, &mut out);
@@ -769,5 +780,55 @@ mod tests {
         assert!(html.contains("<td>a<br />b</td>"));
         let reparsed = RichDocument::from_html(&html);
         assert_eq!(doc.blocks, reparsed.blocks);
+    }
+
+    #[test]
+    fn inline_pdf_embed_round_trips_and_sanitizes_non_pdf_embeds() {
+        let html = "<div><embed type=\"application/pdf\" pdf_ref=\"pdf_1\" title=\"spec.pdf\" /></div>\
+            <div><embed type=\"application/x-shockwave-flash\" src=\"evil.swf\" /></div>\
+            <div><embed type=\"application/pdf\" ref=\"pdf_2\" /></div>";
+        let doc = RichDocument::from_html(html);
+        let pdfs: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| match b.as_ref() {
+                RichBlock::InlinePdf { pdf_ref, filename } => Some((pdf_ref.as_str(), filename.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pdfs, vec![("pdf_1", "spec.pdf"), ("pdf_2", "")]);
+        let serialized = doc.to_html();
+        let sanitized = ds_core::html::sanitize_note_html(&serialized);
+        assert!(sanitized.contains("application/pdf"));
+        assert!(sanitized.contains("pdf_ref=\"pdf_1\""));
+        assert!(!sanitized.contains("evil.swf"));
+        let reparsed = RichDocument::from_html(&sanitized);
+        let reparsed_pdfs: Vec<_> = reparsed
+            .blocks
+            .iter()
+            .filter_map(|b| match b.as_ref() {
+                RichBlock::InlinePdf { pdf_ref, filename } => Some((pdf_ref.as_str(), filename.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reparsed_pdfs, pdfs);
+
+        // Whitespace entities are decoded before emptiness checks so fallbacks trigger cleanly.
+        let edge_html = "<div><embed type=\"application/pdf\" pdf_ref=\"&#32;\" title=\"skip.pdf\" /></div>\
+            <div><embed type=\"application/pdf\" pdf_ref=\"\" ref=\"pdf_fallback\" title=\"&#32;\" alt=\"alt.pdf\" /></div>\
+            <div><embed type=\"application/pdf\" pdf_ref=\"&#32;\" ref=\"pdf_ent\" title=\"A &amp; B.pdf\" /></div>";
+        let edge_doc = RichDocument::from_html(edge_html);
+        let edge_pdfs: Vec<_> = edge_doc
+            .blocks
+            .iter()
+            .filter_map(|b| match b.as_ref() {
+                RichBlock::InlinePdf { pdf_ref, filename } => Some((pdf_ref.as_str(), filename.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            edge_pdfs,
+            vec![("pdf_fallback", "alt.pdf"), ("pdf_ent", "A & B.pdf")]
+        );
     }
 }

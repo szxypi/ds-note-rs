@@ -291,6 +291,7 @@ impl DsNoteShell {
                             ) {
                                 Ok(rep) => {
                                     let _ = sqlite.set_meta("legacy_imported", "1");
+                                    shell.cancel_async_note_list_load();
                                     shell.state.refresh_all();
                                     shell.show_toast(
                                         format!("Imported {} notebooks, {} notes", rep.notebooks, rep.notes),
@@ -352,6 +353,8 @@ impl DsNoteShell {
             self.ai_ui.clear_sensitive_inputs(cx);
         }
         if is_unlink {
+            self.pdf_cache.clear_all();
+            self.pdf_viewer_ui.clear_sensitive_inputs(cx);
             crate::views::note_popout::close_all_popouts(cx);
             self.sync_editor_inputs_to_active_note(cx);
         }

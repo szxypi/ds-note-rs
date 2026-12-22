@@ -1,6 +1,8 @@
 //! Standalone pop-out window view for reading a single note (`UI-17` Open-in-Window).
 
 use crate::i18n_ui::{UiLocale, UiLocaleExt};
+use crate::pdf_cache::{PdfCachedPage, PdfInlinePreviewState, PdfPageCacheKey, PdfPreviewCache};
+use crate::pdf_render::{PdfRenderError, is_pdf_attachment_meta, quantize_pdf_width, render_pdf_page};
 use crate::state::{AppState, CachedImageEntry};
 use crate::plain_text::strip_formatting_to_plain_text;
 use crate::rich_model::{RichBlock, RichDocument};
@@ -8,15 +10,21 @@ use crate::text_input::TextInput;
 use crate::theme::{DsTheme, resolve_editor_font, ui_font};
 use crate::views::editor_blocks::{RichBlockStyle, load_block_input, render_rich_block};
 use crate::views::editor_body::{EditorCtxTarget, centered_editor_row};
+use crate::views::pdf_viewer::{PdfInlineCallbacks, render_inline_pdf_card};
+use crate::views::shell_pdf::{attachment_matches_pdf_ref, localize_pdf_error};
 use crate::views::widgets::format_epoch;
 use ds_types::id::ObjectId;
 use ds_types::models::Note;
 use gpui::{
-    AnyWindowHandle, App, AppContext, ClipboardItem, Context, FontWeight, Global,
-    InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
-    TaskExt, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, div, px, size,
+    AnyWindowHandle, App, AppContext, ClipboardItem, Context, FontWeight, Global, Image,
+    ImageFormat, InteractiveElement, IntoElement, ParentElement, Render,
+    StatefulInteractiveElement, Styled, TaskExt, WeakEntity, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions, div, px, size,
 };
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 pub(crate) fn is_popout_external_url_allowed(url: &str) -> bool {
@@ -154,16 +162,67 @@ pub fn close_all_popouts(cx: &mut App) {
     close_popout_handles(cx, PopoutTracker::take_all);
 }
 
+#[derive(Clone)]
+struct PopoutPdfDoc {
+    file_id: ObjectId,
+    filename: String,
+    file_size: u64,
+    pdf_ref: Option<String>,
+    ref_id: Option<String>,
+    remote_file_id: Option<ObjectId>,
+}
+
+impl PopoutPdfDoc {
+    fn matches_ref(&self, ref_or_id: &str) -> bool {
+        self.file_id.as_str() == ref_or_id
+            || self.pdf_ref.as_deref() == Some(ref_or_id)
+            || self.remote_file_id.as_ref().map(ObjectId::as_str) == Some(ref_or_id)
+            || self.ref_id.as_deref() == Some(ref_or_id)
+    }
+}
+
+/// Maps a PDF render error to inline-card flags for the read-only popout window.
+///
+/// The popout has no PDF password prompt, so password-protected documents surface an
+/// explanatory error directing the user to the main window reader or external opener.
+fn popout_pdf_error_state(
+    doc_err: Option<&PdfRenderError>,
+    locale: UiLocale,
+) -> (bool, Option<String>) {
+    match doc_err {
+        None => (false, None),
+        Some(PdfRenderError::PasswordRequired | PdfRenderError::InvalidPassword) => (
+            false,
+            Some(
+                locale
+                    .pick(
+                        "Password-protected PDF — open it in the main window reader or externally",
+                        "此 PDF 已加密，请在主窗口全屏阅读器或系统程序中打开",
+                    )
+                    .to_owned(),
+            ),
+        ),
+        Some(err) => (false, Some(localize_pdf_error(err, locale))),
+    }
+}
+
 /// Standalone read-only window showing a single note.
 pub struct NotePopoutWindow {
     #[allow(dead_code)]
     note_id: String,
-    #[allow(dead_code)]
     is_encrypted: bool,
     title: String,
     modified: i64,
     doc: RichDocument,
     images: HashMap<String, Option<CachedImageEntry>>,
+    pdfs: Vec<PopoutPdfDoc>,
+    pdf_cache: PdfPreviewCache,
+    blob_store: Arc<dyn ds_types::BlobStore>,
+    fs_blobs: Option<Arc<ds_storage::FsBlobStore>>,
+    passphrase: Option<zeroize::Zeroizing<String>>,
+    wrote_temp_preview: bool,
+    closed: Arc<AtomicBool>,
+    fallback_temp_paths: Arc<Mutex<Vec<std::path::PathBuf>>>,
     dummy_input: gpui::Entity<TextInput>,
     active_block_idx: Option<usize>,
     active_table_cell: Option<(usize, usize)>,
@@ -171,6 +230,105 @@ pub struct NotePopoutWindow {
     font_family: Option<String>,
     locale: UiLocale,
     _subscriptions: Vec<gpui::Subscription>,
+}
+
+impl Drop for NotePopoutWindow {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        if self.is_encrypted
+            && self.wrote_temp_preview
+            && let Some(fs_blobs) = &self.fs_blobs
+        {
+            let _ = fs_blobs.cleanup_temp_previews();
+        }
+        if let Ok(mut paths) = self.fallback_temp_paths.lock() {
+            for p in paths.drain(..) {
+                let _ = std::fs::remove_file(&p);
+                if let Some(dir) = p.parent() {
+                    let _ = std::fs::remove_dir(dir);
+                }
+            }
+        }
+    }
+}
+
+fn read_popout_pdf_plain_bytes(
+    blobs: &dyn ds_types::BlobStore,
+    file_id: &ObjectId,
+    passphrase: Option<&str>,
+) -> Option<Vec<u8>> {
+    let raw = blobs.get_attachment(file_id).ok()?;
+    if ds_core::crypto::is_encrypted_attachment_blob(&raw) {
+        if !ds_core::crypto::is_saltv2_ciphertext(&raw)
+            && let Some(pass) = passphrase
+            && let Ok(pt) = ds_core::crypto::decrypt_openssl_salted_bytes(&raw, pass)
+        {
+            Some(pt)
+        } else {
+            None
+        }
+    } else {
+        Some(raw)
+    }
+}
+
+fn write_popout_temp_preview_safe(
+    fs_blobs: Option<&ds_storage::FsBlobStore>,
+    is_encrypted: bool,
+    file_id: &ObjectId,
+    filename: &str,
+    bytes: &[u8],
+) -> Option<(std::path::PathBuf, bool)> {
+    if let Some(store) = fs_blobs {
+        return store
+            .write_temp_preview(file_id, filename, bytes)
+            .ok()
+            .map(|p| (p, false));
+    }
+    // Never write decrypted attachments from encrypted notes into shared `/tmp`.
+    if is_encrypted {
+        return None;
+    }
+    use std::io::Write as _;
+    let unique = ObjectId::mint_local(ds_types::id::LocalPrefix::File);
+    let private_root = std::env::temp_dir().join(format!("ds-note-rs-popout-{}", unique.as_str()));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(&private_root).ok()?;
+    let path = crate::views::shell_handlers::sanitize_temp_preview_paths(
+        &private_root,
+        file_id,
+        filename,
+    );
+    let parent = path.parent()?;
+    if parent != private_root {
+        let mut sub_builder = std::fs::DirBuilder::new();
+        sub_builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            sub_builder.mode(0o700);
+        }
+        sub_builder.create(parent).ok()?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path).ok()?;
+    if file.write_all(bytes).is_err() {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some((path, true))
 }
 
 impl NotePopoutWindow {
@@ -189,10 +347,45 @@ impl NotePopoutWindow {
         let modified = note.mtime;
         let doc = state.editor_doc.clone();
         let refs = collect_popout_image_keys(note, &doc);
-        let images = refs.into_iter().map(|id| {
-            let image = state.cached_image_with_dims(&id);
-            (id, image)
-        }).collect();
+        let note_attachments: Vec<_> = note.attachments.values().cloned().collect();
+        let images = refs
+            .into_iter()
+            .map(|id| {
+                let image = state.cached_image_with_dims(&id);
+                (id, image)
+            })
+            .collect();
+        let blob_store = state.blob_store.clone();
+        let fs_blobs = state.fs_blobs.clone();
+        let passphrase = state.unlocked_passphrases.get(id).cloned();
+        let mut pdfs = Vec::new();
+        let mut pdf_cache = PdfPreviewCache::new();
+        let mut auto_idx = 0usize;
+        for att in &note_attachments {
+            let in_doc = doc.blocks.iter().any(|b| match b.as_ref() {
+                RichBlock::InlinePdf { pdf_ref, .. } => attachment_matches_pdf_ref(att, pdf_ref),
+                _ => false,
+            });
+            if !in_doc
+                && !is_pdf_attachment_meta(&att.mime_type, &att.filename, att.pdf_ref.as_deref())
+            {
+                continue;
+            }
+            if auto_idx >= 3 {
+                pdf_cache
+                    .inline_collapsed
+                    .insert(att.file_id.as_str().to_owned());
+            }
+            auto_idx += 1;
+            pdfs.push(PopoutPdfDoc {
+                file_id: att.file_id.clone(),
+                filename: att.filename.clone(),
+                file_size: att.size,
+                pdf_ref: att.pdf_ref.clone(),
+                ref_id: att.ref_id.clone(),
+                remote_file_id: att.remote_file_id.clone(),
+            });
+        }
         let font_size = state.settings.font_size.clamp(12, 32);
         let font_family = state.settings.editor_font_family.clone();
         let locale = state.locale;
@@ -236,13 +429,21 @@ impl NotePopoutWindow {
                             this.clear_active_block_state(cx);
                         }),
                     ];
-                    Self {
+                    let mut view = Self {
                         note_id,
                         is_encrypted,
                         title,
                         modified,
                         doc,
                         images,
+                        pdfs,
+                        pdf_cache,
+                        blob_store,
+                        fs_blobs,
+                        passphrase,
+                        wrote_temp_preview: false,
+                        closed: Arc::new(AtomicBool::new(false)),
+                        fallback_temp_paths: Arc::new(Mutex::new(Vec::new())),
                         dummy_input,
                         active_block_idx: None,
                         active_table_cell: None,
@@ -250,7 +451,17 @@ impl NotePopoutWindow {
                         font_family,
                         locale,
                         _subscriptions: subscriptions,
+                    };
+                    let initial_pdfs: Vec<ObjectId> = view
+                        .pdfs
+                        .iter()
+                        .filter(|p| !view.pdf_cache.is_inline_collapsed(p.file_id.as_str()))
+                        .map(|p| p.file_id.clone())
+                        .collect();
+                    for fid in initial_pdfs {
+                        view.ensure_pdf_page(&fid, 0, cx);
                     }
+                    view
                 })
             },
         )
@@ -278,6 +489,99 @@ impl NotePopoutWindow {
             true
         } else {
             false
+        }
+    }
+
+    fn ensure_pdf_page(&mut self, file_id: &ObjectId, page_index: u32, cx: &mut Context<Self>) {
+        let width_bucket = quantize_pdf_width(960);
+        let key = PdfPageCacheKey {
+            file_id: file_id.as_str().to_owned(),
+            page_index,
+            width_bucket,
+        };
+        if self.pdf_cache.get_page(&key).is_some() || self.pdf_cache.is_key_in_flight(&key) {
+            return;
+        }
+        if !self.pdfs.iter().any(|p| &p.file_id == file_id) {
+            return;
+        }
+        let Some(generation) = self.pdf_cache.begin_render(key.clone()) else {
+            return;
+        };
+        let blobs = self.blob_store.clone();
+        let passphrase = self.passphrase.clone();
+        let fid_owned = file_id.clone();
+        let fid_bg = file_id.clone();
+        let bg = cx.background_executor().spawn(async move {
+            let Some(bytes) = read_popout_pdf_plain_bytes(
+                blobs.as_ref(),
+                &fid_bg,
+                passphrase.as_deref().map(String::as_str),
+            ) else {
+                return Err(PdfRenderError::InvalidPdf(
+                    "attachment blob missing or unavailable offline".to_owned(),
+                ));
+            };
+            render_pdf_page(&bytes, page_index, width_bucket, None)
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx| {
+            let res = bg.await;
+            let _ = this.update(cx, |win, cx| {
+                if !win.pdf_cache.finish_render(&key, generation) {
+                    cx.notify();
+                    return;
+                }
+                match res {
+                    Ok(rendered) => {
+                        let byte_len = rendered.png_bytes.len();
+                        let image = Arc::new(Image::from_bytes(ImageFormat::Png, rendered.png_bytes));
+                        win.pdf_cache.insert_page(
+                            key,
+                            PdfCachedPage {
+                                image,
+                                pixel_size: rendered.pixel_size,
+                                page_pts: rendered.page_pts,
+                                page_count: rendered.page_count,
+                                byte_len,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        win.pdf_cache
+                            .doc_errors
+                            .insert(fid_owned.as_str().to_owned(), err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pdf_preview_state(&self, pdf: &PopoutPdfDoc) -> PdfInlinePreviewState {
+        let fid = pdf.file_id.as_str();
+        let current_page = self.pdf_cache.page_for_inline(fid);
+        let cached = self
+            .pdf_cache
+            .get_any_width_page(fid, current_page, quantize_pdf_width(960));
+        let page_count = cached
+            .as_ref()
+            .map(|c| c.page_count)
+            .or_else(|| self.pdf_cache.doc_page_counts.get(fid).copied());
+        let doc_err = self.pdf_cache.doc_errors.get(fid);
+        let (password_required, error) = popout_pdf_error_state(doc_err, self.locale);
+        PdfInlinePreviewState {
+            file_id: pdf.file_id.clone(),
+            filename: pdf.filename.clone(),
+            file_size: pdf.file_size,
+            current_page,
+            page_count,
+            collapsed: self.pdf_cache.is_inline_collapsed(fid),
+            loading: self.pdf_cache.is_page_in_flight(fid, current_page),
+            password_required,
+            error,
+            page_image: cached.as_ref().map(|c| c.image.clone()),
+            pixel_size: cached.as_ref().map(|c| c.pixel_size),
         }
     }
 
@@ -356,11 +660,186 @@ impl Render for NotePopoutWindow {
                     ),
             );
 
+        let pdf_cb = PdfInlineCallbacks::<Self> {
+            on_open_pdf: Rc::new(|this, (fid, fname, _), cx| {
+                if !this.pdfs.iter().any(|p| p.file_id == fid) {
+                    return;
+                }
+                if this.pdf_cache.is_inline_collapsed(fid.as_str()) {
+                    this.pdf_cache.toggle_inline_collapsed(fid.as_str());
+                    let p = this.pdf_cache.page_for_inline(fid.as_str());
+                    this.ensure_pdf_page(&fid, p, cx);
+                    cx.notify();
+                } else {
+                    if crate::views::shell_handlers::is_blocked_executable_filename(&fname) {
+                        return;
+                    }
+                    if this.is_encrypted && this.fs_blobs.is_none() {
+                        return;
+                    }
+                    let blobs = this.blob_store.clone();
+                    let fs_blobs = this.fs_blobs.clone();
+                    let passphrase = this.passphrase.clone();
+                    let closed = this.closed.clone();
+                    let fallback_paths = this.fallback_temp_paths.clone();
+                    let is_encrypted = this.is_encrypted;
+                    this.wrote_temp_preview = true;
+                    cx.background_executor()
+                        .spawn(async move {
+                            if closed.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if let Some(bytes) = read_popout_pdf_plain_bytes(
+                                blobs.as_ref(),
+                                &fid,
+                                passphrase.as_deref().map(String::as_str),
+                            ) && !closed.load(Ordering::Acquire)
+                                && let Some((path, is_fallback)) = write_popout_temp_preview_safe(
+                                    fs_blobs.as_deref(),
+                                    is_encrypted,
+                                    &fid,
+                                    &fname,
+                                    &bytes,
+                                )
+                            {
+                                if closed.load(Ordering::Acquire) {
+                                    if is_fallback {
+                                        let _ = std::fs::remove_file(&path);
+                                    } else if let Some(store) = fs_blobs.as_deref() {
+                                        let _ = store.cleanup_temp_previews();
+                                    }
+                                    return;
+                                }
+                                if is_fallback && let Ok(mut list) = fallback_paths.lock() {
+                                    list.push(path.clone());
+                                }
+                                let _ = open::that(&path);
+                            }
+                        })
+                        .detach();
+                }
+            }),
+            on_inline_page: Rc::new(|this, (fid, page), cx| {
+                let target = this
+                    .pdf_cache
+                    .doc_page_counts
+                    .get(fid.as_str())
+                    .copied()
+                    .filter(|&n| n > 0)
+                    .map_or(page, |n| page.min(n - 1));
+                this.pdf_cache.set_inline_page(fid.as_str(), target);
+                this.ensure_pdf_page(&fid, target, cx);
+                cx.notify();
+            }),
+            on_inline_toggle: Rc::new(|this, fid, cx| {
+                let collapsed = this.pdf_cache.toggle_inline_collapsed(fid.as_str());
+                if !collapsed {
+                    let p = this.pdf_cache.page_for_inline(fid.as_str());
+                    this.ensure_pdf_page(&fid, p, cx);
+                }
+                cx.notify();
+            }),
+            on_inline_retry: Rc::new(|this, fid, cx| {
+                this.pdf_cache.doc_errors.remove(fid.as_str());
+                let p = this.pdf_cache.page_for_inline(fid.as_str());
+                this.ensure_pdf_page(&fid, p, cx);
+                cx.notify();
+            }),
+            on_save_attachment: Rc::new(|this, fid, fname, cx| {
+                if !this.pdfs.iter().any(|p| p.file_id == fid) {
+                    return;
+                }
+                let blobs = this.blob_store.clone();
+                let passphrase = this.passphrase.clone();
+                let rx = cx.prompt_for_new_path(&std::env::temp_dir(), Some(&fname));
+                cx.spawn(async move |_, cx| {
+                    if let Ok(Ok(Some(dest))) = rx.await {
+                        cx.background_executor()
+                            .spawn(async move {
+                                let Some(bytes) = read_popout_pdf_plain_bytes(
+                                    blobs.as_ref(),
+                                    &fid,
+                                    passphrase.as_deref().map(String::as_str),
+                                ) else {
+                                    tracing::warn!(file_id = %fid, "popout save attachment: blob unavailable");
+                                    return;
+                                };
+                                if let Err(err) = std::fs::write(&dest, bytes.as_slice()) {
+                                    tracing::warn!(path = %dest.display(), error = %err, "popout save attachment failed");
+                                }
+                            })
+                            .await;
+                    }
+                })
+                .detach();
+            }),
+            on_open_external: Rc::new(|this, fid, fname, cx| {
+                if crate::views::shell_handlers::is_blocked_executable_filename(&fname) {
+                    return;
+                }
+                if !this.pdfs.iter().any(|p| p.file_id == fid) {
+                    return;
+                }
+                if this.is_encrypted && this.fs_blobs.is_none() {
+                    return;
+                }
+                let blobs = this.blob_store.clone();
+                let fs_blobs = this.fs_blobs.clone();
+                let passphrase = this.passphrase.clone();
+                let closed = this.closed.clone();
+                let fallback_paths = this.fallback_temp_paths.clone();
+                let is_encrypted = this.is_encrypted;
+                this.wrote_temp_preview = true;
+                cx.background_executor()
+                    .spawn(async move {
+                        if closed.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if let Some(bytes) = read_popout_pdf_plain_bytes(
+                            blobs.as_ref(),
+                            &fid,
+                            passphrase.as_deref().map(String::as_str),
+                        ) && !closed.load(Ordering::Acquire)
+                            && let Some((path, is_fallback)) = write_popout_temp_preview_safe(
+                                fs_blobs.as_deref(),
+                                is_encrypted,
+                                &fid,
+                                &fname,
+                                &bytes,
+                            )
+                        {
+                            if closed.load(Ordering::Acquire) {
+                                if is_fallback {
+                                    let _ = std::fs::remove_file(&path);
+                                } else if let Some(store) = fs_blobs.as_deref() {
+                                    let _ = store.cleanup_temp_previews();
+                                }
+                                return;
+                            }
+                            if is_fallback && let Ok(mut list) = fallback_paths.lock() {
+                                list.push(path.clone());
+                            }
+                            let _ = open::that(&path);
+                        }
+                    })
+                    .detach();
+                cx.notify();
+            }),
+        };
+
         for (idx, block) in self.doc.blocks.iter().enumerate() {
             let img = match block.as_ref() {
                 RichBlock::InlineImage { ref_id, .. } => {
                     self.images.get(ref_id).cloned().flatten()
                 }
+                _ => None,
+            };
+            let pdf_preview = match block.as_ref() {
+                RichBlock::InlinePdf { pdf_ref, .. } => self
+                    .pdfs
+                    .iter()
+                    .find(|p| p.matches_ref(pdf_ref))
+                    .map(|p| self.pdf_preview_state(p)),
                 _ => None,
             };
             col = col.child(render_rich_block(
@@ -385,6 +864,7 @@ impl Render for NotePopoutWindow {
                 self.active_table_cell.filter(|_| self.active_block_idx == Some(idx)),
                 &self.dummy_input,
                 img,
+                pdf_preview.as_ref(),
                 theme,
                 cx,
                 |this, i, cell, ev, w, cx| {
@@ -405,6 +885,7 @@ impl Render for NotePopoutWindow {
                 |_, _, _, _, _| {},
                 |_, _, _| {},
                 |_, _, _, _| {},
+                Some(&pdf_cb),
                 |_, url, _| {
                     if let Some(safe) = crate::rich_html_write::normalize_external_url(&url) {
                         let _ = open::that(&safe);
@@ -439,6 +920,24 @@ impl Render for NotePopoutWindow {
                 |_, _, _, _| {},
             ));
         }
+        for (pi, pdf) in self.pdfs.iter().enumerate() {
+            let already_inline = self.doc.blocks.iter().any(|b| match b.as_ref() {
+                RichBlock::InlinePdf { pdf_ref, .. } => pdf.matches_ref(pdf_ref),
+                _ => false,
+            });
+            if !already_inline {
+                let preview = self.pdf_preview_state(pdf);
+                col = col.child(render_inline_pdf_card(
+                    20_000 + pi,
+                    &preview,
+                    720.0,
+                    locale,
+                    theme,
+                    cx,
+                    &pdf_cb,
+                ));
+            }
+        }
         div()
             .id("popout-scroll")
             .size_full()
@@ -458,7 +957,10 @@ impl Render for NotePopoutWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{PopoutTracker, collect_popout_image_keys, is_popout_external_url_allowed};
+    use super::{
+        PopoutTracker, collect_popout_image_keys, is_popout_external_url_allowed,
+        popout_pdf_error_state,
+    };
     use crate::rich_model::{RichBlock, RichDocument};
     use ds_types::id::ObjectId;
     use ds_types::models::{Attachment, Note, OwnerInfo, PermissionLevel};
@@ -545,6 +1047,32 @@ mod tests {
         assert!(!is_popout_external_url_allowed("notestation://local/self/n1"));
         assert!(!is_popout_external_url_allowed(r"\\evil\share\payload.exe"));
         assert!(!is_popout_external_url_allowed("ms-msdt:/id"));
+    }
+
+    #[test]
+    fn popout_maps_password_pdf_to_actionable_error_instead_of_dead_unlock_card() {
+        // The popout has no password input: it must not advertise a clickable unlock card.
+        let (password_required, err) = popout_pdf_error_state(
+            Some(&crate::pdf_render::PdfRenderError::PasswordRequired),
+            crate::i18n_ui::UiLocale::ZhCn,
+        );
+        assert!(!password_required);
+        let msg = err.expect("password PDF must surface an explanatory error");
+        assert!(msg.contains("主窗口"), "unexpected message: {msg}");
+        assert!(msg.contains("全屏阅读器"), "unexpected message: {msg}");
+
+        let (password_required, err) = popout_pdf_error_state(
+            Some(&crate::pdf_render::PdfRenderError::InvalidPassword),
+            crate::i18n_ui::UiLocale::En,
+        );
+        assert!(!password_required);
+        let en = err.unwrap();
+        assert!(en.contains("main window reader"));
+        assert!(en.contains("externally"));
+
+        let (password_required, err) = popout_pdf_error_state(None, crate::i18n_ui::UiLocale::ZhCn);
+        assert!(!password_required);
+        assert!(err.is_none());
     }
 
     #[test]

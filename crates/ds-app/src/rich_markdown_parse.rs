@@ -51,6 +51,50 @@ pub(crate) fn parse_notestation_img(t: &str) -> Option<(String, String)> {
     Some((alt.to_owned(), ref_id.to_owned()))
 }
 
+pub(crate) fn parse_notestation_pdf(t: &str) -> Option<(String, String)> {
+    let inner = t.strip_prefix("![")?;
+    let marker = "](notestation-pdf://";
+    let mid = inner.rfind(marker)?;
+    let filename = &inner[..mid];
+    let raw_ref = inner[mid + marker.len()..].strip_suffix(')')?.trim();
+    if raw_ref.is_empty()
+        || raw_ref
+            .chars()
+            .any(|c| c == ')' || c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let pdf_ref = percent_decode_pdf_ref(raw_ref)?;
+    if pdf_ref.trim().is_empty() {
+        return None;
+    }
+    Some((filename.to_owned(), pdf_ref))
+}
+
+fn percent_decode_pdf_ref(raw: &str) -> Option<String> {
+    if !raw.contains('%') {
+        return Some(raw.to_owned());
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 pub(crate) fn parse_table_alignments(line: &str) -> Option<Vec<BlockAlign>> {
     let trimmed = line.trim();
     if !trimmed.contains('-') {

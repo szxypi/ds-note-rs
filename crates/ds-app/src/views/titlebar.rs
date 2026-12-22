@@ -1,5 +1,6 @@
 //! Client-decorated GPUI titlebar with Win10/Win11 Fluent SVG caption buttons.
 
+#[cfg(test)]
 use crate::assets_icons::{
     WIN_CAPTION_CLOSE_SVG, WIN_CAPTION_FULLSCREEN_SVG, WIN_CAPTION_MAX_SVG, WIN_CAPTION_MIN_SVG,
     WIN_CAPTION_RESTORE_SVG,
@@ -22,6 +23,7 @@ pub fn window_titlebar_options() -> TitlebarOptions {
 }
 
 /// Returns the embedded 12x12 Fluent SVG bytes for Maximize/Restore caption button.
+#[cfg(test)]
 #[must_use]
 pub const fn windows_maximize_svg(is_maximized: bool) -> &'static [u8] {
     if is_maximized {
@@ -31,9 +33,19 @@ pub const fn windows_maximize_svg(is_maximized: bool) -> &'static [u8] {
     }
 }
 
-fn caption_svg(svg_bytes: &'static [u8], color: Hsla) -> Svg {
+/// Returns the embedded asset path for the Maximize/Restore caption button SVG.
+#[must_use]
+pub const fn windows_maximize_svg_path(is_maximized: bool) -> &'static str {
+    if is_maximized {
+        "icons/win-caption-restore.svg"
+    } else {
+        "icons/win-caption-max.svg"
+    }
+}
+
+fn caption_svg(path: &'static str, color: Hsla) -> Svg {
     svg()
-        .data(svg_bytes)
+        .path(path)
         .size(px(12.0))
         .flex_none()
         .text_color(color)
@@ -146,7 +158,7 @@ fn render_windows_caption_controls(
                 .hover(move |s| s.bg(hover_bg))
                 .active(move |s| s.bg(active_bg))
                 .on_click(|_, window, _| window.toggle_fullscreen())
-                .child(caption_svg(WIN_CAPTION_FULLSCREEN_SVG, fg)),
+                .child(caption_svg("icons/win-caption-fullscreen.svg", fg)),
         )
         .child(
             div()
@@ -160,7 +172,7 @@ fn render_windows_caption_controls(
                 .window_control_area(WindowControlArea::Min)
                 .hover(move |s| s.bg(hover_bg))
                 .active(move |s| s.bg(active_bg))
-                .child(caption_svg(WIN_CAPTION_MIN_SVG, fg)),
+                .child(caption_svg("icons/win-caption-min.svg", fg)),
         )
         .child(
             div()
@@ -174,7 +186,7 @@ fn render_windows_caption_controls(
                 .window_control_area(WindowControlArea::Max)
                 .hover(move |s| s.bg(hover_bg))
                 .active(move |s| s.bg(active_bg))
-                .child(caption_svg(windows_maximize_svg(is_maximized), fg)),
+                .child(caption_svg(windows_maximize_svg_path(is_maximized), fg)),
         )
         .child(
             div()
@@ -190,7 +202,7 @@ fn render_windows_caption_controls(
                 .hover(|s| s.bg(rgb(0xC42B1C)))
                 .active(|s| s.bg(rgb(0xB22417)))
                 .child(
-                    caption_svg(WIN_CAPTION_CLOSE_SVG, fg)
+                    caption_svg("icons/win-caption-close.svg", fg)
                         .group_hover("win-caption-close", |s| s.text_color(rgb(0xFFFFFF))),
                 ),
         )
@@ -226,7 +238,7 @@ fn render_linux_caption_controls(
                 .occlude()
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(|_, window, _| window.toggle_fullscreen())
-                .child(caption_svg(WIN_CAPTION_FULLSCREEN_SVG, fg)),
+                .child(caption_svg("icons/win-caption-fullscreen.svg", fg)),
         )
         .child(
             div()
@@ -241,7 +253,7 @@ fn render_linux_caption_controls(
                 .occlude()
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(|_, window, _| window.minimize_window())
-                .child(caption_svg(WIN_CAPTION_MIN_SVG, fg)),
+                .child(caption_svg("icons/win-caption-min.svg", fg)),
         )
         .child(
             div()
@@ -256,7 +268,7 @@ fn render_linux_caption_controls(
                 .occlude()
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(|_, window, _| window.zoom_window())
-                .child(caption_svg(windows_maximize_svg(is_maximized), fg)),
+                .child(caption_svg(windows_maximize_svg_path(is_maximized), fg)),
         )
         .child(
             div()
@@ -273,7 +285,7 @@ fn render_linux_caption_controls(
                 .hover(move |s| s.bg(danger_bg))
                 .on_click(on_close_click)
                 .child(
-                    caption_svg(WIN_CAPTION_CLOSE_SVG, fg)
+                    caption_svg("icons/win-caption-close.svg", fg)
                         .group_hover("linux-caption-close", move |s| s.text_color(danger_fg)),
                 ),
         )

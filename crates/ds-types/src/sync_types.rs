@@ -205,6 +205,79 @@ pub struct ConflictInfo {
     pub server_ver: String,
 }
 
+/// Last-synced note baseline used for 3-way conflict auto-merge and authoritative `ver` tracking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteSyncBase {
+    /// Note identifier matching the local `note.object_id`.
+    pub object_id: ObjectId,
+    /// Last confirmed server version token.
+    pub ver: String,
+    /// Last synced note title.
+    pub title: String,
+    /// Last synced HTML body (or ciphertext when `encrypt` is `true`).
+    pub content: String,
+    /// Last synced tag titles.
+    pub tags: Vec<String>,
+    /// Last synced parent notebook ID.
+    pub parent_id: ObjectId,
+    /// Last synced recycle flag.
+    pub recycle: bool,
+    /// Last synced source URL.
+    pub source_url: Option<String>,
+    /// Last synced location label.
+    pub location: Option<String>,
+    /// Whether the synced revision is encrypted.
+    pub encrypt: bool,
+    /// Unix epoch seconds when this baseline was recorded.
+    pub updated_at: i64,
+}
+
+impl NoteSyncBase {
+    /// Captures a baseline snapshot from `note` at `updated_at`.
+    #[must_use]
+    pub fn from_note(note: &crate::models::Note, updated_at: i64) -> Self {
+        Self {
+            object_id: note.object_id.clone(),
+            ver: note.ver.clone(),
+            title: note.title.clone(),
+            content: note.content.clone(),
+            tags: note.tags.clone(),
+            parent_id: note.parent_id.clone(),
+            recycle: note.recycle,
+            source_url: note.source_url.clone(),
+            location: note.location.clone(),
+            encrypt: note.encrypt,
+            updated_at,
+        }
+    }
+}
+
+/// Persistent quarantined `1064` conflict payload stored alongside its `sync` queue row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncConflictRecord {
+    /// Backing `sync.id` row quarantined in `status = 'conflict'`.
+    pub queue_id: i64,
+    /// UI-facing conflict comparison summary.
+    pub info: ConflictInfo,
+    /// Full server note snapshot fetched at conflict time for lossless `KeepServer`/`DuplicateBoth`.
+    #[serde(default)]
+    pub server_note: Option<crate::models::Note>,
+    /// Remote attachment IDs scheduled for deletion on the conflicted mutation.
+    #[serde(default)]
+    pub deleted_attachments: Vec<String>,
+}
+
+/// Outcome of attempting to quarantine a `sync` row after a `1064` conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictMarkResult {
+    /// Row was quarantined at the expected queue revision.
+    Quarantined,
+    /// Row advanced or disappeared concurrently; caller should re-process instead of quarantining.
+    StaleRevision,
+    /// Store implementation does not support persistent conflict quarantine.
+    Unsupported,
+}
+
 /// User choice resolving a [`ConflictInfo`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ConflictResolution {

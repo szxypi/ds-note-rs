@@ -73,6 +73,7 @@ impl DsNoteShell {
                 .active_note
                 .as_ref()
                 .is_some_and(|n| note_ids.contains(&n.object_id));
+        self.cancel_async_note_list_load();
         let outcome = self.state.copy_or_move_notes(&note_ids, &target_nb, is_move);
         if active_moved && outcome.moved_or_copied > 0 && self.editor_ui.block_list_state.item_count() > 0 {
             self.editor_ui.block_list_state.splice(0..1, 1);
@@ -161,11 +162,70 @@ impl DsNoteShell {
                 self.dialog_ui.clear_sensitive_inputs(cx);
             }
             DialogAction::ResolveConflict(info, res) => {
+                let evict_ids = matches!(
+                    res,
+                    ds_types::sync_types::ConflictResolution::KeepServer
+                        | ds_types::sync_types::ConflictResolution::DuplicateBoth
+                )
+                .then(|| vec![info.note_id.clone()]);
+                match self.state.resolve_conflict(&info, res) {
+                    Ok(()) => {
+                        self.ai_ui.session.conflict = crate::ai_state::AiTask::Idle;
+                        self.ai_ui.session.conflict_note_id = None;
+                        if let Some(ids) = evict_ids {
+                            self.evict_pdf_for_notes(&ids, cx);
+                        }
+                        self.sync_editor_inputs_to_active_note(cx);
+                        self.show_toast(
+                            self.state.locale.pick("Conflict resolved", "冲突已解决"),
+                            false,
+                            cx,
+                        );
+                        if self.state.active_modal.is_none() {
+                            self.trigger_sync_manual(cx);
+                        } else {
+                            self.schedule_auto_sync(cx);
+                        }
+                    }
+                    Err(err) => {
+                        self.show_toast_with_detail(
+                            self.state
+                                .locale
+                                .pick("Failed to resolve conflict", "解决冲突失败"),
+                            true,
+                            Some(err),
+                            cx,
+                        );
+                    }
+                }
+                return;
+            }
+            DialogAction::ResolveAllConflicts(res) => {
+                let conflict_ids: Vec<ObjectId> = self
+                    .state
+                    .note_store
+                    .list_sync_conflicts()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| r.info.note_id)
+                    .collect();
                 self.ai_ui.session.conflict = crate::ai_state::AiTask::Idle;
                 self.ai_ui.session.conflict_note_id = None;
-                self.state.resolve_conflict(&info, res);
+                let count = self.state.resolve_all_conflicts(res);
+                if matches!(
+                    res,
+                    ds_types::sync_types::ConflictResolution::KeepServer
+                        | ds_types::sync_types::ConflictResolution::DuplicateBoth
+                ) {
+                    self.evict_pdf_for_notes(&conflict_ids, cx);
+                }
                 self.sync_editor_inputs_to_active_note(cx);
-                self.show_toast(self.state.locale.pick("Conflict resolved", "冲突已解决"), false, cx);
+                let msg = if self.state.locale.is_cjk_zh() {
+                    format!("已批量解决 {count} 篇冲突")
+                } else {
+                    format!("Resolved {count} conflicts")
+                };
+                self.show_toast(msg, false, cx);
                 self.trigger_sync_manual(cx);
                 return;
             }
@@ -175,6 +235,7 @@ impl DsNoteShell {
                     Ok(()) => {
                         self.dialog_ui.clear_sensitive_inputs(cx);
                         self.state.active_modal = None;
+                        self.evict_pdf_for_notes(std::slice::from_ref(&id), cx);
                         crate::views::note_popout::close_popouts_for_note(id.as_str(), cx);
                         self.sync_editor_inputs_to_active_note(cx);
                         self.show_toast(self.state.locale.pick("Note encrypted", "笔记已加密"), false, cx);
@@ -412,6 +473,7 @@ impl DsNoteShell {
                         let st = name.trim().to_owned();
                         if !st.is_empty() {
                             self.state.set_notebook_stack(&nb_id, Some(st.clone()));
+                            self.cancel_async_note_list_load();
                             self.state.select_nav(SidebarNav::Stack(st));
                             self.show_toast(
                                 self.state.locale.pick("Moved to new stack", "已移入新建记事本组"),

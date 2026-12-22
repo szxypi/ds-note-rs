@@ -558,7 +558,9 @@ pub fn compute_rich_doc_stats(doc: &RichDocument) -> RichDocStats {
                     }
                 }
             }
-            RichBlock::HorizontalRule | RichBlock::InlineImage { .. } => {}
+            RichBlock::HorizontalRule
+            | RichBlock::InlineImage { .. }
+            | RichBlock::InlinePdf { .. } => {}
         }
         if in_word {
             words += 1;

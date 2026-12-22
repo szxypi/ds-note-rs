@@ -510,6 +510,7 @@ pub(crate) async fn fetch_and_materialize_notes<B: BlobStore>(
     blobs: &B,
     targets: Vec<NoteFetchTarget>,
     supports_att_text: bool,
+    mut on_progress: impl FnMut() -> Result<(), ProtocolError>,
 ) -> Result<Vec<Note>, ProtocolError> {
     enum PendingMaterialize {
         Ready(Note),
@@ -529,10 +530,11 @@ pub(crate) async fn fetch_and_materialize_notes<B: BlobStore>(
     let mut next_to_flush = 0usize;
     let mut materialized: Vec<Note> = Vec::with_capacity(total_targets);
 
-    let flush_ready = |pending: &mut BTreeMap<usize, PendingMaterialize>,
-                       next_to_flush: &mut usize,
-                       materialized: &mut Vec<Note>|
+    let mut flush_ready = |pending: &mut BTreeMap<usize, PendingMaterialize>,
+                           next_to_flush: &mut usize,
+                           materialized: &mut Vec<Note>|
      -> Result<(), ProtocolError> {
+        let mut flushed = false;
         while let Some(item) = pending.remove(next_to_flush) {
             let note = match item {
                 PendingMaterialize::Ready(n) => n,
@@ -540,6 +542,10 @@ pub(crate) async fn fetch_and_materialize_notes<B: BlobStore>(
             };
             materialized.push(note);
             *next_to_flush += 1;
+            flushed = true;
+        }
+        if flushed {
+            on_progress()?;
         }
         Ok(())
     };

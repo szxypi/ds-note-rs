@@ -28,7 +28,8 @@ pub use models::{
     UserSetting,
 };
 pub use sync_types::{
-    ApiEndpointInfo, ConflictInfo, ConflictResolution, LoginState, ServerInfo, SyncActionKind,
-    SyncQueueItem, SyncStatus, TlsPinRecord,
+    ApiEndpointInfo, ConflictInfo, ConflictMarkResult, ConflictResolution, LoginState,
+    NoteSyncBase, ServerInfo, SyncActionKind, SyncConflictRecord, SyncQueueItem, SyncStatus,
+    TlsPinRecord,
 };
 pub use traits::{BlobStore, NoteStore, VaultStore};

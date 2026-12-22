@@ -261,6 +261,46 @@ impl<'a> StreamingParser<'a> {
         if matches!(self.frames.last(), Some(BlockFrame::Blockquote { .. })) {
             return;
         }
+        if tb.eq_ignore_ascii_case(b"embed") {
+            let attrs = TagAttrs::parse(attr_str);
+            let pdf_ref = attrs
+                .pdf_ref
+                .map(|s| TagAttrs::decode_str(s.trim()).trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    attrs
+                        .ref_attr
+                        .map(|s| TagAttrs::decode_str(s.trim()).trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                });
+            let is_pdf = match attrs.type_attr {
+                Some(t) => {
+                    let decoded = TagAttrs::decode_str(t.trim());
+                    let media = decoded.split(';').next().unwrap_or("").trim();
+                    media.eq_ignore_ascii_case("application/pdf")
+                }
+                None => attrs.pdf_ref.is_some_and(|s| !s.trim().is_empty()),
+            };
+            if is_pdf && let Some(pdf_ref) = pdf_ref {
+                self.notify_parent_nested_block();
+                let filename = attrs
+                    .title
+                    .map(|s| TagAttrs::decode_str(s.trim()).trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        attrs
+                            .alt
+                            .map(|s| TagAttrs::decode_str(s.trim()).trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_default();
+                self.out.push(Arc::new(RichBlock::InlinePdf {
+                    pdf_ref,
+                    filename,
+                }));
+            }
+            return;
+        }
 
         if tb.eq_ignore_ascii_case(b"pre") {
             self.notify_parent_nested_block();

@@ -546,6 +546,7 @@ fn sync_run_result_json(ctx: &CliCtx, res: &SyncRunResult) -> serde_json::Value 
         SyncRunOutcome::AuthRequired | SyncRunOutcome::OtpRequired => {
             json!({ "status": "auth_required" })
         }
+        SyncRunOutcome::Busy => json!({ "status": "busy" }),
         _ => match &res.pull {
             PullOutcome::DeferredPendingPush => json!({ "status": "deferred_pending_push" }),
             PullOutcome::AuthRequired => json!({ "status": "auth_required" }),
@@ -558,19 +559,21 @@ fn sync_run_result_json(ctx: &CliCtx, res: &SyncRunResult) -> serde_json::Value 
             }),
         },
     };
-    let conflict = match &res.outcome {
-        SyncRunOutcome::Conflict(c) => {
-            let mut copy = c.clone();
-            let redact = ctx.store.is_note_encrypted(&copy.note_id).unwrap_or(false)
-                || is_salted_ciphertext(&copy.local_content)
-                || is_salted_ciphertext(&copy.server_content);
-            if redact {
-                copy.local_content = "[REDACTED_ENCRYPTED]".to_owned();
-                copy.server_content = "[REDACTED_ENCRYPTED]".to_owned();
-            }
-            Some(copy)
+    let redact_conflict = |c: &ds_types::ConflictInfo| {
+        let mut copy = c.clone();
+        let redact = ctx.store.is_note_encrypted(&copy.note_id).unwrap_or(true)
+            || is_salted_ciphertext(&copy.local_content)
+            || is_salted_ciphertext(&copy.server_content);
+        if redact {
+            copy.local_content = "[REDACTED_ENCRYPTED]".to_owned();
+            copy.server_content = "[REDACTED_ENCRYPTED]".to_owned();
         }
-        _ => None,
+        copy
+    };
+    let conflicts: Vec<_> = res.conflicts.iter().map(redact_conflict).collect();
+    let conflict = match &res.outcome {
+        SyncRunOutcome::Conflict(c) => Some(redact_conflict(c)),
+        _ => conflicts.first().cloned(),
     };
     let push_error = match &res.outcome {
         SyncRunOutcome::PushDeferred { error } | SyncRunOutcome::Offline { error } => {
@@ -581,11 +584,14 @@ fn sync_run_result_json(ctx: &CliCtx, res: &SyncRunResult) -> serde_json::Value 
     json!({
         "pushed_count": res.pushed_count,
         "remapped_count": res.remapped_ids.len(),
+        "auto_merged_count": res.auto_merged_notes.len(),
         "remaining_pending": res.remaining_pending,
         "roamed_host": res.roamed_host,
+        "busy": matches!(res.outcome, SyncRunOutcome::Busy),
         "offline": matches!(res.outcome, SyncRunOutcome::Offline { .. }),
         "otp_required": matches!(res.outcome, SyncRunOutcome::OtpRequired),
         "conflict": conflict,
+        "conflicts": conflicts,
         "push_error": push_error,
         "pull": pull,
     })

@@ -32,6 +32,7 @@ pub(crate) fn attach_shell_subscriptions(
     editor_ui: &EditorUiState,
     todo_ui: &TodoUiState,
     dialog_ui: &DialogUiState,
+    pdf_viewer_ui: &crate::views::pdf_viewer::PdfViewerState,
     window: &mut Window,
     cx: &mut Context<DsNoteShell>,
 ) -> Vec<Subscription> {
@@ -90,7 +91,8 @@ pub(crate) fn attach_shell_subscriptions(
                     .timer(Duration::from_millis(30))
                     .await;
                 let _ = weak.update(cx, |shell, cx| {
-                    shell.state.refresh_note_list_for_search();
+                    shell.search_debounce_task = None;
+                    shell.refresh_note_list_async(false, false, cx);
                     cx.notify();
                 });
             }));
@@ -662,6 +664,15 @@ pub(crate) fn attach_shell_subscriptions(
         }
     }));
 
+    subs.push(cx.subscribe(&pdf_viewer_ui.password_input, |this, _, ev, cx| {
+        if let TextInputEvent::Submit(_) = ev {
+            this.handle_pdf_viewer_action(
+                crate::views::pdf_viewer::PdfViewerAction::SubmitPassword,
+                cx,
+            );
+        }
+    }));
+
     subs
 }
 
@@ -705,6 +716,9 @@ impl DsNoteShell {
             self.editor_ui.md_input.update(cx, |inp, cx| inp.set_text(md, cx));
         }
         self.editor_ui.block_list_state.reset(self.editor_total_items());
+        if crate::pdf_render::is_pdf_attachment(&att.mime_type, &att.filename) {
+            self.request_pdf_inline_preview(&att.file_id, 0, cx);
+        }
         self.schedule_autosave(cx);
         cx.notify();
         true
@@ -715,6 +729,14 @@ impl DsNoteShell {
             return;
         }
         if self.state.remove_attachment_from_active_note(file_id) {
+            self.pdf_cache.evict_file(file_id.as_str());
+            if matches!(
+                &self.state.active_modal,
+                Some(ActiveModal::PdfViewer { file_id: open_id, .. }) if open_id == file_id
+            ) {
+                self.pdf_viewer_ui.clear_sensitive_inputs(cx);
+                self.state.active_modal = None;
+            }
             let md = self.state.editor_markdown.clone();
             self.editor_ui.md_input.update(cx, |inp, cx| inp.set_text(md, cx));
             self.editor_ui.block_list_state.reset(self.editor_total_items());

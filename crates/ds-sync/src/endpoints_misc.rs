@@ -89,6 +89,9 @@ impl ShortcutApi {
 
     /// Adds or updates a pinned shortcut (`SYNO.NoteStation.Shortcut` v1 `set`).
     ///
+    /// Synology DSM expects `object_id`, `tag_id`, or `stack_id` as a JSON array
+    /// and rejects `id`/`category`/`title` with API error `101`.
+    ///
     /// # Errors
     /// Returns [`ProtocolError`] on non-1003 API error.
     pub async fn set(
@@ -96,14 +99,9 @@ impl ShortcutApi {
         client: &SynoClient,
         id: &str,
         category: &str,
-        title: Option<&str>,
+        _title: Option<&str>,
     ) -> Result<Value, ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert("id".into(), Value::String(id.to_owned()));
-        p.insert("category".into(), Value::String(category.to_owned()));
-        if let Some(t) = title {
-            p.insert("title".into(), Value::String(t.to_owned()));
-        }
+        let p = shortcut_target_params(id, category);
         match client
             .call_entry("SYNO.NoteStation.Shortcut", 1, "set", &p)
             .await
@@ -119,31 +117,55 @@ impl ShortcutApi {
 
     /// Removes a pinned shortcut (`SYNO.NoteStation.Shortcut` v1 `delete`).
     ///
+    /// Synology DSM expects `object_id`, `tag_id`, or `stack_id` as a JSON array.
+    ///
     /// # Errors
-    /// Returns [`ProtocolError`] on non-1003 API error.
+    /// Returns [`ProtocolError`] on non-1003/114 API error.
     pub async fn delete(
         &self,
         client: &SynoClient,
         id: &str,
         category: &str,
     ) -> Result<(), ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert("id".into(), Value::String(id.to_owned()));
-        if !category.is_empty() {
-            p.insert("category".into(), Value::String(category.to_owned()));
-        }
+        let p = shortcut_target_params(id, category);
         match client
             .call_entry::<Value>("SYNO.NoteStation.Shortcut", 1, "delete", &p)
             .await
         {
             Ok(_) => Ok(()),
             Err(ProtocolError::Api {
-                code: SynoErrorCode::ItemMissing,
+                code: SynoErrorCode::ItemMissing | SynoErrorCode::NotFound,
                 ..
             }) => Ok(()),
             Err(e) => Err(e),
         }
     }
+}
+
+fn shortcut_param_key(id: &str, category: &str) -> &'static str {
+    let cat = category.trim();
+    if cat.eq_ignore_ascii_case("tag") {
+        "tag_id"
+    } else if cat.eq_ignore_ascii_case("stack") {
+        "stack_id"
+    } else if cat.is_empty() {
+        if id.contains('@') {
+            "tag_id"
+        } else if id.contains('#') {
+            "stack_id"
+        } else {
+            "object_id"
+        }
+    } else {
+        "object_id"
+    }
+}
+
+fn shortcut_target_params(id: &str, category: &str) -> BTreeMap<String, Value> {
+    let mut p = BTreeMap::new();
+    let key = shortcut_param_key(id, category);
+    p.insert(key.into(), Value::Array(vec![Value::String(id.to_owned())]));
+    p
 }
 
 /// `SYNO.NoteStation.Smart` APIs.
@@ -386,9 +408,35 @@ fn todo_set_params(todo: &Todo) -> BTreeMap<String, Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{todo_create_params, todo_set_params};
+    use super::{shortcut_target_params, todo_create_params, todo_set_params};
     use ds_types::{ObjectId, Subtask, Todo, TodoPriority};
     use serde_json::Value;
+
+    #[test]
+    fn shortcut_target_params_matches_synology_wire_format() {
+        let assert_single = |id: &str, cat: &str, expected_key: &str| {
+            let p = shortcut_target_params(id, cat);
+            assert_eq!(p.len(), 1);
+            assert_eq!(
+                p.get(expected_key),
+                Some(&Value::Array(vec![Value::String(id.to_owned())]))
+            );
+            assert!(!p.contains_key("id"));
+            assert!(!p.contains_key("category"));
+            assert!(!p.contains_key("title"));
+        };
+
+        assert_single("1036_NOTE1", "note", "object_id");
+        assert_single("1036_NB1", "notebook", "object_id");
+        assert_single("1036_SM1", "smart", "object_id");
+        assert_single("work@1036", "tag", "tag_id");
+        assert_single("work@1036", " TAG ", "tag_id");
+        assert_single("proj#1036", "stack", "stack_id");
+        assert_single("proj#1036", " Stack ", "stack_id");
+        assert_single("work@1036", "", "tag_id");
+        assert_single("proj#1036", "", "stack_id");
+        assert_single("1036_PLAIN", "", "object_id");
+    }
 
     #[test]
     fn todo_set_params_matches_synology_wire_format() {

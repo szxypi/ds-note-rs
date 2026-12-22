@@ -1,6 +1,8 @@
 //! Editor UI state/callbacks, header & attachment section renderers for [`super::editor`].
 
 use crate::i18n_ui::{UiLocale, UiLocaleExt};
+use crate::pdf_cache::PdfInlinePreviewState;
+use crate::pdf_render::{format_file_size, is_pdf_attachment_meta};
 use crate::rich_input_rules::BlockConvertKind;
 use crate::rich_model::RichBlock;
 use crate::rich_selection::RichBlockSelection;
@@ -11,6 +13,8 @@ use crate::theme::DsTheme;
 use crate::views::editor_md_chrome::OutlineJumpCb;
 use crate::views::editor_popups::{BlockActionMenuState, SlashMenuState, TagSuggestState};
 use crate::views::editor_toolbar::{EditorMenu, EditorToolbarAction};
+use crate::views::pdf_viewer::{PdfInlineCallbacks, render_inline_pdf_card};
+use crate::views::shell_pdf::attachment_matches_pdf_ref;
 use crate::views::widgets::{
     ArgCb, ClickCb, RcArgCb, RcClickCb, RcTwoArgCb, RefArgCb, TwoArgCb, format_epoch, hint,
     svg_icon, tabular_numerals, tool_button,
@@ -185,6 +189,10 @@ pub struct EditorCallbacks<T: 'static> {
     pub on_remove_block: WinArgCb<T, usize>,
     pub on_delete_rich_selection: WinArgCb<T, bool>,
     pub on_open_image: TwoArgCb<T, String, String>,
+    pub on_open_pdf: ArgCb<T, (ObjectId, String, u32)>,
+    pub on_pdf_inline_page: ArgCb<T, (ObjectId, u32)>,
+    pub on_pdf_inline_toggle: ArgCb<T, ObjectId>,
+    pub on_pdf_inline_retry: ArgCb<T, ObjectId>,
     pub on_open_link: ArgCb<T, String>,
     pub on_editor_context_menu: EditorCtxCb<T>,
     pub on_copy_text: ArgCb<T, String>,
@@ -374,7 +382,9 @@ pub(crate) fn render_editor_header<T: 'static>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_attachments_section<T: 'static>(
     note: &Note,
+    inline_pdf_refs: &[String],
     left_pad: f32,
+    max_pdf_width: f32,
     editable: bool,
     locale: UiLocale,
     theme: &DsTheme,
@@ -383,13 +393,18 @@ pub(crate) fn render_attachments_section<T: 'static>(
     open_att_rc: RcTwoArgCb<T, ObjectId, String>,
     save_att_rc: RcTwoArgCb<T, ObjectId, String>,
     rm_att_rc: RcArgCb<T, ObjectId>,
+    pdf_cb: &PdfInlineCallbacks<T>,
+    pdf_previews: &[PdfInlinePreviewState],
 ) -> AnyElement {
     let mut chips = div().flex().flex_wrap().gap_2();
+    let mut pdf_cards: Vec<AnyElement> = Vec::new();
     for (i, att) in note.attachments.values().enumerate() {
         let fname = att.filename.clone();
         let fname2 = att.filename.clone();
         let fid = att.file_id.clone();
         let fid2 = att.file_id.clone();
+        let fid_pdf = att.file_id.clone();
+        let fname_pdf = att.filename.clone();
         let fid_del = att.file_id.clone();
         let ref_id = att.ref_id.clone().unwrap_or_else(|| att.file_id.as_str().to_owned());
         let lower_name = att.filename.to_ascii_lowercase();
@@ -401,10 +416,31 @@ pub(crate) fn render_attachments_section<T: 'static>(
             || lower_name.ends_with(".gif")
             || lower_name.ends_with(".webp")
             || lower_name.ends_with(".bmp");
+        let is_pdf = is_pdf_attachment_meta(&att.mime_type, &att.filename, att.pdf_ref.as_deref())
+            || inline_pdf_refs
+                .iter()
+                .any(|r| attachment_matches_pdf_ref(att, r));
+        let size_label = format_file_size(att.size);
         let open_att = open_att_rc.clone();
         let save_att = save_att_rc.clone();
         let open_img = img_rc.clone();
+        let open_pdf = pdf_cb.on_open_pdf.clone();
         let rm_att = rm_att_rc.clone();
+        let chip_icon = if is_pdf {
+            "icons/file-pdf.svg"
+        } else if is_img {
+            "icons/image.svg"
+        } else {
+            "icons/attach.svg"
+        };
+        let preview_state = is_pdf
+            .then(|| {
+                pdf_previews
+                    .iter()
+                    .find(|p| p.file_id == att.file_id)
+            })
+            .flatten();
+        let pdf_open_page = preview_state.map_or(0, |p| p.current_page);
         chips = chips.child(
             div()
                 .id(("ed-att-chip", i))
@@ -413,7 +449,7 @@ pub(crate) fn render_attachments_section<T: 'static>(
                 .rounded(px(8.0))
                 .bg(theme.control_bg)
                 .border_1()
-                .border_color(theme.border)
+                .border_color(if is_pdf { theme.primary_border } else { theme.border })
                 .flex()
                 .items_center()
                 .gap_2()
@@ -425,11 +461,34 @@ pub(crate) fn render_attachments_section<T: 'static>(
                         .gap_1p5()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if is_img { open_img(this, fname.clone(), ref_id.clone(), cx); }
-                            else { open_att(this, fid.clone(), fname.clone(), cx); }
+                            if is_pdf {
+                                open_pdf(this, (fid_pdf.clone(), fname_pdf.clone(), pdf_open_page), cx);
+                            } else if is_img {
+                                open_img(this, fname.clone(), ref_id.clone(), cx);
+                            } else {
+                                open_att(this, fid.clone(), fname.clone(), cx);
+                            }
                         }))
-                        .child(svg_icon("icons/attach.svg", 12.0, theme.primary))
-                        .child(div().text_size(px(13.0)).text_color(theme.text).child(format!("{} ({} B)", att.filename, att.size))),
+                        .child(svg_icon(chip_icon, 13.0, theme.primary))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(theme.text)
+                                .child(format!("{} ({size_label})", att.filename)),
+                        )
+                        .when(is_pdf, |el| {
+                            el.child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(4.0))
+                                    .bg(theme.primary_soft)
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.primary)
+                                    .child(locale.pick("Preview", "预览")),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -460,8 +519,27 @@ pub(crate) fn render_attachments_section<T: 'static>(
                     )
                 }),
         );
+
+        if is_pdf {
+            let already_inline = inline_pdf_refs
+                .iter()
+                .any(|r| attachment_matches_pdf_ref(att, r));
+            if !already_inline
+                && let Some(preview) = preview_state
+            {
+                pdf_cards.push(render_inline_pdf_card(
+                    10_000 + i,
+                    preview,
+                    max_pdf_width,
+                    locale,
+                    theme,
+                    cx,
+                    pdf_cb,
+                ));
+            }
+        }
     }
-    div()
+    let mut section = div()
         .w_full()
         .min_w_0()
         .pl(px(left_pad))
@@ -472,7 +550,7 @@ pub(crate) fn render_attachments_section<T: 'static>(
         .border_color(theme.divider)
         .flex()
         .flex_col()
-        .gap_1p5()
+        .gap_2()
         .child(
             div()
                 .text_size(px(13.0))
@@ -484,8 +562,11 @@ pub(crate) fn render_attachments_section<T: 'static>(
                     note.attachments.len()
                 )),
         )
-        .child(chips)
-        .into_any_element()
+        .child(chips);
+    for card in pdf_cards {
+        section = section.child(card);
+    }
+    section.into_any_element()
 }
 
 pub(crate) fn centered_editor_row(width: f32, child: impl IntoElement) -> AnyElement {

@@ -519,6 +519,7 @@ impl DsNoteShell {
         let Some((target, note_id)) = target.zip(self.state.active_note.as_ref().map(|n| n.object_id.clone())) else {
             return;
         };
+        self.cancel_async_note_list_load();
         let outcome = self.state.copy_or_move_notes(std::slice::from_ref(&note_id), &target, true);
         if outcome.moved_or_copied > 0 {
             if self.editor_ui.block_list_state.item_count() > 0 {
@@ -538,6 +539,7 @@ impl DsNoteShell {
         }
         let target = self.ai_ui.session.tags.ready().and_then(|p| p.suggestion.suggested_notebook_id.clone());
         if let Some((target, note_id)) = target.zip(self.state.active_note.as_ref().map(|n| n.object_id.clone())) {
+            self.cancel_async_note_list_load();
             let _ = self.state.copy_or_move_notes(std::slice::from_ref(&note_id), &target, true);
         }
         self.state
@@ -695,7 +697,11 @@ impl DsNoteShell {
                 self.ai_ui.session.conflict_note_id = None;
                 self.sync_editor_inputs_to_active_note(cx);
                 self.show_toast(self.state.locale.pick("Merged version applied", "已应用合并版本"), false, cx);
-                self.trigger_sync_manual(cx);
+                if self.state.active_modal.is_none() {
+                    self.trigger_sync_manual(cx);
+                } else {
+                    self.schedule_auto_sync(cx);
+                }
             }
             Err(block) => self.show_toast(block.message(self.state.locale), true, cx),
         }

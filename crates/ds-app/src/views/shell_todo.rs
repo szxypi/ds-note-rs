@@ -172,6 +172,7 @@ impl DsNoteShell {
             }
             TodoAction::DeleteTodo(tid) => self.state.delete_todo(&tid),
             TodoAction::OpenLinkedNote(nid) => {
+                self.cancel_async_note_list_load();
                 self.state.select_nav(SidebarNav::AllNotes);
                 self.state.open_note(&nid);
                 self.sync_editor_inputs_to_active_note(cx);
@@ -179,6 +180,7 @@ impl DsNoteShell {
             TodoAction::ConvertToNote(tid) => {
                 if let Some(todo) = self.state.todos.iter().find(|t| t.object_id == tid).cloned() {
                     let nid = convert_todo_to_note_in_state(&mut self.state, &todo);
+                    self.cancel_async_note_list_load();
                     self.state.select_nav(SidebarNav::AllNotes);
                     self.sync_editor_inputs_to_active_note(cx);
                     self.show_toast(format!("Created note {nid}"), false, cx);

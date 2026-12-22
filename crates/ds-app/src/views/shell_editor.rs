@@ -83,7 +83,10 @@ impl DsNoteShell {
         } else {
             self.clear_find_highlights(cx);
         }
+        let active_id = self.state.active_note.as_ref().map(|n| n.object_id.clone());
+        self.pdf_cache.sync_active_note(active_id.as_ref());
         self.maybe_hydrate_active_encrypted_attachments(cx);
+        self.prefetch_active_note_pdf_previews(cx);
     }
 
     pub(crate) fn sync_block_input_to_active(&mut self, cx: &mut Context<Self>) {
@@ -187,6 +190,7 @@ impl DsNoteShell {
                     b,
                     RichBlock::HorizontalRule
                         | RichBlock::InlineImage { .. }
+                        | RichBlock::InlinePdf { .. }
                         | RichBlock::Table { .. }
                 )
             });
@@ -1095,7 +1099,10 @@ impl DsNoteShell {
             if let Some(blk) = self.state.editor_doc.block(idx)
                 && !matches!(
                     blk,
-                    RichBlock::HorizontalRule | RichBlock::InlineImage { .. } | RichBlock::Table { .. }
+                    RichBlock::HorizontalRule
+                        | RichBlock::InlineImage { .. }
+                        | RichBlock::InlinePdf { .. }
+                        | RichBlock::Table { .. }
                 )
             {
                 target = Some(idx);
@@ -1231,8 +1238,13 @@ impl DsNoteShell {
             return;
         }
         for id in &locked {
+            if let Ok(note) = self.state.note_store.get_note(id) {
+                self.pdf_cache.evict_note(&note);
+            }
             crate::views::note_popout::close_popouts_for_note(id.as_str(), cx);
         }
+        self.state.cleanup_temp_previews();
+        self.pdf_viewer_ui.clear_sensitive_inputs(cx);
         if active_id.as_ref().is_some_and(|aid| locked.contains(aid)) {
             self.sync_editor_inputs_to_active_note(cx);
         }

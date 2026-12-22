@@ -3,14 +3,15 @@
 use crate::blob_store::FsBlobStore;
 use crate::migrations::db_err;
 use crate::sqlite_mutations::{
-    enqueue_in_tx, upsert_notebook_in_tx, upsert_shortcut_in_tx, upsert_smart_notebook_in_tx,
-    upsert_tag_in_tx, upsert_todo_in_tx,
+    enqueue_in_tx, now_unix_secs, upsert_notebook_in_tx, upsert_shortcut_in_tx,
+    upsert_smart_notebook_in_tx, upsert_tag_in_tx, upsert_todo_in_tx,
 };
 use crate::sqlite_note_ops::{delete_note_permanent_in_tx, upsert_note_and_fts_in_tx};
+use crate::sqlite_sync_meta::upsert_note_sync_base_in_tx;
 use crate::sync_queue;
 use ds_types::{
-    BlobStore, Note, Notebook, ObjectId, Shortcut, SmartNotebook, StorageError, SyncActionKind,
-    Tag, Todo,
+    BlobStore, Note, NoteSyncBase, Notebook, ObjectId, Shortcut, SmartNotebook, StorageError,
+    SyncActionKind, Tag, Todo,
 };
 use rusqlite::{Transaction, params};
 use std::collections::HashSet;
@@ -173,12 +174,16 @@ pub(crate) fn apply_pull_snapshot_batch_in_tx(
 
     let mut deleted_file_ids = Vec::new();
     let mut skipped_note_ids = HashSet::new();
+    let now = now_unix_secs();
     for note in notes {
         if protected.contains(note.object_id.as_str()) {
             skipped_note_ids.insert(note.object_id.clone());
             continue;
         }
         let outcome = upsert_note_and_fts_in_tx(tx, note, false)?;
+        if !note.ver.is_empty() && !note.object_id.is_local() {
+            upsert_note_sync_base_in_tx(tx, &NoteSyncBase::from_note(note, now))?;
+        }
         deleted_file_ids.extend(outcome.removed_files);
     }
     for sc in shortcuts {
@@ -432,6 +437,12 @@ pub(crate) fn purge_demo_seed_data_in_tx(
         }
     }
 
+    for &id in note_ids {
+        tx.prepare_cached("DELETE FROM note_sync_base WHERE object_id = ?1")
+            .map_err(db_err)?
+            .execute(params![id])
+            .map_err(db_err)?;
+    }
     if any_changed {
         tx.prepare_cached(
             "DELETE FROM tag
@@ -478,6 +489,9 @@ pub(crate) fn clear_account_data_in_tx(
 
     for sql in [
         "DELETE FROM sync",
+        "DELETE FROM note_sync_base",
+        "DELETE FROM id_remap_log",
+        "DELETE FROM meta WHERE key = 'sync_lease'",
         "DELETE FROM ai_job_queue",
         "DELETE FROM ai_note_state",
         "DELETE FROM note_local_version",

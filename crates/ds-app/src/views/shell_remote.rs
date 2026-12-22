@@ -54,12 +54,16 @@ async fn run_batched_recovery_sync<S: NoteStore, B: BlobStore>(
     let mut total_pushed = 0usize;
     let mut all_remapped = Vec::new();
     let mut all_vers = Vec::new();
+    let mut all_conflicts = Vec::new();
+    let mut all_auto_merged = Vec::new();
     let mut roamed_host = None;
     let mut updated_server_info = None;
+    let mut seen_conflict_keys: std::collections::HashSet<(ObjectId, String)> =
+        std::collections::HashSet::new();
 
     for batch_idx in 0..MAX_BATCHES {
         let now = chrono::Utc::now().timestamp();
-        let force = trigger != SyncTrigger::Auto || batch_idx > 0;
+        let force = trigger != SyncTrigger::Auto;
         let step = match sync_with_recovery(
             client,
             store,
@@ -83,6 +87,8 @@ async fn run_batched_recovery_sync<S: NoteStore, B: BlobStore>(
         total_pushed += step.pushed_count;
         all_remapped.extend(step.remapped_ids);
         all_vers.extend(step.updated_note_vers);
+        all_conflicts.extend(step.conflicts.iter().cloned());
+        all_auto_merged.extend(step.auto_merged_notes);
         if let Some(rh) = step.roamed_host {
             roamed_host = Some(rh);
         }
@@ -91,17 +97,51 @@ async fn run_batched_recovery_sync<S: NoteStore, B: BlobStore>(
             updated_server_info = Some(upd);
         }
 
-        let should_continue = matches!(step.outcome, SyncRunOutcome::Completed)
-            && step.remaining_pending > 0
-            && step.pushed_count > 0;
-        if !should_continue || batch_idx + 1 == MAX_BATCHES {
+        if matches!(step.outcome, SyncRunOutcome::Busy) {
             return Ok(SyncRunResult {
                 pushed_count: total_pushed,
                 remapped_ids: all_remapped,
                 updated_note_vers: all_vers,
+                conflicts: all_conflicts,
+                auto_merged_notes: all_auto_merged,
                 remaining_pending: step.remaining_pending,
                 pull: step.pull,
-                outcome: step.outcome,
+                outcome: SyncRunOutcome::Busy,
+                roamed_host,
+                updated_server_info,
+            });
+        }
+
+        let mut saw_repeated_conflict = false;
+        for c in &step.conflicts {
+            if !seen_conflict_keys.insert((c.note_id.clone(), c.server_ver.clone())) {
+                saw_repeated_conflict = true;
+            }
+        }
+        let should_continue = matches!(
+            step.outcome,
+            SyncRunOutcome::Completed | SyncRunOutcome::Conflict(_)
+        ) && !matches!(step.pull, PullOutcome::Completed(_))
+            && !saw_repeated_conflict
+            && step.remaining_pending > 0
+            && (step.pushed_count > 0 || !step.conflicts.is_empty());
+        if !should_continue || batch_idx + 1 == MAX_BATCHES {
+            let final_outcome = if matches!(step.outcome, SyncRunOutcome::Completed)
+                && let Some(first_conflict) = all_conflicts.first().cloned()
+            {
+                SyncRunOutcome::Conflict(first_conflict)
+            } else {
+                step.outcome
+            };
+            return Ok(SyncRunResult {
+                pushed_count: total_pushed,
+                remapped_ids: all_remapped,
+                updated_note_vers: all_vers,
+                conflicts: all_conflicts,
+                auto_merged_notes: all_auto_merged,
+                remaining_pending: step.remaining_pending,
+                pull: step.pull,
+                outcome: final_outcome,
                 roamed_host,
                 updated_server_info,
             });
@@ -669,6 +709,11 @@ impl DsNoteShell {
 
     /// Schedules a 2000ms debounced background push+pull sync after local mutations.
     pub fn schedule_auto_sync(&mut self, cx: &mut Context<Self>) {
+        self.schedule_auto_sync_with_delay(2000, cx);
+    }
+
+    /// Schedules a debounced background push+pull sync after `delay_ms`.
+    pub fn schedule_auto_sync_with_delay(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
         if self.state.offline_demo_mode
             || self.state.server_info.is_none()
             || self.state.login_state.is_auth_blocked()
@@ -678,7 +723,7 @@ impl DsNoteShell {
         self.state.refresh_pending_sync_count();
         self.auto_sync_debounce_task = Some(cx.spawn(async move |this: WeakEntity<Self>, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(2000))
+                .timer(Duration::from_millis(delay_ms))
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 shell.auto_sync_debounce_task = None;
@@ -750,7 +795,22 @@ impl DsNoteShell {
         }
         if !self.is_editor_composing(cx) {
             self.md_preview_debounce_task = None;
-            if self.state.editor_dirty && self.state.is_active_note_editable() {
+            let active_has_conflict = self
+                .state
+                .active_note
+                .as_ref()
+                .is_some_and(|n| {
+                    self.state
+                        .note_store
+                        .get_sync_conflict_for_note(&n.object_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                });
+            if !active_has_conflict
+                && self.state.editor_dirty
+                && self.state.is_active_note_editable()
+            {
                 let _ = self.state.save_active_note();
             }
         }
@@ -844,9 +904,31 @@ impl DsNoteShell {
                             shell.state.server_info = Some(upd_info);
                         }
                         if !res.remapped_ids.is_empty() || !res.updated_note_vers.is_empty() {
+                            let composing = shell.is_editor_composing(cx);
+                            let active_dirty_id = (shell.state.editor_dirty || composing)
+                                .then(|| {
+                                    shell
+                                        .state
+                                        .active_note
+                                        .as_ref()
+                                        .map(|n| n.object_id.clone())
+                                })
+                                .flatten();
+                            let filtered_vers: Vec<_> = if let Some(ref aid) = active_dirty_id
+                                && res.auto_merged_notes.contains(aid)
+                            {
+                                shell.state.active_diverged_from_server = true;
+                                res.updated_note_vers
+                                    .iter()
+                                    .filter(|(nid, _)| nid != aid)
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                res.updated_note_vers.clone()
+                            };
                             shell
                                 .state
-                                .apply_push_updates(&res.remapped_ids, &res.updated_note_vers);
+                                .apply_push_updates(&res.remapped_ids, &filtered_vers);
                             shell.apply_shell_push_remaps(&res.remapped_ids);
                         }
 
@@ -865,6 +947,7 @@ impl DsNoteShell {
                                         if trigger != SyncTrigger::Auto
                                             || res.pushed_count > 0
                                             || stats.notes_fetched > 0
+                                            || !res.auto_merged_notes.is_empty()
                                             || res.roamed_host.is_some()
                                         {
                                             let prefix = if res.roamed_host.is_some() {
@@ -875,9 +958,22 @@ impl DsNoteShell {
                                             } else {
                                                 shell.state.locale.pick("Synced", "同步完成")
                                             };
+                                            let merged_suffix = if res.auto_merged_notes.is_empty() {
+                                                String::new()
+                                            } else if shell.state.locale.is_cjk_zh() {
+                                                format!(
+                                                    "，自动合并 {} 篇",
+                                                    res.auto_merged_notes.len()
+                                                )
+                                            } else {
+                                                format!(
+                                                    ", merged {}",
+                                                    res.auto_merged_notes.len()
+                                                )
+                                            };
                                             shell.show_toast(
                                                 format!(
-                                                    "{prefix} (↑{} ↓{})",
+                                                    "{prefix} (↑{} ↓{}{merged_suffix})",
                                                     res.pushed_count, stats.notes_fetched
                                                 ),
                                                 false,
@@ -887,12 +983,43 @@ impl DsNoteShell {
                                     }
                                     PullOutcome::DeferredPendingPush
                                     | PullOutcome::AuthRequired => {
+                                        shell.cancel_async_note_list_load();
                                         shell.state.refresh_all();
+                                        shell.reload_active_if_auto_merged(
+                                            &res.auto_merged_notes,
+                                            cx,
+                                        );
                                         shell.state.sync_status = SyncStatus::Idle;
                                     }
                                 }
                             }
+                            SyncRunOutcome::Busy => {
+                                if res.pushed_count > 0
+                                    || !res.auto_merged_notes.is_empty()
+                                    || !res.conflicts.is_empty()
+                                {
+                                    shell.cancel_async_note_list_load();
+                                    shell.state.refresh_all();
+                                    shell.reload_active_if_auto_merged(&res.auto_merged_notes, cx);
+                                    if shell.state.active_modal.is_none()
+                                        && let Some(first_conflict) = res.conflicts.first().cloned()
+                                    {
+                                        shell.state.active_modal =
+                                            Some(ActiveModal::Conflict(first_conflict));
+                                    }
+                                }
+                                shell.state.sync_status = SyncStatus::Idle;
+                                shell.sync_queued_after_inflight = false;
+                                if !shell.was_offline && !shell.state.login_state.is_auth_blocked() {
+                                    shell.schedule_auto_sync_with_delay(3000, cx);
+                                }
+                            }
                             SyncRunOutcome::Offline { error } => {
+                                if !res.auto_merged_notes.is_empty() {
+                                    shell.cancel_async_note_list_load();
+                                    shell.state.refresh_all();
+                                    shell.reload_active_if_auto_merged(&res.auto_merged_notes, cx);
+                                }
                                 shell.was_offline = true;
                                 shell.last_recovery_probe_at = chrono::Utc::now().timestamp();
                                 let fe = classify_sync_error(&error, shell.state.locale);
@@ -920,10 +1047,42 @@ impl DsNoteShell {
                                 shell.was_offline = false;
                                 shell.consecutive_offline_probes = 0;
                                 shell.last_sync_error = None;
+                                if matches!(res.pull, PullOutcome::Completed(_)) {
+                                    shell.reconcile_post_pull(cx);
+                                } else {
+                                    shell.cancel_async_note_list_load();
+                                    shell.state.refresh_all();
+                                    shell.reload_active_if_auto_merged(&res.auto_merged_notes, cx);
+                                }
                                 shell.state.sync_status = SyncStatus::Idle;
-                                shell.state.active_modal = Some(ActiveModal::Conflict(conflict));
+                                let newly_quarantined = !res.conflicts.is_empty();
+                                if shell.state.active_modal.is_none()
+                                    && (trigger == SyncTrigger::Manual || newly_quarantined)
+                                {
+                                    shell.state.active_modal =
+                                        Some(ActiveModal::Conflict(conflict));
+                                }
+                                if res.conflicts.len() > 1 {
+                                    let msg = if shell.state.locale.is_cjk_zh() {
+                                        format!(
+                                            "其余笔记已同步，发现 {} 篇冲突待处理",
+                                            res.conflicts.len()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Other notes synced; {} conflicts need review",
+                                            res.conflicts.len()
+                                        )
+                                    };
+                                    shell.show_toast(msg, true, cx);
+                                }
                             }
                             SyncRunOutcome::AuthRequired => {
+                                if !res.auto_merged_notes.is_empty() {
+                                    shell.cancel_async_note_list_load();
+                                    shell.state.refresh_all();
+                                    shell.reload_active_if_auto_merged(&res.auto_merged_notes, cx);
+                                }
                                 let fe = classify_sync_error(
                                     "Session expired (code 105)",
                                     shell.state.locale,
@@ -942,6 +1101,11 @@ impl DsNoteShell {
                                 };
                             }
                             SyncRunOutcome::OtpRequired => {
+                                if !res.auto_merged_notes.is_empty() {
+                                    shell.cancel_async_note_list_load();
+                                    shell.state.refresh_all();
+                                    shell.reload_active_if_auto_merged(&res.auto_merged_notes, cx);
+                                }
                                 let fe = classify_sync_error(
                                     "OTP verification required (code 403)",
                                     shell.state.locale,
@@ -960,6 +1124,11 @@ impl DsNoteShell {
                                 };
                             }
                             SyncRunOutcome::PushDeferred { error } => {
+                                if !res.auto_merged_notes.is_empty() {
+                                    shell.cancel_async_note_list_load();
+                                    shell.state.refresh_all();
+                                    shell.reload_active_if_auto_merged(&res.auto_merged_notes, cx);
+                                }
                                 shell.was_offline = false;
                                 shell.consecutive_offline_probes = 0;
                                 let fe = classify_sync_error(&error, shell.state.locale);
@@ -1078,6 +1247,7 @@ impl DsNoteShell {
     }
 
     fn reconcile_post_pull(&mut self, cx: &mut Context<Self>) {
+        self.cancel_async_note_list_load();
         self.state.refresh_all();
         let nav_valid = match &self.state.nav {
             crate::state::SidebarNav::Notebook(id)
@@ -1100,27 +1270,54 @@ impl DsNoteShell {
             self.state.refresh_note_list();
         }
         let composing = self.is_editor_composing(cx);
+        let skip_active_id = (self.state.editor_dirty || composing)
+            .then(|| self.state.active_note.as_ref().map(|n| n.object_id.clone()))
+            .flatten();
+        let unlocked_ids: Vec<ObjectId> = self
+            .state
+            .unlocked_notes
+            .keys()
+            .chain(self.state.unlocked_passphrases.keys())
+            .filter(|id| skip_active_id.as_ref() != Some(*id))
+            .cloned()
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .collect();
+        for uid in unlocked_ids {
+            match self.state.note_store.get_note(&uid) {
+                Ok(stored) => self.state.sync_unlocked_state_after_server_pull(&stored),
+                Err(_) => self.state.purge_unlocked_note_state(&uid),
+            }
+        }
         match decide_post_pull_active_action(&self.state, composing) {
             PostPullActiveAction::KeepEditor { sync_meta_only } => {
-                if sync_meta_only
-                    && let Some(id) = self.state.active_note.as_ref().map(|n| n.object_id.clone())
-                    && let Ok(stored) = self.state.note_store.get_note(&id)
-                    && let Some(active) = self.state.active_note.as_mut()
+                if sync_meta_only {
+                    if let Some(id) = self.state.active_note.as_ref().map(|n| n.object_id.clone())
+                        && let Ok(stored) = self.state.note_store.get_note(&id)
+                        && let Some(active) = self.state.active_note.as_mut()
+                    {
+                        active.ver = stored.ver;
+                        active.mtime = stored.mtime;
+                        active.brief = stored.brief;
+                        active.remote_object_id = stored.remote_object_id;
+                        active.commit_msg = stored.commit_msg;
+                        active.acl = stored.acl;
+                        active.owner = stored.owner;
+                        active.individual_joined = stored.individual_joined;
+                        active.individual_shared = stored.individual_shared;
+                    }
+                } else if let Some(active) = self.state.active_note.as_ref()
+                    && let Ok(stored) = self.state.note_store.get_note(&active.object_id)
+                    && stored.ver != active.ver
+                    && stored_note_differs_from_active(&self.state, active, &stored)
                 {
-                    active.ver = stored.ver;
-                    active.mtime = stored.mtime;
-                    active.brief = stored.brief;
-                    active.remote_object_id = stored.remote_object_id;
-                    active.commit_msg = stored.commit_msg;
-                    active.acl = stored.acl;
-                    active.owner = stored.owner;
-                    active.individual_joined = stored.individual_joined;
-                    active.individual_shared = stored.individual_shared;
+                    self.state.active_diverged_from_server = true;
                 }
             }
             PostPullActiveAction::ReloadActive => {
-                if let Some(id) = self.state.active_note.as_ref().map(|n| n.object_id.clone()) {
-                    self.state.open_note(&id);
+                if let Some(active) = self.state.active_note.clone() {
+                    self.pdf_cache.evict_note(&active);
+                    self.state.open_note(&active.object_id);
                 }
                 self.sync_editor_inputs_to_active_note(cx);
             }
@@ -1137,6 +1334,25 @@ impl DsNoteShell {
                 }
                 self.sync_editor_inputs_to_active_note(cx);
             }
+        }
+    }
+
+    fn reload_active_if_auto_merged(
+        &mut self,
+        auto_merged: &[ObjectId],
+        cx: &mut Context<Self>,
+    ) {
+        if auto_merged.is_empty() || self.state.editor_dirty || self.is_editor_composing(cx) {
+            return;
+        }
+        if let Some(active_id) = self.state.active_note.as_ref().map(|n| n.object_id.clone())
+            && auto_merged.contains(&active_id)
+        {
+            if let Some(active) = self.state.active_note.clone() {
+                self.pdf_cache.evict_note(&active);
+            }
+            self.state.open_note(&active_id);
+            self.sync_editor_inputs_to_active_note(cx);
         }
     }
 
@@ -1171,9 +1387,9 @@ impl DsNoteShell {
             match self.state.blob_store.get_attachment(&att.file_id) {
                 Ok(bytes) if !ds_core::crypto::is_encrypted_attachment_blob(&bytes) => {}
                 Ok(bytes) if !ds_core::crypto::is_saltv2_ciphertext(&bytes) => {
-                    if let Ok(pt) = ds_core::crypto::decrypt_openssl_salted_bytes(&bytes, &passphrase)
-                        && self.state.blob_store.put_attachment(&att.file_id, &pt).is_ok()
-                    {
+                    // Keep encrypted attachment blobs as ciphertext at rest on disk; all image,
+                    // PDF, export, and popout readers decrypt `Salted__` blobs in memory.
+                    if ds_core::crypto::decrypt_openssl_salted_bytes(&bytes, &passphrase).is_ok() {
                         local_decrypted += 1;
                     } else if !att.file_id.is_local() || att.remote_file_id.is_some() {
                         let rfid = att
@@ -1197,9 +1413,11 @@ impl DsNoteShell {
 
         if local_decrypted > 0 {
             self.state.invalidate_note_image_cache(&note);
+            self.pdf_cache.evict_note(&note);
             self.editor_ui
                 .block_list_state
                 .reset(self.editor_total_items());
+            self.prefetch_active_note_pdf_previews(cx);
             cx.notify();
         }
         if remote_needed.is_empty() {
@@ -1343,26 +1561,61 @@ impl DsNoteShell {
                 if hydrated > 0 {
                     if let Ok(refreshed_note) = shell.state.note_store.get_note(&note_id) {
                         shell.state.invalidate_note_image_cache(&refreshed_note);
+                        shell.pdf_cache.evict_note(&refreshed_note);
                     } else if let Some(active) = shell.state.active_note.clone() {
                         shell.state.invalidate_note_image_cache(&active);
+                        shell.pdf_cache.evict_note(&active);
                     }
                     if is_still_active {
                         shell
                             .editor_ui
                             .block_list_state
                             .reset(shell.editor_total_items());
+                        shell.prefetch_active_note_pdf_previews(cx);
+                        if let Some(crate::state::ActiveModal::PdfViewer { file_id, .. }) =
+                            shell.state.active_modal.clone()
+                        {
+                            let cur = shell.pdf_viewer_ui.current_page;
+                            let tw = crate::views::pdf_viewer::reader_target_render_width(
+                                shell.pdf_viewer_ui.zoom_pct,
+                                None,
+                            );
+                            shell.ensure_pdf_page_rendered(&file_id, cur, tw, true, cx);
+                        }
                     }
                     cx.notify();
-                } else if let Some(err) = last_error
-                    && is_still_active
-                {
-                    let msg = crate::error_ui::localize_error_with_context(
-                        "Failed to load encrypted attachments",
-                        "加载加密笔记附件失败",
-                        &err,
-                        shell.state.locale,
-                    );
-                    shell.show_toast_with_detail(msg, true, Some(err), cx);
+                } else if is_still_active {
+                    if let Some(active) = shell.state.active_note.clone() {
+                        let err_msg = last_error
+                            .clone()
+                            .unwrap_or_else(|| "encrypted attachment unavailable".to_owned());
+                        for att in active.attachments.values() {
+                            if crate::pdf_render::is_pdf_attachment_meta(
+                                &att.mime_type,
+                                &att.filename,
+                                att.pdf_ref.as_deref(),
+                            ) && shell
+                                .pdf_cache
+                                .get_any_width_page(att.file_id.as_str(), 0, 0)
+                                .is_none()
+                            {
+                                shell.pdf_cache.doc_errors.insert(
+                                    att.file_id.as_str().to_owned(),
+                                    crate::pdf_render::PdfRenderError::RenderFailed(err_msg.clone()),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(err) = last_error {
+                        let msg = crate::error_ui::localize_error_with_context(
+                            "Failed to load encrypted attachments",
+                            "加载加密笔记附件失败",
+                            &err,
+                            shell.state.locale,
+                        );
+                        shell.show_toast_with_detail(msg, true, Some(err), cx);
+                    }
+                    cx.notify();
                 } else {
                     cx.notify();
                 }
@@ -1414,10 +1667,56 @@ pub(crate) fn apply_restored_server_note(
 ) {
     state.purge_unlocked_note_state(note_id);
     server_note.object_id = note_id.clone();
+    if let Ok(local) = state.note_store.get_note(note_id) {
+        let mut needs_hydration = false;
+        let mut preserved = std::collections::BTreeMap::new();
+        let att_key = |a: &ds_types::models::Attachment| -> String {
+            a.remote_file_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned())
+                .unwrap_or_else(|| a.file_id.as_str().to_owned())
+        };
+        let srv_ids: std::collections::BTreeSet<String> =
+            server_note.attachments.values().map(att_key).collect();
+        let local_ids: std::collections::BTreeSet<String> =
+            local.attachments.values().map(att_key).collect();
+        let atts_differ = local.attachments.values().any(|a| a.remote_file_id.is_none())
+            || local_ids != srv_ids;
+        for (_, mut srv_att) in std::mem::take(&mut server_note.attachments) {
+            let srv_remote = att_key(&srv_att);
+            if let Some(la) = local.attachments.values().find(|la| att_key(la) == srv_remote)
+                && state.blob_store.get_attachment(&la.file_id).is_ok()
+            {
+                srv_att.file_id = la.file_id.clone();
+                srv_att.path = la.path.clone();
+                srv_att.progress = la.progress;
+                srv_att.parent_id = note_id.clone();
+                preserved.insert(la.file_id.as_str().to_owned(), srv_att);
+                continue;
+            }
+            needs_hydration = true;
+            srv_att.parent_id = note_id.clone();
+            preserved.insert(srv_att.file_id.as_str().to_owned(), srv_att);
+        }
+        server_note.attachments = preserved;
+        if atts_differ || needs_hydration {
+            server_note.ver.clear();
+        }
+    }
     let _ = state
         .blob_store
         .put_note_content(note_id, server_note.content.as_bytes());
-    let _ = state.note_store.save_note(&server_note, false);
+    let _ = state
+        .note_store
+        .save_note_resolving_conflict(&server_note, false, &[]);
+    if state
+        .active_note
+        .as_ref()
+        .is_some_and(|a| &a.object_id == note_id)
+    {
+        state.editor_dirty = false;
+        state.active_diverged_from_server = false;
+    }
     state.refresh_all();
     state.open_note(note_id);
 }
@@ -1454,6 +1753,14 @@ pub(crate) fn apply_restored_local_snapshot(
             .note_store
             .save_note(&note, true)
             .map_err(|e| e.to_string())?;
+    }
+    if state
+        .active_note
+        .as_ref()
+        .is_some_and(|a| &a.object_id == note_id)
+    {
+        state.editor_dirty = false;
+        state.active_diverged_from_server = false;
     }
     state.refresh_all();
     state.open_note(note_id);

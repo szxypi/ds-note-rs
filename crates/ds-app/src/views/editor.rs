@@ -1,6 +1,7 @@
 //! Virtualized Rich Note Editor & Viewer pane (`gpui::list` + `FindMatchCache`) + Markdown modes.
 
 use crate::i18n_ui::{UiLocaleExt, tr};
+use crate::pdf_cache::PdfInlinePreviewState;
 use crate::rich_model::RichBlock;
 use crate::rich_selection::RichBlockSelection;
 use crate::state::{AppState, EditorMode};
@@ -24,6 +25,7 @@ use crate::views::editor_popups::{
     render_floating_selection_toolbar, render_slash_command_menu, render_tag_suggest_menu,
 };
 use crate::views::editor_toolbar::{EditorToolbarAction, ToolbarState, render_editor_toolbar};
+use crate::views::pdf_viewer::PdfInlineCallbacks;
 use crate::views::widgets::{RcArgCb, RcClickCb, RcTwoArgCb, svg_icon, ui_button};
 use ds_types::id::ObjectId;
 use ds_types::models::{Note, PermissionLevel};
@@ -72,6 +74,7 @@ fn clone_note_metadata(note: &Note) -> Note {
 pub fn render_editor_pane<T: 'static>(
     state: &mut AppState,
     ui: &EditorUiState,
+    pdf_previews: &[PdfInlinePreviewState],
     theme: &DsTheme,
     window: &Window,
     cx: &mut Context<T>,
@@ -265,6 +268,16 @@ pub fn render_editor_pane<T: 'static>(
         .unwrap_or_else(|| locale.pick("Notebook", "笔记本").to_owned());
 
     let rm_att_rc: RcArgCb<T, ObjectId> = cb.on_remove_attachment.into();
+    let open_att_rc: RcTwoArgCb<T, ObjectId, String> = cb.on_open_attachment.into();
+    let save_att_rc: RcTwoArgCb<T, ObjectId, String> = cb.on_save_attachment.into();
+    let pdf_inline_cb = PdfInlineCallbacks {
+        on_open_pdf: cb.on_open_pdf.into(),
+        on_inline_page: cb.on_pdf_inline_page.into(),
+        on_inline_toggle: cb.on_pdf_inline_toggle.into(),
+        on_inline_retry: cb.on_pdf_inline_retry.into(),
+        on_save_attachment: save_att_rc.clone(),
+        on_open_external: open_att_rc.clone(),
+    };
     let ctx_menu_rc: RcEditorCtxCb<T> = cb.on_editor_context_menu.into();
     let copy_text_rc: RcArgCb<T, String> = cb.on_copy_text.into();
     let move_active_rc: RcClickCb<T> = cb.on_move_active_note.into();
@@ -304,9 +317,11 @@ pub fn render_editor_pane<T: 'static>(
                 on_open_link: cb.on_open_link.into(),
                 on_toggle_check: cb.on_toggle_check.into(),
                 on_open_image: cb.on_open_image.into(),
-                on_open_attachment: cb.on_open_attachment.into(),
-                on_save_attachment: cb.on_save_attachment.into(),
+                on_open_attachment: open_att_rc.clone(),
+                on_save_attachment: save_att_rc.clone(),
                 on_remove_attachment: rm_att_rc.clone(),
+                pdf_previews,
+                pdf_cb: pdf_inline_cb.clone(),
                 on_select_block: cb.on_select_block.into(),
                 on_drag_hover_block: cb.on_drag_hover_block.into(),
                 on_editor_context_menu: ctx_menu_rc,
@@ -380,9 +395,25 @@ pub fn render_editor_pane<T: 'static>(
             let clear_sel_cb = Rc::new(cb.on_clear_rich_selection);
             let chk_rc: RcArgCb<T, usize> = cb.on_toggle_check.into();
             let img_rc: RcTwoArgCb<T, String, String> = cb.on_open_image.into();
-            let open_att_rc: RcTwoArgCb<T, ObjectId, String> = cb.on_open_attachment.into();
-            let save_att_rc: RcTwoArgCb<T, ObjectId, String> = cb.on_save_attachment.into();
             let note_c = note.clone();
+            let inline_pdf_refs_c: std::sync::Arc<[String]> =
+                if !note.attachments.is_empty() && !pdf_previews.is_empty() {
+                    state
+                        .editor_doc
+                        .blocks
+                        .iter()
+                        .filter_map(|b| match b.as_ref() {
+                            RichBlock::InlinePdf { pdf_ref, .. } => Some(pdf_ref.clone()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .into()
+                } else {
+                    std::sync::Arc::from([])
+                };
+            let pdf_previews_c: std::sync::Arc<[PdfInlinePreviewState]> =
+                pdf_previews.to_vec().into();
+            let pdf_cb_c = pdf_inline_cb.clone();
             let copy_list_rc = copy_text_rc.clone();
             let rich_focus_dim = state.settings.md_focus_mode;
 
@@ -420,6 +451,9 @@ pub fn render_editor_pane<T: 'static>(
                     let tac = table_act_rc.clone();
                     let fq = find_query_s.clone();
                     let aocc = active_occ.clone();
+                    let pdf_cb_item = pdf_cb_c.clone();
+                    let pdf_previews_item = pdf_previews_c.clone();
+                    let note_item = note_c.clone();
                     return view_entity.update(cx, |this, cx| {
                         let Some(block) = (block_at)(this, block_idx) else {
                             return div().into_any_element();
@@ -427,6 +461,15 @@ pub fn render_editor_pane<T: 'static>(
                         let highlight = (is_find_match)(this, block_idx);
                         let img = if let RichBlock::InlineImage { ref_id, .. } = block.as_ref() {
                             (cached_image)(this, ref_id)
+                        } else {
+                            None
+                        };
+                        let pdf_preview = if let RichBlock::InlinePdf { pdf_ref, .. } = block.as_ref() {
+                            note_item
+                                .attachments
+                                .values()
+                                .find(|a| crate::views::shell_pdf::attachment_matches_pdf_ref(a, pdf_ref))
+                                .and_then(|a| pdf_previews_item.iter().find(|p| p.file_id == a.file_id))
                         } else {
                             None
                         };
@@ -459,6 +502,7 @@ pub fn render_editor_pane<T: 'static>(
                             active_table_cell.filter(|_| active_block_idx == block_idx),
                             &bi,
                             img,
+                            pdf_preview,
                             &tm,
                             cx,
                             move |this, i, cell, ev, w, cx| sc(this, i, cell, ev, w, cx),
@@ -466,6 +510,7 @@ pub fn render_editor_pane<T: 'static>(
                             move |this, i, x, y, cx| bmc(this, i, x, y, cx),
                             move |this, i, cx| cc(this, i, cx),
                             move |this, t, r, cx| ic(this, t, r, cx),
+                            Some(&pdf_cb_item),
                             move |this, u, cx| lc(this, u, cx),
                             move |this, target, lnk, x, y, cx| cmc(this, target, lnk, x, y, cx),
                             move |this, txt, cx| cpc(this, txt, cx),
@@ -474,13 +519,34 @@ pub fn render_editor_pane<T: 'static>(
                     });
                 }
                 let n = note_c.clone();
+                let inline_refs_att = inline_pdf_refs_c.clone();
                 let tm = theme_c.clone();
                 let ic = img_rc.clone();
                 let oac = open_att_rc.clone();
                 let sac = save_att_rc.clone();
                 let rac = rm_att_rc.clone();
+                let pcb = pdf_cb_c.clone();
+                let pdf_previews_att = pdf_previews_c.clone();
                 view_entity.update(cx, |_, cx| {
-                    centered_editor_row(reading_width, render_attachments_section(&n, RICH_BLOCK_GUTTER_PAD, editable, locale, &tm, cx, ic, oac, sac, rac))
+                    centered_editor_row(
+                        reading_width,
+                        render_attachments_section(
+                            &n,
+                            &inline_refs_att,
+                            RICH_BLOCK_GUTTER_PAD,
+                            max_image_width,
+                            editable,
+                            locale,
+                            &tm,
+                            cx,
+                            ic,
+                            oac,
+                            sac,
+                            rac,
+                            &pcb,
+                            &pdf_previews_att,
+                        ),
+                    )
                 })
             })
             .flex_1()
@@ -495,7 +561,13 @@ pub fn render_editor_pane<T: 'static>(
             let can_del_nontext = editable
                 && active_table_cell.is_none()
                 && state.editor_doc.block(active_block_idx).is_some_and(|b| {
-                    matches!(b, RichBlock::HorizontalRule | RichBlock::InlineImage { .. } | RichBlock::Table { .. })
+                    matches!(
+                        b,
+                        RichBlock::HorizontalRule
+                            | RichBlock::InlineImage { .. }
+                            | RichBlock::InlinePdf { .. }
+                            | RichBlock::Table { .. }
+                    )
                 });
             div()
                 .id("editor-body-scroll")

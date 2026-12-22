@@ -17,6 +17,8 @@ pub mod i18n_ui;
 pub mod markdown_edit;
 pub mod markdown_syntax;
 pub mod note_list_cache;
+pub mod pdf_cache;
+pub mod pdf_render;
 pub mod plain_text;
 pub mod rich_find;
 pub mod rich_html;

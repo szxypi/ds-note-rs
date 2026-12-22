@@ -79,13 +79,23 @@ pub fn render_conflict_card<T: 'static>(
         );
     }
 
+    let total_conflicts = state.conflict_count;
+    let modal_title = if total_conflicts > 1 {
+        if locale.is_cjk_zh() {
+            format!("检测到同步冲突 (1064) · 剩余 {total_conflicts} 篇")
+        } else {
+            format!("Sync Conflict Detected (1064) · {total_conflicts} remaining")
+        }
+    } else {
+        locale
+            .pick("Sync Conflict Detected (1064)", "检测到同步冲突 (1064)")
+            .to_owned()
+    };
+
     modal_shell(
         "conflict-modal-card",
         680.0,
-        locale.pick(
-            "Sync Conflict Detected (1064)",
-            "检测到同步冲突 (1064)",
-        ),
+        &modal_title,
         theme,
         cx,
         on_action.clone(),
@@ -137,26 +147,83 @@ pub fn render_conflict_card<T: 'static>(
     )
     .child(diff_rows)
     .children(ai_section)
-    .child(
-        div()
+    .child({
+        let mut row = div()
             .flex()
             .items_center()
-            .justify_end()
             .flex_wrap()
             .gap_2()
-            .child(ui_button("conf-server", tr(locale, "keep_server"), false, theme).on_click(cx.listener({
-                let cb = on_action.clone();
-                move |this, _, _, cx| cb(this, DialogAction::ResolveConflict(i1.clone(), ConflictResolution::KeepServer), cx)
-            })))
-            .child(ui_button("conf-dup", tr(locale, "duplicate_both"), false, theme).on_click(cx.listener({
-                let cb = on_action.clone();
-                move |this, _, _, cx| cb(this, DialogAction::ResolveConflict(i2.clone(), ConflictResolution::DuplicateBoth), cx)
-            })))
-            .child(ui_button("conf-mine", tr(locale, "keep_mine"), true, theme).on_click(cx.listener({
-                let cb = on_action;
-                move |this, _, _, cx| cb(this, DialogAction::ResolveConflict(i3.clone(), ConflictResolution::KeepMine), cx)
-            }))),
-    )
+            .justify_between();
+        if total_conflicts > 1 {
+            row = row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        ui_button(
+                            "conf-all-server",
+                            locale.pick("Keep Server (All)", "全部保留服务器"),
+                            false,
+                            theme,
+                        )
+                        .on_click(cx.listener({
+                            let cb = on_action.clone();
+                            move |this, _, _, cx| {
+                                cb(
+                                    this,
+                                    DialogAction::ResolveAllConflicts(
+                                        ConflictResolution::KeepServer,
+                                    ),
+                                    cx,
+                                );
+                            }
+                        })),
+                    )
+                    .child(
+                        ui_button(
+                            "conf-all-mine",
+                            locale.pick("Keep Mine (All)", "全部保留本地"),
+                            false,
+                            theme,
+                        )
+                        .on_click(cx.listener({
+                            let cb = on_action.clone();
+                            move |this, _, _, cx| {
+                                cb(
+                                    this,
+                                    DialogAction::ResolveAllConflicts(
+                                        ConflictResolution::KeepMine,
+                                    ),
+                                    cx,
+                                );
+                            }
+                        })),
+                    ),
+            );
+        } else {
+            row = row.child(div());
+        }
+        row.child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(ui_button("conf-server", tr(locale, "keep_server"), false, theme).on_click(cx.listener({
+                    let cb = on_action.clone();
+                    move |this, _, _, cx| cb(this, DialogAction::ResolveConflict(i1.clone(), ConflictResolution::KeepServer), cx)
+                })))
+                .child(ui_button("conf-dup", tr(locale, "duplicate_both"), false, theme).on_click(cx.listener({
+                    let cb = on_action.clone();
+                    move |this, _, _, cx| cb(this, DialogAction::ResolveConflict(i2.clone(), ConflictResolution::DuplicateBoth), cx)
+                })))
+                .child(ui_button("conf-mine", tr(locale, "keep_mine"), true, theme).on_click(cx.listener({
+                    let cb = on_action;
+                    move |this, _, _, cx| cb(this, DialogAction::ResolveConflict(i3.clone(), ConflictResolution::KeepMine), cx)
+                }))),
+        )
+    })
 }
 
 /// Renders the `#14` AI merge suggestion block, or `None` when AI is not configured.

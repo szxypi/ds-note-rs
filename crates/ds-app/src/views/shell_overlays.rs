@@ -8,6 +8,7 @@ use crate::views::error_modal::{ErrorModalCallbacks, render_sync_error_modal};
 use crate::views::login::{LoginCallbacks, render_login_modal};
 use crate::views::settings::render_settings_modal;
 use crate::views::shell::{DsNoteShell, ToastNotice};
+use crate::views::pdf_viewer::{PdfViewerMeta, reader_target_render_width, render_pdf_viewer};
 use crate::views::viewer::{ImageViewerMeta, render_image_viewer};
 use crate::views::titlebar::drag_region;
 use crate::views::widgets::{hint, menu_trigger_button, pill_badge, svg_icon, tool_button, tool_divider};
@@ -45,6 +46,7 @@ impl DsNoteShell {
             .hover(|s| s.bg(theme.primary_hover))
             .active(|s| s.opacity(0.85))
             .on_click(cx.listener(|this, _, _, cx| {
+                this.cancel_async_note_list_load();
                 this.state.create_new_note(false);
                 if this.state.nav.is_todo() {
                     this.state.select_nav(SidebarNav::AllNotes);
@@ -198,6 +200,41 @@ impl DsNoteShell {
             None => div().into_any_element(),
         };
 
+        let conflict_badge = if !self.state.offline_demo_mode && self.state.conflict_count > 0 {
+            let count = self.state.conflict_count;
+            let label = if locale == crate::i18n_ui::UiLocale::ZhCn {
+                format!("冲突 ({count})")
+            } else {
+                format!("Conflicts ({count})")
+            };
+            div()
+                .id("top-sync-conflict-btn")
+                .h(px(24.0))
+                .px_2p5()
+                .rounded_full()
+                .bg(theme.danger_soft)
+                .border_1()
+                .border_color(theme.danger)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.danger)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(rec) = this.state.next_sync_conflict() {
+                        this.state.active_modal = Some(ActiveModal::Conflict(rec.info));
+                        cx.notify();
+                    }
+                }))
+                .child(svg_icon("icons/warning.svg", 12.5, theme.danger))
+                .child(label)
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
         let sync_badge = match &self.state.sync_status {
             SyncStatus::Idle if self.state.offline_demo_mode => div().into_any_element(),
             SyncStatus::Idle | SyncStatus::Synced { .. }
@@ -334,6 +371,7 @@ impl DsNoteShell {
             )
             .child(drag_region("titlebar-drag-spacer").min_w(px(20.0)).flex_1())
             .child(ai_badge)
+            .child(conflict_badge)
             .child(sync_badge)
             .child(
                 tool_button("top-sync-btn", format!("{}  F5", tr(locale, "sync_now")), false, theme)
@@ -391,7 +429,7 @@ impl DsNoteShell {
         &mut self,
         modal: ActiveModal,
         theme: &DsTheme,
-        _window: &Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         match modal {
@@ -490,6 +528,9 @@ impl DsNoteShell {
                     }),
                     on_sign_out: Box::new(|this, _, _, cx| {
                         this.state.unlink_account();
+                        this.state.cleanup_temp_previews();
+                        this.pdf_cache.clear_all();
+                        this.pdf_viewer_ui.clear_sensitive_inputs(cx);
                         crate::views::note_popout::close_all_popouts(cx);
                         this.sync_editor_inputs_to_active_note(cx);
                         this.login_ui.clear_sensitive_inputs(cx);
@@ -560,6 +601,75 @@ impl DsNoteShell {
                             this.open_attachment_externally(fid, fname, cx);
                         }
                     },
+                ))
+            }
+            ActiveModal::PdfViewer { file_id, filename } => {
+                let fid_str = file_id.as_str();
+                let cur_page = self.pdf_viewer_ui.current_page;
+                let zoom = self.pdf_viewer_ui.zoom_pct;
+                let page_pts = self
+                    .pdf_cache
+                    .get_any_width_page(fid_str, cur_page, 0)
+                    .map(|c| c.page_pts);
+                let width_bucket = crate::pdf_render::quantize_pdf_width(
+                    reader_target_render_width(zoom, page_pts),
+                );
+                let cached = self
+                    .pdf_cache
+                    .get_any_width_page(fid_str, cur_page, width_bucket);
+                let file_size = self
+                    .state
+                    .active_note
+                    .as_ref()
+                    .and_then(|n| n.attachments.values().find(|a| a.file_id == file_id))
+                    .map_or(0, |a| a.size);
+                let page_count = cached
+                    .as_ref()
+                    .map(|c| c.page_count)
+                    .or_else(|| self.pdf_cache.doc_page_counts.get(fid_str).copied());
+                let doc_err = self.pdf_cache.doc_errors.get(fid_str);
+                let password_required = matches!(
+                    doc_err,
+                    Some(
+                        crate::pdf_render::PdfRenderError::PasswordRequired
+                            | crate::pdf_render::PdfRenderError::InvalidPassword
+                    )
+                );
+                let error = match doc_err {
+                    Some(
+                        crate::pdf_render::PdfRenderError::PasswordRequired
+                        | crate::pdf_render::PdfRenderError::InvalidPassword,
+                    )
+                    | None => None,
+                    Some(err) => Some(crate::views::shell_pdf::localize_pdf_error(
+                        err,
+                        self.state.locale,
+                    )),
+                };
+                let is_hydrating_remote = self.pdf_cache.fetching_remote_blobs.contains(&file_id)
+                    || (self.editor_ui.hydrating_images && cached.is_none());
+                let is_loading = self.pdf_cache.is_page_in_flight(fid_str, cur_page)
+                    || is_hydrating_remote;
+                Some(render_pdf_viewer(
+                    PdfViewerMeta {
+                        file_id: &file_id,
+                        filename: &filename,
+                        file_size,
+                        page_count,
+                        page_pts: cached.as_ref().map(|c| c.page_pts),
+                        pixel_size: cached.as_ref().map(|c| c.pixel_size),
+                        page_image: cached.as_ref().map(|c| c.image.clone()),
+                        is_loading,
+                        is_hydrating_remote,
+                        password_required,
+                        error: error.as_deref(),
+                        locale: self.state.locale,
+                    },
+                    &self.pdf_viewer_ui,
+                    theme,
+                    window,
+                    cx,
+                    Self::handle_pdf_viewer_action,
                 ))
             }
             ActiveModal::SyncError {

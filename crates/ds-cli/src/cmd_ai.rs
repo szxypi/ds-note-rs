@@ -468,10 +468,12 @@ fn cmd_title(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     let validated = validate_title(&suggested)?;
 
     if apply {
-        let expected_ver = (!note.ver.is_empty()).then(|| note.ver.clone());
-        note.title = validated.clone();
-        note.mtime = chrono::Utc::now().timestamp();
-        ctx.save_note_respecting_sync(&note, expected_ver.as_deref())?;
+        let mut fresh = reload_note_for_ai_write(ctx, &note.object_id, &settings, None)?;
+        let expected_ver = (!fresh.ver.is_empty()).then(|| fresh.ver.clone());
+        fresh.title = validated.clone();
+        fresh.mtime = chrono::Utc::now().timestamp();
+        ctx.save_note_respecting_sync(&fresh, expected_ver.as_deref())?;
+        note = fresh;
     }
 
     Ok(CliOutput::Json(json!({
@@ -504,7 +506,14 @@ fn cmd_summarize(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     ))?
     .map_err(map_ai_err)?;
     if prepend {
-        apply_prepended_summary(ctx, &mut note, &summary, &task_ctx)?;
+        let mut fresh = reload_note_for_ai_write(
+            ctx,
+            &note.object_id,
+            &settings,
+            Some(note.content.as_str()),
+        )?;
+        apply_prepended_summary(ctx, &mut fresh, &summary, &task_ctx)?;
+        note = fresh;
     }
 
     Ok(CliOutput::Json(json!({
@@ -547,19 +556,21 @@ fn cmd_tag(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
 
     let mut moved_notebook = false;
     if apply {
-        let expected_ver = (!note.ver.is_empty()).then(|| note.ver.clone());
-        merge_suggested_tags(&mut note, &suggestion.existing_tags, &suggestion.new_tags);
+        let mut fresh = reload_note_for_ai_write(ctx, &note.object_id, &settings, None)?;
+        let expected_ver = (!fresh.ver.is_empty()).then(|| fresh.ver.clone());
+        merge_suggested_tags(&mut fresh, &suggestion.existing_tags, &suggestion.new_tags);
         if move_notebook
             && let Some(ref target_nb_id) = suggestion.suggested_notebook_id
-            && target_nb_id != &note.parent_id
+            && target_nb_id != &fresh.parent_id
         {
             let target_nb = ctx.resolve_notebook(target_nb_id.as_str())?;
             CliCtx::ensure_writable_notebook(&target_nb)?;
-            note.parent_id = target_nb.object_id;
+            fresh.parent_id = target_nb.object_id;
             moved_notebook = true;
         }
-        note.mtime = chrono::Utc::now().timestamp();
-        ctx.save_note_respecting_sync(&note, expected_ver.as_deref())?;
+        fresh.mtime = chrono::Utc::now().timestamp();
+        ctx.save_note_respecting_sync(&fresh, expected_ver.as_deref())?;
+        note = fresh;
     }
 
     Ok(CliOutput::Json(json!({
@@ -691,12 +702,19 @@ fn cmd_translate(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
         ctx.store.save_note(&new_note, ctx.enqueue_sync)?;
         Some(note_created_json(&new_note))
     } else if apply {
+        let mut fresh = reload_note_for_ai_write(
+            ctx,
+            &note.object_id,
+            &settings,
+            Some(note.content.as_str()),
+        )?;
         apply_markdown_body_to_note(
             ctx,
-            &mut note,
+            &mut fresh,
             &rewrite.proposed,
             "AI translation forms encrypted ciphertext, which is forbidden via CLI",
         )?;
+        note = fresh;
         None
     } else {
         None
@@ -1015,7 +1033,7 @@ fn cmd_batch(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
         .build()
         .map_err(|e| CliError::runtime(format!("tokio runtime: {e}")))?;
 
-    let mut eligible_notes = Vec::new();
+    let mut eligible_ids = Vec::new();
     for summary in summaries {
         if summary.encrypt
             || is_salted_ciphertext(&summary.brief)
@@ -1047,14 +1065,44 @@ fn cmd_batch(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
             }
             continue;
         }
-        eligible_notes.push(note);
+        eligible_ids.push(note.object_id);
     }
 
     if let Some(max_n) = limit {
-        eligible_notes.truncate(max_n);
+        eligible_ids.truncate(max_n);
     }
 
-    for mut note in eligible_notes {
+    for note_id in eligible_ids {
+        let mut note = match ctx.store.get_note(&note_id) {
+            Ok(n) => n,
+            Err(ds_types::StorageError::NotFound(_)) => match ctx.store.resolve_remapped_id(&note_id)? {
+                Some(remapped) => match ctx.store.get_note(&remapped) {
+                    Ok(n) => n,
+                    Err(ds_types::StorageError::NotFound(_)) => continue,
+                    Err(e) => return Err(e.into()),
+                },
+                None => continue,
+            },
+            Err(e) => return Err(e.into()),
+        };
+        if CliCtx::is_encrypted_note(&note) {
+            skipped_encrypted += 1;
+            continue;
+        }
+        if let Err(err) = ensure_note_ai_allowed(&note, &settings.ai) {
+            if matches!(err, AiError::EncryptedNoteForbidden) {
+                skipped_encrypted += 1;
+            } else {
+                skipped_excluded += 1;
+                results.push(json!({
+                    "note_id": note.object_id,
+                    "title": note.title,
+                    "status": "skipped_excluded",
+                    "reason": err.to_string(),
+                }));
+            }
+            continue;
+        }
         let requires_editable = apply && action != "todos" && !(action == "rewrite" && create_note);
         if requires_editable
             && let Err(e) = ctx.ensure_editable_note(&note)
@@ -1082,10 +1130,12 @@ fn cmd_batch(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
                 .and_then(|suggested| {
                     let validated = validate_title(&suggested)?;
                     if apply {
-                        let expected_ver = (!note.ver.is_empty()).then(|| note.ver.clone());
-                        note.title = validated.clone();
-                        note.mtime = chrono::Utc::now().timestamp();
-                        ctx.save_note_respecting_sync(&note, expected_ver.as_deref())?;
+                        let mut fresh = reload_note_for_ai_write(ctx, &note_id, &settings, None)?;
+                        let expected_ver = (!fresh.ver.is_empty()).then(|| fresh.ver.clone());
+                        fresh.title = validated.clone();
+                        fresh.mtime = chrono::Utc::now().timestamp();
+                        ctx.save_note_respecting_sync(&fresh, expected_ver.as_deref())?;
+                        note = fresh;
                     }
                     Ok(json!({
                         "previous_title": prev,
@@ -1104,7 +1154,14 @@ fn cmd_batch(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
                 .map_err(map_ai_err)
                 .and_then(|summary| {
                     if apply {
-                        apply_prepended_summary(ctx, &mut note, &summary, &task_ctx)?;
+                        let mut fresh = reload_note_for_ai_write(
+                            ctx,
+                            &note_id,
+                            &settings,
+                            Some(note.content.as_str()),
+                        )?;
+                        apply_prepended_summary(ctx, &mut fresh, &summary, &task_ctx)?;
+                        note = fresh;
                     }
                     Ok(json!({
                         "title": summary.title,
@@ -1125,14 +1182,16 @@ fn cmd_batch(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
                 .map_err(map_ai_err)
                 .and_then(|suggestion| {
                     if apply {
-                        let expected_ver = (!note.ver.is_empty()).then(|| note.ver.clone());
+                        let mut fresh = reload_note_for_ai_write(ctx, &note_id, &settings, None)?;
+                        let expected_ver = (!fresh.ver.is_empty()).then(|| fresh.ver.clone());
                         merge_suggested_tags(
-                            &mut note,
+                            &mut fresh,
                             &suggestion.existing_tags,
                             &suggestion.new_tags,
                         );
-                        note.mtime = chrono::Utc::now().timestamp();
-                        ctx.save_note_respecting_sync(&note, expected_ver.as_deref())?;
+                        fresh.mtime = chrono::Utc::now().timestamp();
+                        ctx.save_note_respecting_sync(&fresh, expected_ver.as_deref())?;
+                        note = fresh;
                     }
                     Ok(json!({
                         "existing_tags": suggestion.existing_tags,
@@ -1234,12 +1293,19 @@ fn cmd_batch(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
                         Some(note_created_json(&new_note))
                     } else if apply {
                         reject_if_truncated(&rewrite)?;
+                        let mut fresh = reload_note_for_ai_write(
+                            ctx,
+                            &note_id,
+                            &settings,
+                            Some(note.content.as_str()),
+                        )?;
                         apply_markdown_body_to_note(
                             ctx,
-                            &mut note,
+                            &mut fresh,
                             &rewrite.proposed,
                             "AI rewrite forms encrypted ciphertext, which is forbidden via CLI",
                         )?;
+                        note = fresh;
                         None
                     } else {
                         None
@@ -1344,12 +1410,19 @@ fn cmd_run(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
 
     if apply {
         reject_if_truncated(&rewrite)?;
+        let mut fresh = reload_note_for_ai_write(
+            ctx,
+            &note.object_id,
+            &settings,
+            Some(note.content.as_str()),
+        )?;
         apply_markdown_body_to_note(
             ctx,
-            &mut note,
+            &mut fresh,
             &rewrite.proposed,
             "AI output forms encrypted ciphertext, which is forbidden via CLI",
         )?;
+        note = fresh;
     }
 
     Ok(CliOutput::Json(json!({
@@ -1629,6 +1702,33 @@ fn map_ai_err(err: AiError) -> CliError {
         | AiError::ProviderResponse(_)
         | AiError::ParseStructuredOutput(_) => CliError::runtime(err.to_string()),
     }
+}
+
+fn reload_note_for_ai_write(
+    ctx: &CliCtx,
+    note_id: &ObjectId,
+    settings: &ds_types::UserSetting,
+    expected_content: Option<&str>,
+) -> Result<Note, CliError> {
+    let resolved_id = match ctx.store.get_note(note_id) {
+        Ok(_) => note_id.clone(),
+        Err(ds_types::StorageError::NotFound(_)) => ctx
+            .store
+            .resolve_remapped_id(note_id)?
+            .unwrap_or_else(|| note_id.clone()),
+        Err(e) => return Err(e.into()),
+    };
+    let fresh = ctx.get_unencrypted_note(&resolved_id)?;
+    ctx.ensure_editable_note(&fresh)?;
+    ensure_note_ai_allowed(&fresh, &settings.ai).map_err(map_ai_err)?;
+    if let Some(orig) = expected_content
+        && fresh.content != orig
+    {
+        return Err(CliError::runtime(
+            "note body changed while AI request was running; aborting to avoid overwriting concurrent edits",
+        ));
+    }
+    Ok(fresh)
 }
 
 fn markdown_to_checked_html(markdown: &str, ciphertext_err: &str) -> Result<String, CliError> {

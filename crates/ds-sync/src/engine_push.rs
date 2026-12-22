@@ -1,12 +1,13 @@
 //! Push action dispatch helper for [`crate::engine::SyncEngine`].
 
 use crate::api::SynoClient;
+use crate::conflict::notes_semantically_equal;
 use crate::endpoints::{
     NoteApi, NotebookApi, SettingApi, ShareApi, ShortcutApi, SmartApi, StackApi, TagApi, TodoApi,
 };
 use ds_types::{
-    BlobStore, Note, NoteStore, ObjectId, ProtocolError, StorageError, SyncActionKind,
-    SyncQueueItem, SynoErrorCode, Todo, TodoPriority,
+    BlobStore, Note, NoteStore, NoteSyncBase, ObjectId, ProtocolError, StorageError,
+    SyncActionKind, SyncQueueItem, SynoErrorCode, Todo, TodoPriority,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -15,6 +16,90 @@ use std::collections::BTreeMap;
 pub(crate) struct PushDispatchResult {
     pub(crate) remapped_id: Option<(ObjectId, ObjectId)>,
     pub(crate) updated_ver: Option<(ObjectId, String)>,
+    pub(crate) sent_deleted_attachments: Vec<String>,
+}
+
+pub(crate) fn extract_shortcut_target(payload: &Value, fallback_source: &str) -> (String, String) {
+    let first_non_empty = |v: &Value| -> Option<String> {
+        match v {
+            Value::String(s) => {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            }
+            Value::Array(arr) => arr.iter().find_map(|el| {
+                let t = el.as_str()?.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            }),
+            _ => None,
+        }
+    };
+    let read_key = |k: &str| payload.get(k).and_then(first_non_empty);
+    let (id, inferred_category) = if let Some(s) = read_key("ref_object_id") {
+        (s, "")
+    } else if let Some(s) = read_key("object_id") {
+        (s, "note")
+    } else if let Some(s) = read_key("tag_id") {
+        (s, "tag")
+    } else if let Some(s) = read_key("stack_id") {
+        (s, "stack")
+    } else if let Some(s) = read_key("id") {
+        (s, "")
+    } else {
+        (fallback_source.trim().to_owned(), "")
+    };
+    let explicit_category = payload
+        .get("category")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let category = explicit_category.unwrap_or(inferred_category).to_owned();
+    (id, category)
+}
+
+pub(crate) fn extract_deleted_attachments_from_payload(payload: &Value) -> Vec<String> {
+    payload
+        .get("deleted_attachments")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) async fn resolve_ver_with_get_fallback(
+    client: &SynoClient,
+    remote_id: &str,
+    ver: Option<String>,
+    pushed: Option<&Note>,
+    _deleted_remote_ids: &[String],
+) -> Option<String> {
+    if let Some(v) = ver.filter(|s| !s.is_empty()) {
+        return Some(v);
+    }
+    match NoteApi.get(client, remote_id).await {
+        Ok(fetched) if !fetched.ver.is_empty() => {
+            if let Some(expected) = pushed
+                && !notes_semantically_equal(expected, &fetched, &[])
+            {
+                tracing::warn!(
+                    remote_id,
+                    fetched_ver = %fetched.ver,
+                    "post-push NoteApi.get returned a concurrently modified revision; deferring ver adoption to pull"
+                );
+                return None;
+            }
+            Some(fetched.ver)
+        }
+        Ok(_) => None,
+        Err(err) => {
+            tracing::warn!(remote_id, error = %err, "post-push NoteApi.get fallback failed");
+            None
+        }
+    }
 }
 
 pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
@@ -32,7 +117,7 @@ pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
             push_set_note(client, store, blobs, item, &payload).await
         }
         SyncActionKind::CopyNote => {
-            let note = match store.get_note(&item.source_id) {
+            let mut note = match store.get_note(&item.source_id) {
                 Ok(n) => n,
                 Err(StorageError::NotFound(_)) => {
                     tracing::warn!(source = %item.source_id, "dropping orphaned CopyNote for deleted local note");
@@ -42,24 +127,42 @@ pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
             };
             let postfix = payload.get("title_postfix").and_then(Value::as_str);
             let resp = NoteApi.copy(client, &note, postfix).await?;
-            let (ver, _) = extract_ver_and_attachments(&resp);
+            let (raw_ver, _) = extract_ver_and_attachments(&resp);
             if let Some(remote_raw) = resp.get("object_id").and_then(Value::as_str) {
                 let remote_id = ObjectId::from(remote_raw);
+                let ver =
+                    resolve_ver_with_get_fallback(client, remote_id.as_str(), raw_ver, None, &[])
+                        .await;
                 store
                     .remap_local_id(&item.source_id, &remote_id)
                     .map_err(|e| ProtocolError::Storage(e.to_string()))?;
+                note.object_id = remote_id.clone();
+                note.remote_object_id = Some(remote_id.clone());
                 if let Some(ref v) = ver {
-                    let _ = store.update_note_remote_ver(&remote_id, v);
+                    match store.update_note_remote_ver(&remote_id, v) {
+                        Ok(()) => {
+                            note.ver = v.clone();
+                            let _ = store.save_note_sync_base(&NoteSyncBase::from_note(
+                                &note,
+                                crate::engine::wall_clock_epoch(),
+                            ));
+                        }
+                        Err(err) => {
+                            tracing::warn!(remote_id = %remote_id, error = %err, "failed to persist remote ver after CopyNote");
+                        }
+                    }
                 }
                 return Ok(PushDispatchResult {
                     remapped_id: (remote_id != item.source_id)
                         .then(|| (item.source_id.clone(), remote_id.clone())),
                     updated_ver: ver.map(|v| (remote_id, v)),
+                    sent_deleted_attachments: Vec::new(),
                 });
             }
             Ok(PushDispatchResult {
                 remapped_id: None,
-                updated_ver: ver.map(|v| (item.source_id.clone(), v)),
+                updated_ver: raw_ver.map(|v| (item.source_id.clone(), v)),
+                sent_deleted_attachments: Vec::new(),
             })
         }
         SyncActionKind::DeleteNote => {
@@ -107,6 +210,7 @@ pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
                 return Ok(PushDispatchResult {
                     remapped_id: Some((item.source_id.clone(), remote_id)),
                     updated_ver: None,
+                    sent_deleted_attachments: Vec::new(),
                 });
             }
             Ok(PushDispatchResult::default())
@@ -155,6 +259,7 @@ pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
                 return Ok(PushDispatchResult {
                     remapped_id: Some((item.source_id.clone(), remote_id)),
                     updated_ver: None,
+                    sent_deleted_attachments: Vec::new(),
                 });
             }
             Ok(PushDispatchResult::default())
@@ -170,16 +275,22 @@ pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::SetShortcut => {
-            let id = payload.get("id").and_then(Value::as_str).unwrap_or(item.source_id.as_str());
-            let category = payload.get("category").and_then(Value::as_str).unwrap_or("note");
+            let (id, category) = extract_shortcut_target(&payload, item.source_id.as_str());
+            if id.is_empty() {
+                tracing::warn!(queue_id = item.id, "dropping SetShortcut with empty target id");
+                return Ok(PushDispatchResult::default());
+            }
             let title = payload.get("title").and_then(Value::as_str);
-            ShortcutApi.set(client, id, category, title).await?;
+            ShortcutApi.set(client, &id, &category, title).await?;
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::DeleteShortcut => {
-            let id = payload.get("id").and_then(Value::as_str).unwrap_or(item.source_id.as_str());
-            let category = payload.get("category").and_then(Value::as_str).unwrap_or("");
-            ShortcutApi.delete(client, id, category).await?;
+            let (id, category) = extract_shortcut_target(&payload, item.source_id.as_str());
+            if id.is_empty() {
+                tracing::warn!(queue_id = item.id, "dropping DeleteShortcut with empty target id");
+                return Ok(PushDispatchResult::default());
+            }
+            ShortcutApi.delete(client, &id, &category).await?;
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::SetStack => {
@@ -211,6 +322,7 @@ pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
                 return Ok(PushDispatchResult {
                     remapped_id: Some((item.source_id.clone(), remote_id)),
                     updated_ver: None,
+                    sent_deleted_attachments: Vec::new(),
                 });
             }
             Ok(PushDispatchResult::default())
@@ -236,6 +348,7 @@ pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
                             return Ok(PushDispatchResult {
                                 remapped_id: Some((item.source_id.clone(), remote_id)),
                                 updated_ver: None,
+                                sent_deleted_attachments: Vec::new(),
                             });
                         }
                     }
@@ -339,7 +452,7 @@ async fn create_note_with_parent_fallback<S: NoteStore, B: BlobStore>(
         Err(e) => return Err(e),
     };
 
-    let (ver, att_resp) = extract_ver_and_attachments(&resp);
+    let (raw_ver, att_resp) = extract_ver_and_attachments(&resp);
     if let Some(remote_raw) = resp.get("object_id").and_then(Value::as_str) {
         let remote_id = ObjectId::from(remote_raw);
         let remapped_id = if remote_id != *source_id {
@@ -352,23 +465,60 @@ async fn create_note_with_parent_fallback<S: NoteStore, B: BlobStore>(
             let _ = store.save_note(&note, false);
             None
         };
+        note.object_id = remote_id.clone();
+        note.remote_object_id = Some(remote_id.clone());
+        let matched_keys = att_resp
+            .map(|att_map| apply_returned_attachments(&mut note, &remote_id, att_map))
+            .unwrap_or_default();
+        let ver = resolve_ver_with_get_fallback(
+            client,
+            remote_id.as_str(),
+            raw_ver,
+            Some(&note),
+            &[],
+        )
+        .await;
         if let Some(ref v) = ver {
-            let _ = store.update_note_remote_ver(&remote_id, v);
+            match store.update_note_remote_ver(&remote_id, v) {
+                Ok(()) => {
+                    note.ver = v.clone();
+                    let _ = store.save_note_sync_base(&NoteSyncBase::from_note(
+                        &note,
+                        crate::engine::wall_clock_epoch(),
+                    ));
+                }
+                Err(err) => {
+                    tracing::warn!(remote_id = %remote_id, error = %err, "failed to persist remote ver after CreateNote");
+                }
+            }
         }
-        if let Some(att_map) = att_resp {
-            persist_returned_attachments(store, &mut note, &remote_id, att_map)?;
-        }
+        persist_updated_attachment_meta(store, &note, &remote_id, &matched_keys)?;
         Ok(PushDispatchResult {
             remapped_id,
             updated_ver: ver.map(|v| (remote_id, v)),
+            sent_deleted_attachments: Vec::new(),
         })
     } else {
-        if let Some(ref v) = ver {
-            let _ = store.update_note_remote_ver(source_id, v);
+        if let Some(ref v) = raw_ver {
+            match store.update_note_remote_ver(source_id, v) {
+                Ok(()) => {
+                    note.ver = v.clone();
+                    if !source_id.is_local() {
+                        let _ = store.save_note_sync_base(&NoteSyncBase::from_note(
+                            &note,
+                            crate::engine::wall_clock_epoch(),
+                        ));
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(source = %source_id, error = %err, "failed to persist remote ver after CreateNote");
+                }
+            }
         }
         Ok(PushDispatchResult {
             remapped_id: None,
-            updated_ver: ver.map(|v| (source_id.clone(), v)),
+            updated_ver: raw_ver.map(|v| (source_id.clone(), v)),
+            sent_deleted_attachments: Vec::new(),
         })
     }
 }
@@ -407,17 +557,7 @@ async fn push_set_note<S: NoteStore, B: BlobStore>(
         Err(e) => return Err(ProtocolError::Storage(e.to_string())),
     };
     let files = collect_upload_files(&note, blobs, true)?;
-    let deleted_remote_ids: Vec<String> = payload
-        .get("deleted_attachments")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let deleted_remote_ids = extract_deleted_attachments_from_payload(payload);
     let resp = match NoteApi
         .set_with_attachment_ops(client, &note, true, files, &deleted_remote_ids)
         .await
@@ -437,7 +577,7 @@ async fn push_set_note<S: NoteStore, B: BlobStore>(
             let mut recreated = note;
             recreated.remote_object_id = None;
             recreated.ver.clear();
-            return create_note_with_parent_fallback(
+            let mut res = create_note_with_parent_fallback(
                 client,
                 store,
                 blobs,
@@ -445,22 +585,53 @@ async fn push_set_note<S: NoteStore, B: BlobStore>(
                 &item.source_id,
                 true,
             )
-            .await;
+            .await?;
+            res.sent_deleted_attachments = deleted_remote_ids;
+            return Ok(res);
         }
         Err(e) => return Err(e),
     };
 
-    let (ver, att_resp) = extract_ver_and_attachments(&resp);
+    let (raw_ver, att_resp) = extract_ver_and_attachments(&resp);
+    let remote_id = note
+        .remote_object_id
+        .as_ref()
+        .unwrap_or(&note.object_id)
+        .as_str()
+        .to_owned();
+    let note_id = note.object_id.clone();
+    let matched_keys = att_resp
+        .map(|att_map| apply_returned_attachments(&mut note, &note_id, att_map))
+        .unwrap_or_default();
+    let ver = resolve_ver_with_get_fallback(
+        client,
+        &remote_id,
+        raw_ver,
+        Some(&note),
+        &deleted_remote_ids,
+    )
+    .await;
     if let Some(ref v) = ver {
-        let _ = store.update_note_remote_ver(&note.object_id, v);
+        match store.update_note_remote_ver(&note.object_id, v) {
+            Ok(()) => {
+                note.ver = v.clone();
+                if !note.object_id.is_local() {
+                    let _ = store.save_note_sync_base(&NoteSyncBase::from_note(
+                        &note,
+                        crate::engine::wall_clock_epoch(),
+                    ));
+                }
+            }
+            Err(err) => {
+                tracing::warn!(note = %note.object_id, error = %err, "failed to persist remote ver after SetNote");
+            }
+        }
     }
-    if let Some(att_map) = att_resp {
-        let note_id = note.object_id.clone();
-        persist_returned_attachments(store, &mut note, &note_id, att_map)?;
-    }
+    persist_updated_attachment_meta(store, &note, &note_id, &matched_keys)?;
     Ok(PushDispatchResult {
         remapped_id: None,
         updated_ver: ver.map(|v| (note.object_id.clone(), v)),
+        sent_deleted_attachments: deleted_remote_ids,
     })
 }
 
@@ -513,13 +684,13 @@ pub(crate) fn collect_upload_files_best_effort<B: BlobStore>(
     files
 }
 
-pub(crate) fn persist_returned_attachments<S: NoteStore>(
-    store: &S,
+pub(crate) fn apply_returned_attachments(
     note: &mut Note,
     note_id: &ObjectId,
     att_map: &serde_json::Map<String, Value>,
-) -> Result<(), ProtocolError> {
+) -> Vec<String> {
     let mut matched_keys = std::collections::HashSet::with_capacity(att_map.len());
+    let mut ordered = Vec::with_capacity(att_map.len());
     for (remote_fid, av) in att_map {
         let md5 = av.get("md5").and_then(Value::as_str).unwrap_or_default();
         let name = av.get("name").and_then(Value::as_str).unwrap_or_default();
@@ -560,13 +731,45 @@ pub(crate) fn persist_returned_attachments<S: NoteStore>(
                     att.md5 = md5.to_owned();
                 }
                 att.progress = 100;
-                store
-                    .save_attachment(att)
-                    .map_err(|e| ProtocolError::Storage(e.to_string()))?;
+                ordered.push(key);
             }
         }
     }
+    ordered
+}
+
+pub(crate) fn persist_updated_attachment_meta<S: NoteStore>(
+    store: &S,
+    note: &Note,
+    note_id: &ObjectId,
+    matched_keys: &[String],
+) -> Result<(), ProtocolError> {
+    for key in matched_keys {
+        if let Some(att) = note.attachments.get(key)
+            && let Some(ref rfid) = att.remote_file_id
+        {
+            store
+                .update_attachment_remote_meta(
+                    note_id,
+                    &att.file_id,
+                    rfid,
+                    (!att.md5.is_empty()).then_some(att.md5.as_str()),
+                )
+                .map_err(|e| ProtocolError::Storage(e.to_string()))?;
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn persist_returned_attachments<S: NoteStore>(
+    store: &S,
+    note: &mut Note,
+    note_id: &ObjectId,
+    att_map: &serde_json::Map<String, Value>,
+) -> Result<(), ProtocolError> {
+    let matched_keys = apply_returned_attachments(note, note_id, att_map);
+    persist_updated_attachment_meta(store, note, note_id, &matched_keys)
 }
 
 pub(crate) fn extract_ver_and_attachments(
@@ -576,8 +779,9 @@ pub(crate) fn extract_ver_and_attachments(
         .as_array()
         .and_then(|arr| arr.first())
         .or_else(|| resp.get("data").and_then(Value::as_array).and_then(|a| a.first()))
+        .or_else(|| resp.get("notes").and_then(Value::as_array).and_then(|a| a.first()))
         .unwrap_or(resp);
-    let ver = value_ver_str(obj.get("ver"));
+    let ver = value_ver_str(obj.get("ver").or_else(|| obj.get("version")));
     let att = obj.get("attachment").and_then(Value::as_object);
     (ver, att)
 }
@@ -585,6 +789,7 @@ pub(crate) fn extract_ver_and_attachments(
 fn value_ver_str(val: Option<&Value>) -> Option<String> {
     val.and_then(|v| {
         v.as_str()
+            .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| v.as_i64().map(|n| n.to_string()))
     })
@@ -665,6 +870,34 @@ mod tests {
         fn save_attachment(&self, att: &Attachment) -> Result<(), StorageError> {
             self.saved.lock().unwrap().push(att.clone());
             Ok(())
+        }
+        fn update_attachment_remote_meta(
+            &self,
+            note_id: &ObjectId,
+            file_id: &ObjectId,
+            remote_file_id: &ObjectId,
+            md5: Option<&str>,
+        ) -> Result<bool, StorageError> {
+            self.saved.lock().unwrap().push(Attachment {
+                file_id: file_id.clone(),
+                remote_file_id: Some(remote_file_id.clone()),
+                parent_id: note_id.clone(),
+                md5: md5.unwrap_or_default().to_owned(),
+                progress: 100,
+                filename: String::new(),
+                size: 0,
+                width: 0,
+                height: 0,
+                mime_type: String::new(),
+                ctime: 0,
+                ref_id: None,
+                pdf_ref: None,
+                url: None,
+                path: String::new(),
+                encrypt: false,
+                extra: None,
+            });
+            Ok(true)
         }
         fn peek_sync_head(&self, _: i64) -> Result<Option<SyncQueueItem>, StorageError> { Ok(None) }
         fn enqueue_sync(&self, _: &SyncQueueItem) -> Result<i64, StorageError> { Ok(1) }

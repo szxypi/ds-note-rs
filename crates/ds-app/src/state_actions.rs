@@ -363,97 +363,315 @@ impl AppState {
         self.select_nav(SidebarNav::SmartNotebook(id));
     }
 
-    pub fn resolve_conflict(&mut self, info: &ConflictInfo, resolution: ConflictResolution) {
+    fn flush_dirty_editor_into_note(
+        &mut self,
+        note: &mut ds_types::models::Note,
+        write_plain_blob_if_no_sqlite: bool,
+    ) -> Result<(), String> {
+        self.flush_markdown_to_doc();
+        let trimmed = self.editor_title.trim();
+        let title = if trimmed.is_empty() {
+            crate::i18n_ui::tr(self.locale, "untitled_note").to_owned()
+        } else {
+            trimmed.chars().take(256).collect()
+        };
+        note.title = title.clone();
+        self.editor_title = title;
+        note.mtime = chrono::Utc::now().timestamp();
+        note.commit_msg = Some(crate::state_ops::DEFAULT_EDIT_COMMIT_MSG.to_owned());
+        let html = self.editor_doc.to_html();
+        if note.encrypt {
+            let pass = self
+                .unlocked_passphrases
+                .get(&note.object_id)
+                .cloned()
+                .ok_or_else(|| "note is locked; unlock before resolving conflict".to_owned())?;
+            let ct = ds_core::crypto::encrypt_note_html(&html, &pass)
+                .map_err(|e| format!("encrypt conflict edit failed: {e}"))?;
+            self.unlocked_notes.insert(note.object_id.clone(), html);
+            self.unlocked_at.insert(note.object_id.clone(), note.mtime);
+            note.brief.clear();
+            note.content = ct;
+        } else {
+            note.brief = self
+                .editor_doc
+                .plain_brief(ds_core::html_plain::BRIEF_MAX_CHARS);
+            note.content = html.clone();
+            if write_plain_blob_if_no_sqlite && self.sqlite_store.is_none() {
+                self.blob_store
+                    .put_note_content(&note.object_id, html.as_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_conflict_record(
+        &mut self,
+        info: &ConflictInfo,
+        record: Option<ds_types::sync_types::SyncConflictRecord>,
+        resolution: ConflictResolution,
+    ) -> Result<(), String> {
         let is_active = self
             .active_note
             .as_ref()
             .is_some_and(|a| a.object_id == info.note_id);
+        let deleted_atts = record
+            .as_ref()
+            .map(|r| r.deleted_attachments.clone())
+            .unwrap_or_default();
+        let server_snapshot = record.as_ref().and_then(|r| r.server_note.clone());
+
+        let apply_server_fields = |dst: &mut ds_types::models::Note| {
+            if let Some(srv) = &server_snapshot {
+                let att_key = |a: &ds_types::models::Attachment| -> String {
+                    a.remote_file_id
+                        .as_ref()
+                        .map(|id| id.as_str().to_owned())
+                        .unwrap_or_else(|| a.file_id.as_str().to_owned())
+                };
+                let srv_ids: std::collections::BTreeSet<String> =
+                    srv.attachments.values().map(att_key).collect();
+                let dst_ids: std::collections::BTreeSet<String> =
+                    dst.attachments.values().map(att_key).collect();
+                let atts_differ = dst.attachments.values().any(|a| a.remote_file_id.is_none())
+                    || dst_ids != srv_ids;
+                // Prune local-only or server-deleted attachments so deferred pulls never leave
+                // discarded attachments visible or re-upload them on the next edit.
+                dst.attachments.retain(|_, a| {
+                    a.remote_file_id
+                        .as_ref()
+                        .is_some_and(|rid| srv_ids.contains(rid.as_str()))
+                });
+                let kept_ver = if atts_differ {
+                    String::new()
+                } else {
+                    srv.ver.clone()
+                };
+                let keep_local_thumb = !kept_ver.is_empty() && dst.thumb != srv.thumb;
+                dst.title = srv.title.clone();
+                dst.content = srv.content.clone();
+                dst.brief = srv.brief.clone();
+                dst.ver = kept_ver;
+                dst.mtime = srv.mtime;
+                dst.tags = srv.tags.clone();
+                dst.parent_id = srv.parent_id.clone();
+                dst.source_url = srv.source_url.clone();
+                dst.latitude = srv.latitude;
+                dst.longitude = srv.longitude;
+                dst.location = srv.location.clone();
+                dst.recycle = srv.recycle;
+                dst.archive = srv.archive;
+                dst.encrypt = srv.encrypt;
+                dst.commit_msg = srv.commit_msg.clone();
+                dst.acl = srv.acl.clone();
+                dst.perm = srv.perm;
+                if !keep_local_thumb {
+                    dst.thumb = srv.thumb.clone();
+                    dst.thumb_url = srv.thumb_url.clone();
+                }
+            } else {
+                dst.title = info.server_title.clone();
+                dst.content = info.server_content.clone();
+                dst.ver = info.server_ver.clone();
+                dst.mtime = info.server_mtime;
+            }
+        };
+
         match resolution {
             ConflictResolution::KeepMine => {
-                self.clear_pending_sync_for_note(&info.note_id);
                 if is_active && self.editor_dirty && self.is_active_note_editable() {
-                    if let Some(active) = &mut self.active_note {
-                        active.ver = info.server_ver.clone();
-                    }
-                    let _ = self.save_active_note();
-                } else if let Ok(mut note) = self.note_store.get_note(&info.note_id) {
+                    let mut note = self
+                        .active_note
+                        .clone()
+                        .ok_or_else(|| "active note missing".to_owned())?;
                     note.ver = info.server_ver.clone();
-                    let _ = self.note_store.save_note(&note, true);
+                    self.flush_dirty_editor_into_note(&mut note, true)?;
+                    if self.sqlite_store.is_none() {
+                        self.clear_pending_sync_for_note(&info.note_id);
+                    }
+                    self.note_store
+                        .save_note_resolving_conflict(&note, true, &deleted_atts)
+                        .map_err(|e| e.to_string())?;
+                    self.active_note = Some(note);
+                    self.editor_dirty = false;
+                } else {
+                    let mut note = self
+                        .note_store
+                        .get_note(&info.note_id)
+                        .map_err(|e| e.to_string())?;
+                    note.ver = info.server_ver.clone();
+                    if self.sqlite_store.is_none() {
+                        self.clear_pending_sync_for_note(&info.note_id);
+                    }
+                    self.note_store
+                        .save_note_resolving_conflict(&note, true, &deleted_atts)
+                        .map_err(|e| e.to_string())?;
                     if is_active {
                         self.editor_dirty = false;
                     }
                 }
             }
             ConflictResolution::KeepServer => {
+                let mut note = self
+                    .note_store
+                    .get_note(&info.note_id)
+                    .map_err(|e| e.to_string())?;
+                apply_server_fields(&mut note);
+                if self.sqlite_store.is_none() {
+                    self.blob_store
+                        .put_note_content(&note.object_id, note.content.as_bytes())
+                        .map_err(|e| e.to_string())?;
+                }
+                self.note_store
+                    .save_note_resolving_conflict(&note, false, &[])
+                    .map_err(|e| e.to_string())?;
+                if self.sqlite_store.is_none() {
+                    self.clear_pending_sync_for_note(&info.note_id);
+                }
+                self.sync_unlocked_state_after_server_pull(&note);
                 if is_active {
                     self.editor_dirty = false;
                 }
-                if let Ok(mut note) = self.note_store.get_note(&info.note_id) {
-                    note.title = info.server_title.clone();
-                    note.content = info.server_content.clone();
-                    note.ver = info.server_ver.clone();
-                    note.mtime = info.server_mtime;
-                    let _ = self
-                        .blob_store
-                        .put_note_content(&note.object_id, note.content.as_bytes());
-                    let _ = self.note_store.save_note(&note, false);
-                    self.sync_unlocked_state_after_server_pull(&note);
-                }
-                self.clear_pending_sync_for_note(&info.note_id);
             }
             ConflictResolution::DuplicateBoth => {
+                let mut mine = self
+                    .note_store
+                    .get_note(&info.note_id)
+                    .map_err(|e| e.to_string())?;
+                let dup_id = ObjectId::mint_local(LocalPrefix::Note);
+                if is_active && self.editor_dirty && self.is_active_note_editable() {
+                    self.flush_dirty_editor_into_note(&mut mine, false)?;
+                } else {
+                    mine.title = info.local_title.clone();
+                    mine.content = info.local_content.clone();
+                    if !mine.encrypt {
+                        mine.brief = crate::rich_model::RichDocument::from_html(&mine.content)
+                            .plain_brief(ds_core::html_plain::BRIEF_MAX_CHARS);
+                    }
+                }
+                mine.object_id = dup_id.clone();
+                mine.remote_object_id = None;
+                mine.ver.clear();
+                mine.recycle = false;
+                mine.archive = false;
+                mine.title = format!("{} (Conflict Copy)", mine.title);
+                mine.attachments = self.clone_note_attachments_for_copy(&mine.attachments, &dup_id);
+                if !mine.encrypt && self.sqlite_store.is_none() {
+                    self.blob_store
+                        .put_note_content(&dup_id, mine.content.as_bytes())
+                        .map_err(|e| e.to_string())?;
+                }
+                self.note_store
+                    .save_note(&mine, true)
+                    .map_err(|e| e.to_string())?;
+
+                let mut server = self
+                    .note_store
+                    .get_note(&info.note_id)
+                    .map_err(|e| e.to_string())?;
+                apply_server_fields(&mut server);
+                if self.sqlite_store.is_none() {
+                    self.blob_store
+                        .put_note_content(&server.object_id, server.content.as_bytes())
+                        .map_err(|e| e.to_string())?;
+                }
+                self.note_store
+                    .save_note_resolving_conflict(&server, false, &[])
+                    .map_err(|e| e.to_string())?;
+                if self.sqlite_store.is_none() {
+                    self.clear_pending_sync_for_note(&info.note_id);
+                }
+                self.sync_unlocked_state_after_server_pull(&server);
                 if is_active {
                     self.editor_dirty = false;
                 }
-                if let Ok(mut mine) = self.note_store.get_note(&info.note_id) {
-                    let dup_id = ObjectId::mint_local(LocalPrefix::Note);
-                    mine.object_id = dup_id.clone();
-                    mine.remote_object_id = None;
-                    mine.ver.clear();
-                    mine.title = format!("{} (Conflict Copy)", info.local_title);
-                    mine.content = info.local_content.clone();
-                    mine.attachments =
-                        self.clone_note_attachments_for_copy(&mine.attachments, &dup_id);
-                    let _ = self.note_store.save_note(&mine, true);
-                    if !mine.encrypt {
-                        let _ = self
-                            .blob_store
-                            .put_note_content(&dup_id, info.local_content.as_bytes());
-                    }
-                }
-                if let Ok(mut server) = self.note_store.get_note(&info.note_id) {
-                    server.title = info.server_title.clone();
-                    server.content = info.server_content.clone();
-                    server.ver = info.server_ver.clone();
-                    server.mtime = info.server_mtime;
-                    let _ = self
-                        .blob_store
-                        .put_note_content(&server.object_id, server.content.as_bytes());
-                    let _ = self.note_store.save_note(&server, false);
-                    self.sync_unlocked_state_after_server_pull(&server);
-                }
-                self.clear_pending_sync_for_note(&info.note_id);
             }
         }
-        self.active_modal = None;
-        self.refresh_all();
-        self.open_note(&info.note_id);
+        Ok(())
     }
 
-    fn sync_unlocked_state_after_server_pull(&mut self, note: &ds_types::models::Note) {
-        self.invalidate_note_image_cache(note);
-        if (note.encrypt || ds_core::crypto::is_salted_ciphertext(&note.content))
-            && self.unlocked_notes.contains_key(&note.object_id)
-        {
-            if let Some(pass) = self.unlocked_passphrases.get(&note.object_id)
-                && let Ok(pt) = ds_core::crypto::decrypt_note_html(&note.content, pass)
+    pub fn resolve_conflict(
+        &mut self,
+        info: &ConflictInfo,
+        resolution: ConflictResolution,
+    ) -> Result<(), String> {
+        let is_active = self
+            .active_note
+            .as_ref()
+            .is_some_and(|a| a.object_id == info.note_id);
+        let record = self
+            .note_store
+            .get_sync_conflict_for_note(&info.note_id)
+            .ok()
+            .flatten();
+        self.resolve_conflict_record(info, record, resolution)?;
+        self.refresh_all();
+        self.refresh_pending_sync_count();
+        self.active_modal = self
+            .next_sync_conflict()
+            .map(|r| crate::state_types::ActiveModal::Conflict(r.info));
+        // Avoid calling `open_note` while another dirty conflicted note is active, which would
+        // auto-save that note and wipe its `conflict_json`.
+        if is_active || !self.editor_dirty {
+            self.active_diverged_from_server = false;
+            self.open_note(&info.note_id);
+        }
+        Ok(())
+    }
+
+    /// Resolves all currently quarantined sync conflicts with the given strategy without
+    /// switching the active editor mid-loop (preventing auto-save from clearing `conflict_json`).
+    pub fn resolve_all_conflicts(&mut self, resolution: ConflictResolution) -> usize {
+        let conflicts = self.note_store.list_sync_conflicts().unwrap_or_default();
+        let active_id = self.active_note.as_ref().map(|n| n.object_id.clone());
+        let mut resolved = 0usize;
+        let mut active_resolved = false;
+        for rec in conflicts {
+            let note_id = rec.info.note_id.clone();
+            let info = rec.info.clone();
+            if self
+                .resolve_conflict_record(&info, Some(rec), resolution)
+                .is_ok()
             {
-                self.unlocked_notes.insert(note.object_id.clone(), pt);
-                self.unlocked_at
-                    .insert(note.object_id.clone(), chrono::Utc::now().timestamp());
-            } else {
-                self.purge_unlocked_note_state(&note.object_id);
+                resolved += 1;
+                if active_id.as_ref() == Some(&note_id) {
+                    active_resolved = true;
+                }
             }
+        }
+        self.refresh_all();
+        self.refresh_pending_sync_count();
+        self.active_modal = self
+            .next_sync_conflict()
+            .map(|r| crate::state_types::ActiveModal::Conflict(r.info));
+        if active_resolved
+            && let Some(id) = active_id
+        {
+            self.active_diverged_from_server = false;
+            self.open_note(&id);
+        }
+        resolved
+    }
+
+    pub(crate) fn sync_unlocked_state_after_server_pull(&mut self, note: &ds_types::models::Note) {
+        self.invalidate_note_image_cache(note);
+        if note.encrypt || ds_core::crypto::is_salted_ciphertext(&note.content) {
+            if self.unlocked_notes.contains_key(&note.object_id) {
+                if let Some(pass) = self.unlocked_passphrases.get(&note.object_id)
+                    && let Ok(pt) = ds_core::crypto::decrypt_note_html(&note.content, pass)
+                {
+                    self.unlocked_notes.insert(note.object_id.clone(), pt);
+                    self.unlocked_at
+                        .insert(note.object_id.clone(), chrono::Utc::now().timestamp());
+                } else {
+                    self.purge_unlocked_note_state(&note.object_id);
+                }
+            }
+        } else if self.unlocked_notes.contains_key(&note.object_id)
+            || self.unlocked_passphrases.contains_key(&note.object_id)
+        {
+            self.purge_unlocked_note_state(&note.object_id);
         }
     }
 
@@ -523,7 +741,7 @@ mod tests {
             server_mtime: 20,
             server_ver: "v2".to_owned(),
         };
-        s.resolve_conflict(&conflict, super::ConflictResolution::DuplicateBoth);
+        s.resolve_conflict(&conflict, super::ConflictResolution::DuplicateBoth).unwrap();
         let dup_id = s
             .note_summaries
             .iter()
@@ -572,7 +790,7 @@ mod tests {
             server_mtime: 20,
             server_ver: "v9".to_owned(),
         };
-        s.resolve_conflict(&c1, super::ConflictResolution::KeepServer);
+        s.resolve_conflict(&c1, super::ConflictResolution::KeepServer).unwrap();
         assert_eq!(s.note_store.get_note(&plain_id).unwrap().ver, "v9");
         assert_eq!(s.editor_doc.plain_text().trim(), "Server Body");
 
@@ -588,8 +806,200 @@ mod tests {
             server_mtime: 30,
             server_ver: "v10".to_owned(),
         };
-        s.resolve_conflict(&c2, super::ConflictResolution::KeepServer);
+        s.resolve_conflict(&c2, super::ConflictResolution::KeepServer).unwrap();
         assert_eq!(s.editor_doc.plain_text().trim(), "Server Encrypted");
+    }
+
+    #[test]
+    fn resolve_conflict_preserves_deleted_attachments_full_server_fields_and_drains_all() {
+        use ds_types::{NoteStore, ObjectId};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = super::AppState::open_local(tmp.path()).unwrap();
+        let nb1 = s.default_notebook_id();
+        s.create_notebook("Server Target", None);
+        let nb2 = s
+            .notebooks
+            .iter()
+            .find(|n| n.title == "Server Target")
+            .unwrap()
+            .object_id
+            .clone();
+        s.select_nav(super::SidebarNav::Notebook(nb1.clone()));
+        let n1_id = s.create_new_note(false);
+        let n2_id = s.create_new_note(false);
+        let n3_id = s.create_new_note(false);
+        if let Some(sqlite) = &s.sqlite_store {
+            for item in sqlite.list_pending_sync().unwrap() {
+                sqlite.complete_sync_item(item.id).unwrap();
+            }
+        }
+
+        let quarantine = |s: &super::AppState, note_id: &ObjectId, deleted_atts: Vec<String>, srv_parent: &ObjectId, srv_tags: Vec<String>| {
+            let mut local = s.note_store.get_note(note_id).unwrap();
+            local.ver = "1".to_owned();
+            s.note_store.save_note(&local, true).unwrap();
+            let (item, rev) = s.note_store.peek_sync_head_with_revision(i64::MAX).unwrap().unwrap();
+            assert_eq!(&item.source_id, note_id);
+            let mut srv = local.clone();
+            srv.title = format!("Server {}", note_id.as_str());
+            srv.content = "<p>server-body</p>".to_owned();
+            srv.ver = "9".to_owned();
+            srv.parent_id = srv_parent.clone();
+            srv.tags = srv_tags;
+            let rec = ds_types::SyncConflictRecord {
+                queue_id: item.id,
+                info: super::ConflictInfo {
+                    note_id: note_id.clone(),
+                    local_title: local.title,
+                    server_title: srv.title.clone(),
+                    local_content: local.content,
+                    server_content: srv.content.clone(),
+                    local_mtime: 10,
+                    server_mtime: 20,
+                    server_ver: "9".to_owned(),
+                },
+                server_note: Some(srv),
+                deleted_attachments: deleted_atts,
+            };
+            s.note_store.mark_sync_conflict(item.id, rev, &rec).unwrap();
+            rec.info
+        };
+
+        let c1 = quarantine(&s, &n1_id, vec!["rf_gone".to_owned()], &nb1, vec![]);
+        let c2 = quarantine(&s, &n2_id, vec![], &nb2, vec!["srv-tag".to_owned()]);
+        let _c3 = quarantine(&s, &n3_id, vec![], &nb1, vec![]);
+
+        s.resolve_conflict(&c1, super::ConflictResolution::KeepMine).unwrap();
+        let q_after_c1 = s.sqlite_store.as_ref().unwrap().list_pending_sync().unwrap();
+        let row_n1 = q_after_c1.iter().find(|i| i.source_id == n1_id).unwrap();
+        assert!(row_n1.payload_json.contains("\"ver\":\"9\""));
+        assert!(row_n1.payload_json.contains("rf_gone"));
+
+        s.resolve_conflict(&c2, super::ConflictResolution::KeepServer).unwrap();
+        let saved_n2 = s.note_store.get_note(&n2_id).unwrap();
+        assert_eq!(saved_n2.parent_id, nb2);
+        assert_eq!(saved_n2.tags, vec!["srv-tag".to_owned()]);
+        assert_eq!(saved_n2.ver, "9");
+
+        let resolved = s.resolve_all_conflicts(super::ConflictResolution::KeepServer);
+        assert_eq!(resolved, 1);
+        assert_eq!(s.note_store.sync_conflict_count().unwrap(), 0);
+        assert!(s.active_modal.is_none());
+    }
+
+    #[test]
+    fn resolve_conflict_keep_server_clears_ver_only_when_server_attachments_differ() {
+        use ds_types::{Attachment, NoteStore, ObjectId};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = super::AppState::open_local(tmp.path()).unwrap();
+        let nb1 = s.default_notebook_id();
+        s.select_nav(super::SidebarNav::Notebook(nb1));
+        let n_match_id = s.create_new_note(false);
+        let n_diff_id = s.create_new_note(false);
+        if let Some(sqlite) = &s.sqlite_store {
+            for item in sqlite.list_pending_sync().unwrap() {
+                sqlite.complete_sync_item(item.id).unwrap();
+            }
+        }
+
+        let make_att = |parent: &ObjectId, fid: &str| Attachment {
+            file_id: ObjectId::from(fid),
+            remote_file_id: Some(ObjectId::from(fid)),
+            parent_id: parent.clone(),
+            md5: String::new(),
+            path: String::new(),
+            filename: format!("{fid}.bin"),
+            size: 12,
+            width: 0,
+            height: 0,
+            mime_type: "application/octet-stream".to_owned(),
+            ctime: 1,
+            ref_id: None,
+            pdf_ref: None,
+            url: None,
+            progress: 100,
+            encrypt: false,
+            extra: None,
+        };
+
+        // Matching remote attachment preserves srv.ver.
+        let mut n_match = s.note_store.get_note(&n_match_id).unwrap();
+        n_match.ver = "1".to_owned();
+        n_match
+            .attachments
+            .insert("rf_same".to_owned(), make_att(&n_match_id, "rf_same"));
+        s.note_store.save_note(&n_match, true).unwrap();
+        let (q1, rev1) = s.note_store.peek_sync_head_with_revision(i64::MAX).unwrap().unwrap();
+        let mut srv1 = n_match.clone();
+        srv1.ver = "12".to_owned();
+        s.note_store
+            .mark_sync_conflict(
+                q1.id,
+                rev1,
+                &ds_types::SyncConflictRecord {
+                    queue_id: q1.id,
+                    info: super::ConflictInfo {
+                        note_id: n_match_id.clone(),
+                        local_title: n_match.title.clone(),
+                        server_title: srv1.title.clone(),
+                        local_content: n_match.content.clone(),
+                        server_content: srv1.content.clone(),
+                        local_mtime: 10,
+                        server_mtime: 20,
+                        server_ver: "12".to_owned(),
+                    },
+                    server_note: Some(srv1),
+                    deleted_attachments: vec![],
+                },
+            )
+            .unwrap();
+        let c1 = s
+            .note_store
+            .get_sync_conflict_for_note(&n_match_id)
+            .unwrap()
+            .unwrap()
+            .info;
+        s.resolve_conflict(&c1, super::ConflictResolution::KeepServer).unwrap();
+        assert_eq!(s.note_store.get_note(&n_match_id).unwrap().ver, "12");
+
+        // Missing server attachment clears ver so follow-up pull hydrates it.
+        let mut n_diff = s.note_store.get_note(&n_diff_id).unwrap();
+        n_diff.ver = "1".to_owned();
+        s.note_store.save_note(&n_diff, true).unwrap();
+        let (q2, rev2) = s.note_store.peek_sync_head_with_revision(i64::MAX).unwrap().unwrap();
+        let mut srv2 = n_diff.clone();
+        srv2.ver = "15".to_owned();
+        srv2.attachments
+            .insert("rf_new".to_owned(), make_att(&n_diff_id, "rf_new"));
+        s.note_store
+            .mark_sync_conflict(
+                q2.id,
+                rev2,
+                &ds_types::SyncConflictRecord {
+                    queue_id: q2.id,
+                    info: super::ConflictInfo {
+                        note_id: n_diff_id.clone(),
+                        local_title: n_diff.title.clone(),
+                        server_title: srv2.title.clone(),
+                        local_content: n_diff.content.clone(),
+                        server_content: srv2.content.clone(),
+                        local_mtime: 10,
+                        server_mtime: 20,
+                        server_ver: "15".to_owned(),
+                    },
+                    server_note: Some(srv2),
+                    deleted_attachments: vec![],
+                },
+            )
+            .unwrap();
+        let c2 = s
+            .note_store
+            .get_sync_conflict_for_note(&n_diff_id)
+            .unwrap()
+            .unwrap()
+            .info;
+        s.resolve_conflict(&c2, super::ConflictResolution::KeepServer).unwrap();
+        assert_eq!(s.note_store.get_note(&n_diff_id).unwrap().ver, "");
     }
 
     #[test]
@@ -725,5 +1135,110 @@ mod tests {
             s.note_store.load_settings().unwrap().notebook_order,
             s.notebook_order
         );
+    }
+
+    #[test]
+    fn resolve_conflict_preserves_dirty_active_note_and_duplicate_both_flushes_edits() {
+        use ds_types::NoteStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = super::AppState::open_local(tmp.path()).unwrap();
+        let nb = s.default_notebook_id();
+        s.select_nav(super::SidebarNav::Notebook(nb));
+        let active_id = s.create_new_note(false);
+        let other_id = s.create_new_note(false);
+        if let Some(sqlite) = &s.sqlite_store {
+            for item in sqlite.list_pending_sync().unwrap() {
+                sqlite.complete_sync_item(item.id).unwrap();
+            }
+        }
+
+        let quarantine = |s: &super::AppState, id: &super::ObjectId, srv_title: &str, srv_body: &str| {
+            let mut local = s.note_store.get_note(id).unwrap();
+            local.ver = "1".to_owned();
+            s.note_store.save_note(&local, true).unwrap();
+            let mut srv = local.clone();
+            srv.title = srv_title.to_owned();
+            srv.content = srv_body.to_owned();
+            srv.ver = "5".to_owned();
+            let mut rec = ds_types::SyncConflictRecord {
+                queue_id: 0,
+                info: super::ConflictInfo {
+                    note_id: id.clone(),
+                    local_title: local.title,
+                    server_title: srv.title.clone(),
+                    local_content: local.content,
+                    server_content: srv.content.clone(),
+                    local_mtime: 10,
+                    server_mtime: 20,
+                    server_ver: "5".to_owned(),
+                },
+                server_note: Some(srv),
+                deleted_attachments: vec![],
+            };
+            let (head, hrev) = s
+                .note_store
+                .peek_sync_head_with_revision(i64::MAX)
+                .unwrap()
+                .unwrap();
+            assert_eq!(head.source_id, *id);
+            rec.queue_id = head.id;
+            s.note_store.mark_sync_conflict(head.id, hrev, &rec).unwrap();
+            rec.info
+        };
+
+        let other_info = quarantine(&s, &other_id, "Other Server", "<p>other srv</p>");
+        let _active_info = quarantine(&s, &active_id, "Active Server", "<p>active srv</p>");
+
+        // Make `active_id` dirty in the editor before resolving `other_id`.
+        s.open_note(&active_id);
+        s.editor_title = "Dirty Local Title".to_owned();
+        s.editor_doc = crate::rich_model::RichDocument::from_html("<p>Dirty Local Body</p>");
+        s.editor_dirty = true;
+
+        s.resolve_conflict(&other_info, super::ConflictResolution::KeepServer)
+            .unwrap();
+        assert!(s.editor_dirty);
+        assert_eq!(s.editor_title, "Dirty Local Title");
+        assert!(s.editor_doc.to_html().contains("Dirty Local Body"));
+        assert!(s.note_store.get_sync_conflict_for_note(&active_id).unwrap().is_some());
+
+        // `resolve_all_conflicts` with `DuplicateBoth` flushes dirty active content and updates brief.
+        let resolved = s.resolve_all_conflicts(super::ConflictResolution::DuplicateBoth);
+        assert_eq!(resolved, 1);
+        assert_eq!(s.note_store.sync_conflict_count().unwrap(), 0);
+        assert!(!s.editor_dirty);
+
+        let orig = s.note_store.get_note(&active_id).unwrap();
+        assert_eq!(orig.title, "Active Server");
+        assert_eq!(orig.content, "<p>active srv</p>");
+        let notes = s
+            .note_store
+            .list_notes(None, false, s.sort_by, s.sort_dir)
+            .unwrap();
+        let dup_summary = notes
+            .iter()
+            .find(|n| n.title == "Dirty Local Title (Conflict Copy)")
+            .expect("expected conflict copy carrying dirty title");
+        let dup = s.note_store.get_note(&dup_summary.object_id).unwrap();
+        assert!(dup.content.contains("Dirty Local Body"));
+        assert!(dup.brief.contains("Dirty Local Body"));
+    }
+
+    #[test]
+    fn sync_unlocked_state_after_server_pull_purges_passphrase_when_decrypted_remotely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = super::AppState::open_local(tmp.path()).unwrap();
+        let enc_id = s.create_encrypted_note("pw123").unwrap();
+        assert!(s.unlocked_notes.contains_key(&enc_id));
+        assert!(s.unlocked_passphrases.contains_key(&enc_id));
+
+        let mut remote_plain = s.note_store.get_note(&enc_id).unwrap();
+        remote_plain.encrypt = false;
+        remote_plain.content = "<p>now plain</p>".to_owned();
+        s.note_store.save_note(&remote_plain, false).unwrap();
+
+        s.sync_unlocked_state_after_server_pull(&remote_plain);
+        assert!(!s.unlocked_notes.contains_key(&enc_id));
+        assert!(!s.unlocked_passphrases.contains_key(&enc_id));
     }
 }

@@ -141,7 +141,9 @@ impl DsNoteShell {
                             });
                         }
 
-                        if (shell.state.pending_sync_count > 0 && periodic_pull_ticks >= 6)
+                        if (!shell.ai_bg_running
+                            && shell.state.pending_sync_count > 0
+                            && periodic_pull_ticks >= 6)
                             || periodic_pull_ticks >= 60
                         {
                             periodic_pull_ticks = 0;
@@ -640,6 +642,8 @@ impl DsNoteShell {
                     }
                     if switching_account {
                         crate::views::note_popout::close_all_popouts(cx);
+                        shell.pdf_cache.clear_all();
+                        shell.pdf_viewer_ui.clear_sensitive_inputs(cx);
                         shell.state.image_cache.clear();
                         shell.state.image_dims_cache.clear();
                         shell.state.image_cache_order.clear();
@@ -677,6 +681,7 @@ impl DsNoteShell {
                     shell.state.active_modal = None;
                     shell.state.nav = SidebarNav::AllNotes;
                     shell.state.clear_active_note();
+                    shell.cancel_async_note_list_load();
                     shell.state.refresh_all();
                     if let Some(first) = shell.state.note_summaries.first().map(|s| s.object_id.clone()) {
                         shell.state.open_note(&first);

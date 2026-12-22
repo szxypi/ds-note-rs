@@ -2,8 +2,8 @@
 
 use crate::rich_markdown_parse::{
     is_fence_close, is_hr_line, is_table_sep, parse_checklist_line, parse_fence_open,
-    parse_heading_line, parse_inline_md, parse_notestation_img, parse_ordered_line,
-    parse_table_alignments, split_table_row,
+    parse_heading_line, parse_inline_md, parse_notestation_img, parse_notestation_pdf,
+    parse_ordered_line, parse_table_alignments, split_table_row,
 };
 use crate::rich_model::{BlockAlign, InlineRun, RichBlock, RichDocument};
 use std::fmt::Write as _;
@@ -77,6 +77,18 @@ pub fn rich_doc_to_markdown(doc: &RichDocument) -> String {
             RichBlock::HorizontalRule => out.push_str("---"),
             RichBlock::InlineImage { ref_id, alt, .. } => {
                 let _ = write!(out, "![{alt}](notestation-img://{ref_id})");
+            }
+            RichBlock::InlinePdf { pdf_ref, filename } => {
+                let safe_name = filename.replace(['\r', '\n'], " ");
+                let mut encoded_ref = String::with_capacity(pdf_ref.len());
+                for b in pdf_ref.bytes() {
+                    if b == b'%' || b == b')' || b <= b' ' || b == 0x7f {
+                        let _ = write!(encoded_ref, "%{b:02X}");
+                    } else {
+                        encoded_ref.push(b as char);
+                    }
+                }
+                let _ = write!(out, "![{safe_name}](notestation-pdf://{encoded_ref})");
             }
         }
     }
@@ -235,6 +247,12 @@ pub fn markdown_to_rich_doc(md: &str) -> RichDocument {
                 alt,
                 width_px: None,
             });
+            i += 1;
+            continue;
+        }
+        if let Some((filename, pdf_ref)) = parse_notestation_pdf(trimmed) {
+            flush_para(&mut para_buf, &mut doc);
+            doc.push_block(RichBlock::InlinePdf { pdf_ref, filename });
             i += 1;
             continue;
         }
@@ -445,5 +463,56 @@ fn main() {
         assert!(out.contains("A\\|B"));
         assert!(out.contains("line1<br>line2"));
         assert_eq!(markdown_to_rich_doc(&out).blocks, doc.blocks);
+    }
+
+    #[test]
+    fn inline_pdf_markdown_round_trip() {
+        let md = "# Spec\n\n![设计文档.pdf](notestation-pdf://pdf_ref_42)";
+        let doc = markdown_to_rich_doc(md);
+        assert_eq!(doc.blocks.len(), 2);
+        assert!(matches!(
+            doc.blocks[1].as_ref(),
+            RichBlock::InlinePdf { pdf_ref, filename }
+                if pdf_ref == "pdf_ref_42" && filename == "设计文档.pdf"
+        ));
+        let serialized = rich_doc_to_markdown(&doc);
+        assert!(serialized.contains("![设计文档.pdf](notestation-pdf://pdf_ref_42)"));
+        assert_eq!(markdown_to_rich_doc(&serialized).blocks, doc.blocks);
+
+        // Filename with `](` and CR/LF round-trips cleanly using rfind and newline stripping.
+        let mut tricky = crate::rich_model::RichDocument::default();
+        tricky.push_block(RichBlock::InlinePdf {
+            pdf_ref: "pdf_ok".to_owned(),
+            filename: "a](b\r\nc.pdf".to_owned(),
+        });
+        let tricky_md = rich_doc_to_markdown(&tricky);
+        assert!(!tricky_md.contains('\r') && !tricky_md.contains('\n'));
+        let reparsed = markdown_to_rich_doc(&tricky_md);
+        assert!(matches!(
+            reparsed.blocks.as_slice(),
+            [b] if matches!(
+                b.as_ref(),
+                RichBlock::InlinePdf { pdf_ref, filename }
+                    if pdf_ref == "pdf_ok" && filename == "a](b  c.pdf"
+            )
+        ));
+
+        // Reject trailing `)`, whitespace, and control chars inside pdf_ref.
+        assert!(crate::rich_markdown_parse::parse_notestation_pdf(
+            "![f.pdf](notestation-pdf://abc)def)"
+        )
+        .is_none());
+        assert!(crate::rich_markdown_parse::parse_notestation_pdf(
+            "![f.pdf](notestation-pdf://abc def)"
+        )
+        .is_none());
+        assert!(crate::rich_markdown_parse::parse_notestation_pdf(
+            "![f.pdf](notestation-pdf://abc\x07def)"
+        )
+        .is_none());
+        assert!(crate::rich_markdown_parse::parse_notestation_pdf(
+            "![f.pdf](notestation-pdf://   )"
+        )
+        .is_none());
     }
 }

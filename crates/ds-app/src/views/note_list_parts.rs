@@ -6,6 +6,7 @@ use crate::note_list_cache::{CachedNoteListItem, SNIPPET_ROW_HEIGHT, TITLE_ROW_H
 use crate::state::{AppState, NoteListMode};
 use crate::theme::DsTheme;
 use crate::views::note_list::NoteListUiState;
+use crate::views::note_list_virtual::{CachedNoteText, NoteTextLayoutCache};
 use crate::views::sidebar_parts::{DraggedNoteIds, render_drag_preview};
 use crate::views::widgets::{hint, svg_icon, tabular_numerals, toggle_switch, ui_button};
 use ds_types::id::ObjectId;
@@ -322,6 +323,10 @@ fn selection_checkbox(checked: bool, theme: &DsTheme) -> Div {
         .when(checked, |el| el.child(svg_icon("icons/check.svg", 11.0, theme.primary_fg)))
 }
 
+const SLOT_TITLE: u64 = 0;
+const SLOT_PREVIEW: u64 = 1;
+const SLOT_TAG: u64 = 2;
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_note_card(
     card_idx: usize,
@@ -329,6 +334,10 @@ pub fn render_note_card(
     selected: bool,
     selection_mode: bool,
     selected_ids: &Arc<Vec<ObjectId>>,
+    list_revision: u64,
+    list_width: f32,
+    cols: usize,
+    text_cache: &NoteTextLayoutCache,
     locale: UiLocale,
     theme: &DsTheme,
     _cx: &mut App,
@@ -336,13 +345,16 @@ pub fn render_note_card(
     on_context: impl Fn(ObjectId, &MouseDownEvent, &mut App) + 'static,
 ) -> AnyElement {
     let note_id = item.object_id.clone();
+    let cols_f = cols.max(1) as f32;
+    let card_inner_w =
+        (((list_width - 16.0 - (cols.saturating_sub(1) as f32) * 8.0) / cols_f) - 26.0).max(16.0);
 
     attach_note_interactions(
         style_card_surface(
             div()
                 .id(("note-card", card_idx))
                 .flex_1()
-                .min_w(px(144.0))
+                .min_w_0()
                 .h_full()
                 .overflow_hidden()
                 .p_3(),
@@ -392,8 +404,23 @@ pub fn render_note_card(
                     .when(item.encrypt, |el| el.child(svg_icon("icons/lock.svg", 13.0, theme.warning))),
             ),
     )
-    .child(note_title_el(item, selected, theme))
-    .child(note_preview_el(item, locale, theme))
+    .child(note_title_el(
+        card_idx,
+        item,
+        selected,
+        list_revision,
+        card_inner_w,
+        text_cache,
+        theme,
+    ))
+    .child(note_preview_el(
+        card_idx,
+        item,
+        list_revision,
+        text_cache,
+        locale,
+        theme,
+    ))
     .into_any_element()
 }
 
@@ -404,6 +431,9 @@ pub fn render_note_snippet(
     selected: bool,
     selection_mode: bool,
     selected_ids: &Arc<Vec<ObjectId>>,
+    list_revision: u64,
+    list_width: f32,
+    text_cache: &NoteTextLayoutCache,
     locale: UiLocale,
     theme: &DsTheme,
     _cx: &mut App,
@@ -411,6 +441,11 @@ pub fn render_note_snippet(
     on_context: impl Fn(ObjectId, &MouseDownEvent, &mut App) + 'static,
 ) -> AnyElement {
     let note_id = item.object_id.clone();
+    let title_avail_w = (list_width
+        - 43.0
+        - if selection_mode { 24.0 } else { 0.0 }
+        - if item.encrypt { 22.0 } else { 0.0 })
+    .max(16.0);
 
     let mut meta = div()
         .h(px(16.0))
@@ -428,55 +463,55 @@ pub fn render_note_snippet(
                 .child(item.sort_date.clone()),
         );
     if let Some(tag) = item.first_tag.clone() {
+        let tag_slot = ((row_idx as u64) << 2) | SLOT_TAG;
         meta = meta.child(
-            div().min_w_0().flex().gap_1().items_center()
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .gap_1()
+                .items_center()
                 .child(svg_icon("icons/tag.svg", 12.0, theme.muted))
-                .child(div().min_w_0().truncate().child(tag)),
+                .child(
+                    div().flex_1().min_w_0().child(CachedNoteText::new(
+                        text_cache.clone(),
+                        list_revision,
+                        tag_slot,
+                        tag,
+                        12.0,
+                        16.0,
+                        FontWeight::NORMAL,
+                        theme.muted,
+                        1,
+                    )),
+                ),
         );
+    } else {
+        meta = meta.child(div().flex_1());
     }
     let selected_border = {
         let mut b = theme.primary_border;
         b.a = b.a.min(0.65);
         b
     };
-    let card = div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .justify_center()
-        .px_3()
-        .gap_1()
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(if selected { selected_border } else { gpui::transparent_black() })
-        .when(selected, |el| el.bg(theme.selected_bg))
-        .when(!selected, |el| el.hover(|s| s.bg(theme.card_hover_bg)))
-        .child(
-            div()
-                .flex()
-                .h(px(22.0))
-                .flex_none()
-                .items_center()
-                .gap_2()
-                .when(selection_mode, |el| el.child(selection_checkbox(selected, theme)))
-                .child(note_title_el(item, selected, theme).flex_1().min_w_0())
-                .when(item.encrypt, |el| el.child(svg_icon("icons/lock.svg", 14.0, theme.warning))),
-        )
-        .child(note_preview_el(item, locale, theme))
-        .child(
-            meta.child(div().flex_1())
-                .when_some(item.attachment_count_label.clone(), |el, count| {
-                    el.child(attachment_chip(count, theme))
-                }),
-        );
-
-    attach_note_interactions(
+    let card = attach_note_interactions(
         div()
             .id(("note-snippet", row_idx))
-            .w_full()
-            .h(px(SNIPPET_ROW_HEIGHT))
+            .size_full()
             .flex()
-            .flex_col(),
+            .flex_col()
+            .justify_center()
+            .px_3()
+            .gap_1()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(if selected {
+                selected_border
+            } else {
+                gpui::transparent_black()
+            })
+            .when(selected, |el| el.bg(theme.selected_bg))
+            .when(!selected, |el| el.hover(|s| s.bg(theme.card_hover_bg))),
         note_id,
         selected,
         selection_mode,
@@ -486,15 +521,53 @@ pub fn render_note_snippet(
         on_select,
         on_context,
     )
-    .child(div().flex_1().min_h_0().px_2().py_1().child(card))
     .child(
         div()
+            .flex()
+            .h(px(22.0))
             .flex_none()
-            .h(px(1.0))
-            .mx(px(20.0))
-            .when(!selected, |el| el.bg(theme.divider)),
+            .items_center()
+            .gap_2()
+            .when(selection_mode, |el| el.child(selection_checkbox(selected, theme)))
+            .child(div().flex_1().min_w_0().child(note_title_el(
+                row_idx,
+                item,
+                selected,
+                list_revision,
+                title_avail_w,
+                text_cache,
+                theme,
+            )))
+            .when(item.encrypt, |el| el.child(svg_icon("icons/lock.svg", 14.0, theme.warning))),
     )
-    .into_any_element()
+    .child(note_preview_el(
+        row_idx,
+        item,
+        list_revision,
+        text_cache,
+        locale,
+        theme,
+    ))
+    .child(
+        meta.when_some(item.attachment_count_label.clone(), |el, count| {
+            el.child(attachment_chip(count, theme))
+        }),
+    );
+
+    div()
+        .w_full()
+        .h(px(SNIPPET_ROW_HEIGHT))
+        .flex()
+        .flex_col()
+        .child(div().flex_1().min_h_0().px_2().py_1().child(card))
+        .child(
+            div()
+                .flex_none()
+                .h(px(1.0))
+                .mx(px(20.0))
+                .when(!selected, |el| el.bg(theme.divider)),
+        )
+        .into_any_element()
 }
 
 /// Renders a compact single-line Title-only row (`TITLE_ROW_HEIGHT`) for narrow list widths.
@@ -505,6 +578,9 @@ pub fn render_note_title_row(
     selected: bool,
     selection_mode: bool,
     selected_ids: &Arc<Vec<ObjectId>>,
+    list_revision: u64,
+    list_width: f32,
+    text_cache: &NoteTextLayoutCache,
     locale: UiLocale,
     theme: &DsTheme,
     _cx: &mut App,
@@ -515,52 +591,58 @@ pub fn render_note_title_row(
     let mut selected_border = theme.primary_border;
     selected_border.a = selected_border.a.min(0.65);
     let title = item.title.clone();
+    let title_avail_w =
+        (list_width - 35.0 - if selection_mode { 24.0 } else { 0.0 }).max(16.0);
+    let title_slot = ((row_idx as u64) << 2) | SLOT_TITLE;
+    let weight = if selected {
+        FontWeight::SEMIBOLD
+    } else {
+        FontWeight::MEDIUM
+    };
+    let color = if selected { theme.primary } else { theme.text };
+    let needs_tooltip =
+        title_needs_tooltip(item, list_revision, title_slot, title_avail_w, 13.5, weight, text_cache);
+    let title_text = CachedNoteText::new(
+        text_cache.clone(),
+        list_revision,
+        title_slot,
+        title.clone(),
+        13.5,
+        20.0,
+        weight,
+        color,
+        1,
+    );
+    let title_node = if needs_tooltip {
+        div()
+            .id(("note-title-row-label", row_idx))
+            .flex_1()
+            .min_w_0()
+            .tooltip(hint(title))
+            .tooltip_show_delay(std::time::Duration::from_millis(750))
+            .child(title_text)
+            .into_any_element()
+    } else {
+        div().flex_1().min_w_0().child(title_text).into_any_element()
+    };
 
-    let row_card = div()
-        .size_full()
-        .flex()
-        .items_center()
-        .gap_2()
-        .px_2p5()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(if selected {
-            selected_border
-        } else {
-            gpui::transparent_black()
-        })
-        .when(selected, |el| el.bg(theme.selected_bg))
-        .when(!selected, |el| el.hover(|s| s.bg(theme.card_hover_bg)))
-        .when(selection_mode, |el| el.child(selection_checkbox(selected, theme)))
-        .child(
-            div()
-                .id("note-title-row-label")
-                .when(item.has_long_title, |el| {
-                    let full = title.clone();
-                    el.tooltip(hint(full))
-                        .tooltip_show_delay(std::time::Duration::from_millis(750))
-                })
-                .flex_1()
-                .min_w_0()
-                .text_size(px(13.5))
-                .line_height(px(20.0))
-                .font_weight(if selected {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if selected { theme.primary } else { theme.text })
-                .truncate()
-                .child(title),
-        );
-
-    attach_note_interactions(
+    let row_card = attach_note_interactions(
         div()
             .id(("note-title-row", row_idx))
-            .w_full()
-            .h(px(TITLE_ROW_HEIGHT))
+            .size_full()
             .flex()
-            .flex_col(),
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if selected {
+                selected_border
+            } else {
+                gpui::transparent_black()
+            })
+            .when(selected, |el| el.bg(theme.selected_bg))
+            .when(!selected, |el| el.hover(|s| s.bg(theme.card_hover_bg))),
         note_id,
         selected,
         selection_mode,
@@ -570,15 +652,23 @@ pub fn render_note_title_row(
         on_select,
         on_context,
     )
-    .child(div().flex_1().min_h_0().px_1p5().py_0p5().child(row_card))
-    .child(
-        div()
-            .flex_none()
-            .h(px(1.0))
-            .mx(px(12.0))
-            .when(!selected, |el| el.bg(theme.divider)),
-    )
-    .into_any_element()
+    .when(selection_mode, |el| el.child(selection_checkbox(selected, theme)))
+    .child(title_node);
+
+    div()
+        .w_full()
+        .h(px(TITLE_ROW_HEIGHT))
+        .flex()
+        .flex_col()
+        .child(div().flex_1().min_h_0().px_1p5().py_0p5().child(row_card))
+        .child(
+            div()
+                .flex_none()
+                .h(px(1.0))
+                .mx(px(12.0))
+                .when(!selected, |el| el.bg(theme.divider)),
+        )
+        .into_any_element()
 }
 
 fn adv_toggle_row(id: &'static str, label: &'static str, checked: bool, theme: &DsTheme) -> gpui::Stateful<Div> {
@@ -608,24 +698,80 @@ fn style_card_surface<E: Styled + InteractiveElement>(el: E, selected: bool, the
     }
 }
 
-fn note_title_el(item: &CachedNoteListItem, selected: bool, theme: &DsTheme) -> gpui::Stateful<Div> {
-    let title = item.title.clone();
-    div()
-        .id("note-row-title")
-        .when(item.has_long_title, |el| {
-            let full = title.clone();
-            el.tooltip(hint(full))
-                .tooltip_show_delay(std::time::Duration::from_millis(750))
-        })
-        .text_size(px(15.0))
-        .line_height(px(22.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(if selected { theme.primary } else { theme.text })
-        .truncate()
-        .child(title)
+fn title_needs_tooltip(
+    item: &CachedNoteListItem,
+    list_revision: u64,
+    slot_key: u64,
+    avail_w: f32,
+    font_size: f32,
+    weight: FontWeight,
+    text_cache: &NoteTextLayoutCache,
+) -> bool {
+    let width_px = avail_w.round().clamp(1.0, f32::from(u16::MAX)) as u16;
+    if let Some(trunc) =
+        text_cache.is_truncated(list_revision, slot_key, width_px, font_size, weight)
+    {
+        return trunc;
+    }
+    let approx_max_units = ((avail_w / (font_size * 0.52)).floor() as usize).max(8);
+    usize::from(item.title_display_units) > approx_max_units
 }
 
-fn note_preview_el(item: &CachedNoteListItem, locale: UiLocale, theme: &DsTheme) -> Div {
+#[allow(clippy::too_many_arguments)]
+fn note_title_el(
+    idx: usize,
+    item: &CachedNoteListItem,
+    selected: bool,
+    list_revision: u64,
+    avail_w: f32,
+    text_cache: &NoteTextLayoutCache,
+    theme: &DsTheme,
+) -> AnyElement {
+    let title = item.title.clone();
+    let slot_key = ((idx as u64) << 2) | SLOT_TITLE;
+    let color = if selected { theme.primary } else { theme.text };
+    let needs_tooltip = title_needs_tooltip(
+        item,
+        list_revision,
+        slot_key,
+        avail_w,
+        15.0,
+        FontWeight::SEMIBOLD,
+        text_cache,
+    );
+    let text_el = CachedNoteText::new(
+        text_cache.clone(),
+        list_revision,
+        slot_key,
+        title.clone(),
+        15.0,
+        22.0,
+        FontWeight::SEMIBOLD,
+        color,
+        1,
+    );
+    if needs_tooltip {
+        div()
+            .id(("note-row-title", idx))
+            .w_full()
+            .min_w_0()
+            .tooltip(hint(title))
+            .tooltip_show_delay(std::time::Duration::from_millis(750))
+            .child(text_el)
+            .into_any_element()
+    } else {
+        text_el.into_any_element()
+    }
+}
+
+fn note_preview_el(
+    idx: usize,
+    item: &CachedNoteListItem,
+    list_revision: u64,
+    text_cache: &NoteTextLayoutCache,
+    locale: UiLocale,
+    theme: &DsTheme,
+) -> AnyElement {
     const LINE_HEIGHT: f32 = 20.0;
     if item.encrypt {
         return div()
@@ -644,19 +790,22 @@ fn note_preview_el(item: &CachedNoteListItem, locale: UiLocale, theme: &DsTheme)
                     .min_w_0()
                     .truncate()
                     .child(locale.pick("Encrypted note — click to unlock", "已加密笔记，点击输入密码解锁")),
-            );
+            )
+            .into_any_element();
     }
-    div()
-        .min_w_0()
-        .w_full()
-        .flex_none()
-        .h(px(2.0 * LINE_HEIGHT))
-        .text_size(px(13.0))
-        .line_height(px(LINE_HEIGHT))
-        .text_color(theme.text_secondary)
-        .line_clamp(2)
-        .text_ellipsis()
-        .child(item.preview.clone())
+    let slot_key = ((idx as u64) << 2) | SLOT_PREVIEW;
+    CachedNoteText::new(
+        text_cache.clone(),
+        list_revision,
+        slot_key,
+        item.preview.clone(),
+        13.0,
+        LINE_HEIGHT,
+        FontWeight::NORMAL,
+        theme.text_secondary,
+        2,
+    )
+    .into_any_element()
 }
 
 fn attachment_chip(count_label: SharedString, theme: &DsTheme) -> Div {

@@ -295,7 +295,9 @@ pub(crate) fn replace_all_matches(
                     }
                 }
             }
-            RichBlock::HorizontalRule | RichBlock::InlineImage { .. } => {}
+            RichBlock::HorizontalRule
+            | RichBlock::InlineImage { .. }
+            | RichBlock::InlinePdf { .. } => {}
         }
     }
     count
@@ -366,6 +368,23 @@ fn collect_block_occurrences(
                 scratch.clear();
                 use std::fmt::Write as _;
                 let _ = write!(scratch, "[Image {ref_id}]");
+                count_str_matches(scratch, query_lower, is_ascii)
+            };
+            for _ in 0..count {
+                out.push(BlockMatch {
+                    block_idx,
+                    table_cell: None,
+                    byte_range: 0..0,
+                });
+            }
+        }
+        RichBlock::InlinePdf { filename, pdf_ref } => {
+            let count = if !filename.is_empty() {
+                count_str_matches(filename, query_lower, is_ascii)
+            } else {
+                scratch.clear();
+                use std::fmt::Write as _;
+                let _ = write!(scratch, "[PDF {pdf_ref}]");
                 count_str_matches(scratch, query_lower, is_ascii)
             };
             for _ in 0..count {

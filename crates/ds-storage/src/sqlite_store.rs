@@ -9,8 +9,8 @@ use crate::fts5;
 use crate::migrations::{db_err, run_migrations};
 use crate::search_index::NoteSearchIndex;
 use crate::sqlite_batch::{BatchBlobEffects, apply_blob_cleanup, sync_note_content_blob};
-use crate::sqlite_entity_ops::save_note_in_tx;
-use crate::sqlite_mappers::{fetch_tags_map_for_notes, row_to_note_summary_with_tags};
+use crate::sqlite_entity_ops::{SaveNoteTxOptions, SavedNoteMeta, save_note_in_tx};
+use crate::sqlite_mappers::{hydrate_note_summaries, row_to_note_summary_base};
 use crate::sqlite_note_ops::{
     UpsertNoteOutcome, get_local_version_in_conn, list_local_versions_in_conn,
 };
@@ -24,13 +24,44 @@ use ds_types::{
     SearchQuery, Shortcut, SmartNotebook, SortDirection, StorageError, SyncQueueItem,
 };
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Scoped SQL filter for listing [`NoteSummary`] rows without full-table memory filtering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteListScope {
+    /// Active non-archived notes excluding notes inside archived notebooks.
+    AllActive,
+    /// All active notes (`recycle = 0`, matching `list_notes(None, false, ...)`).
+    AllNonRecycled,
+    /// Notes in the Recycle Bin (`recycle = 1`).
+    RecycleBin,
+    /// Active notes inside a single notebook (`parent_id = id AND recycle = 0`).
+    Notebook(ObjectId),
+    /// Active notes pinned as `"note"` shortcuts (Favorites).
+    Favorites,
+    /// Active notes inside notebooks belonging to `stack`.
+    Stack(String),
+    /// Active notes inside notebooks owned by `owner_name`.
+    JoinedOwner(String),
+    /// Active notes with tag `tag` (or nested `tag/*` when `include_subtags` is true).
+    Tag {
+        /// Exact tag title to match.
+        tag: String,
+        /// Include nested `tag/*` descendant tags.
+        include_subtags: bool,
+    },
+    /// Active notes individually shared/joined OR inside notebooks not owned by `owner_name`.
+    SharedNotes {
+        /// Current user's display name excluded from joined notebook matches.
+        owner_name: String,
+    },
+}
 
 /// SQLite-backed implementation of [`NoteStore`] with WAL journaling and FTS5 search.
 pub struct SqliteNoteStore {
@@ -442,7 +473,7 @@ impl SqliteNoteStore {
         <Self as NoteStore>::delete_notebook(self, notebook_id, enqueue_sync)
     }
 
-    /// Saves a note with orthogonal local-snapshot and remote-sync controls.
+    /// Saves a note with orthogonal local-snapshot, baseline, and conflict-resolution controls.
     ///
     /// # Errors
     /// Returns [`StorageError`] if persistence or optional queue insertion fails.
@@ -451,16 +482,32 @@ impl SqliteNoteStore {
         note: &Note,
         record_snapshot: bool,
         sync_ver: Option<Option<&str>>,
-    ) -> Result<Option<i64>, StorageError> {
+        force_ver: bool,
+        update_sync_base: bool,
+        extra_deleted_attachments: &[String],
+    ) -> Result<SavedNoteMeta, StorageError> {
         let mut conn = self.lock_conn()?;
         let capture = self.has_live_search_index();
-        let tx = conn.transaction().map_err(db_err)?;
-        let (outcome, queue_id) =
-            save_note_in_tx(&tx, note, record_snapshot, sync_ver, capture)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let (outcome, queue_id, effective) = save_note_in_tx(
+            &tx,
+            note,
+            SaveNoteTxOptions {
+                record_snapshot,
+                sync_ver,
+                force_ver,
+                update_sync_base,
+                update_sync_base_ver: false,
+                extra_deleted_attachments,
+                capture_index_fields: capture,
+            },
+        )?;
         tx.commit().map_err(db_err)?;
-        self.apply_note_upsert_to_index(&conn, note, &outcome);
+        self.apply_note_upsert_to_index(&conn, &effective, &outcome);
         drop(conn);
-        sync_note_content_blob(self.blobs.as_ref(), note)?;
+        sync_note_content_blob(self.blobs.as_ref(), &effective)?;
         apply_blob_cleanup(
             self.blobs.as_ref(),
             &BatchBlobEffects {
@@ -469,7 +516,13 @@ impl SqliteNoteStore {
                 skipped_note_ids: Default::default(),
             },
         )?;
-        Ok(queue_id)
+        Ok(SavedNoteMeta {
+            queue_id: queue_id.unwrap_or(0),
+            object_id: effective.object_id,
+            parent_id: effective.parent_id,
+            remote_object_id: effective.remote_object_id,
+            ver: effective.ver,
+        })
     }
 
     /// Saves a note update locally (without enqueueing sync) after recording a local version snapshot.
@@ -477,7 +530,8 @@ impl SqliteNoteStore {
     /// # Errors
     /// Returns [`StorageError`] if persistence fails.
     pub fn save_note_with_local_snapshot(&self, note: &Note) -> Result<(), StorageError> {
-        self.save_note_inner(note, true, None).map(|_| ())
+        self.save_note_inner(note, true, None, false, false, &[])
+            .map(|_| ())
     }
 
     /// Saves a note revision with explicit conflict-check metadata and returns the sync queue ID.
@@ -489,8 +543,207 @@ impl SqliteNoteStore {
         note: &Note,
         expected_remote_ver: Option<&str>,
     ) -> Result<i64, StorageError> {
-        self.save_note_inner(note, true, Some(expected_remote_ver))
-            .map(|id| id.unwrap_or(0))
+        self.save_note_revision_meta(note, expected_remote_ver)
+            .map(|meta| meta.queue_id)
+    }
+
+    /// Saves a note revision and returns authoritative post-remap identifiers and `ver`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if persistence or queue insertion fails.
+    pub fn save_note_revision_meta(
+        &self,
+        note: &Note,
+        expected_remote_ver: Option<&str>,
+    ) -> Result<SavedNoteMeta, StorageError> {
+        self.save_note_inner(note, true, Some(expected_remote_ver), false, false, &[])
+    }
+
+    /// Saves a note revision while forcing `note.ver` as the optimistic concurrency token
+    /// without advancing `note_sync_base` (used when an active dirty edit diverged from a pull).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if persistence or queue insertion fails.
+    pub fn save_note_revision_forcing_ver(&self, note: &Note) -> Result<SavedNoteMeta, StorageError> {
+        let expected = (!note.ver.is_empty()).then_some(note.ver.as_str());
+        self.save_note_inner(note, true, Some(expected), true, false, &[])
+    }
+
+    /// Lists notes matching a scoped SQL filter with batch tag and attachment-count hydration.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Database`] if querying SQLite fails.
+    pub fn list_notes_in_scope(
+        &self,
+        scope: &NoteListScope,
+        sort_by: NoteSortBy,
+        direction: SortDirection,
+    ) -> Result<Vec<NoteSummary>, StorageError> {
+        const SUMMARY_COLS: &str = "n.object_id, n.parent_id, n.title, n.brief, n.thumb_path, n.mtime, n.ctime, n.recycle, n.encrypt, n.archive";
+        let conn = self.lock_conn()?;
+        let order = order_clause(sort_by, direction);
+        let mut out = Vec::new();
+        let (bulk_parent, bulk_recycle) = match scope {
+            NoteListScope::AllActive => {
+                let sql = format!(
+                    "SELECT {SUMMARY_COLS}
+                     FROM note n
+                     LEFT JOIN notebook nb ON nb.object_id = n.parent_id
+                     WHERE n.recycle = 0 AND n.archive = 0 AND COALESCE(nb.archive, 0) = 0 {order}"
+                );
+                let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
+                let mut rows = stmt.query([]).map_err(db_err)?;
+                while let Some(row) = rows.next().map_err(db_err)? {
+                    out.push(row_to_note_summary_base(row)?);
+                }
+                (None, Some(false))
+            }
+            NoteListScope::AllNonRecycled => {
+                let sql = format!(
+                    "SELECT {SUMMARY_COLS} FROM note n WHERE n.recycle = 0 {order}"
+                );
+                let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
+                let mut rows = stmt.query([]).map_err(db_err)?;
+                while let Some(row) = rows.next().map_err(db_err)? {
+                    out.push(row_to_note_summary_base(row)?);
+                }
+                (None, Some(false))
+            }
+            NoteListScope::RecycleBin => {
+                let sql = format!(
+                    "SELECT {SUMMARY_COLS} FROM note n WHERE n.recycle = 1 {order}"
+                );
+                let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
+                let mut rows = stmt.query([]).map_err(db_err)?;
+                while let Some(row) = rows.next().map_err(db_err)? {
+                    out.push(row_to_note_summary_base(row)?);
+                }
+                (None, Some(true))
+            }
+            NoteListScope::Notebook(nb_id) => {
+                let sql = format!(
+                    "SELECT {SUMMARY_COLS}
+                     FROM note n
+                     WHERE n.parent_id = ?1 AND n.recycle = 0 {order}"
+                );
+                let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
+                let mut rows = stmt.query(params![nb_id.as_str()]).map_err(db_err)?;
+                while let Some(row) = rows.next().map_err(db_err)? {
+                    out.push(row_to_note_summary_base(row)?);
+                }
+                (Some(nb_id.as_str()), Some(false))
+            }
+            NoteListScope::Favorites => {
+                let sql = format!(
+                    "SELECT {SUMMARY_COLS}
+                     FROM shortcut s
+                     CROSS JOIN note n ON n.object_id = s.ref_object_id
+                     WHERE s.category = 'note' AND n.recycle = 0 {order}"
+                );
+                let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
+                let mut rows = stmt.query([]).map_err(db_err)?;
+                while let Some(row) = rows.next().map_err(db_err)? {
+                    out.push(row_to_note_summary_base(row)?);
+                }
+                (None, None)
+            }
+            NoteListScope::Stack(stack) => {
+                let sql = format!(
+                    "SELECT {SUMMARY_COLS}
+                     FROM notebook nb
+                     CROSS JOIN note n ON n.parent_id = nb.object_id
+                     WHERE nb.stack = ?1 AND n.recycle = 0 {order}"
+                );
+                let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
+                let mut rows = stmt.query(params![stack.as_str()]).map_err(db_err)?;
+                while let Some(row) = rows.next().map_err(db_err)? {
+                    out.push(row_to_note_summary_base(row)?);
+                }
+                (None, None)
+            }
+            NoteListScope::JoinedOwner(owner) => {
+                let sql = format!(
+                    "SELECT {SUMMARY_COLS}
+                     FROM notebook nb
+                     CROSS JOIN note n ON n.parent_id = nb.object_id
+                     WHERE nb.owner_name = ?1 AND n.recycle = 0 {order}"
+                );
+                let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
+                let mut rows = stmt.query(params![owner.as_str()]).map_err(db_err)?;
+                while let Some(row) = rows.next().map_err(db_err)? {
+                    out.push(row_to_note_summary_base(row)?);
+                }
+                (None, None)
+            }
+            NoteListScope::Tag {
+                tag,
+                include_subtags,
+            } => {
+                if *include_subtags {
+                    // '/' is 0x2F and '0' is 0x30 in UTF-8/ASCII, so [tag/, tag0) matches
+                    // exact `tag/*` descendants without LIKE wildcard escaping bugs.
+                    let lower = format!("{tag}/");
+                    let upper = format!("{tag}0");
+                    let sql = format!(
+                        "WITH tagged(oid) AS (
+                             SELECT DISTINCT m.note_object_id
+                             FROM tag t
+                             INNER JOIN mapper_tag_note m ON m.tag_id = t.tag_id
+                             WHERE t.title = ?1 OR (t.title >= ?2 AND t.title < ?3)
+                         )
+                         SELECT {SUMMARY_COLS}
+                         FROM tagged
+                         CROSS JOIN note n ON n.object_id = tagged.oid
+                         WHERE n.recycle = 0 {order}"
+                    );
+                    let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
+                    let mut rows = stmt
+                        .query(params![tag.as_str(), lower.as_str(), upper.as_str()])
+                        .map_err(db_err)?;
+                    while let Some(row) = rows.next().map_err(db_err)? {
+                        out.push(row_to_note_summary_base(row)?);
+                    }
+                } else {
+                    let sql = format!(
+                        "WITH tagged(oid) AS (
+                             SELECT DISTINCT m.note_object_id
+                             FROM tag t
+                             INNER JOIN mapper_tag_note m ON m.tag_id = t.tag_id
+                             WHERE t.title = ?1
+                         )
+                         SELECT {SUMMARY_COLS}
+                         FROM tagged
+                         CROSS JOIN note n ON n.object_id = tagged.oid
+                         WHERE n.recycle = 0 {order}"
+                    );
+                    let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
+                    let mut rows = stmt.query(params![tag.as_str()]).map_err(db_err)?;
+                    while let Some(row) = rows.next().map_err(db_err)? {
+                        out.push(row_to_note_summary_base(row)?);
+                    }
+                }
+                (None, None)
+            }
+            NoteListScope::SharedNotes { owner_name } => {
+                let sql = format!(
+                    "SELECT {SUMMARY_COLS}
+                     FROM note n
+                     LEFT JOIN notebook nb ON nb.object_id = n.parent_id
+                     WHERE n.recycle = 0
+                       AND (n.individual_shared = 1
+                            OR n.individual_joined = 1
+                            OR (nb.object_id IS NOT NULL AND nb.owner_name != ?1)) {order}"
+                );
+                let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
+                let mut rows = stmt.query(params![owner_name.as_str()]).map_err(db_err)?;
+                while let Some(row) = rows.next().map_err(db_err)? {
+                    out.push(row_to_note_summary_base(row)?);
+                }
+                (None, None)
+            }
+        };
+        hydrate_note_summaries(&conn, &mut out, bulk_parent, bulk_recycle)?;
+        Ok(out)
     }
 
     /// Lists notes across all notebooks (optionally including archived notebooks).
@@ -509,18 +762,17 @@ impl SqliteNoteStore {
         let archive_clause = if include_archive { "" } else { " AND n.archive = 0" };
         let sql = format!(
             "SELECT n.object_id, n.parent_id, n.title, n.brief, n.thumb_path,
-                    n.mtime, n.ctime, n.recycle, n.encrypt, n.archive,
-                    (SELECT COUNT(*) FROM file f WHERE f.parent_id = n.object_id) AS att_count
+                    n.mtime, n.ctime, n.recycle, n.encrypt, n.archive
              FROM note n
              WHERE n.recycle = ?1 {archive_clause} {order}"
         );
-        let mut tags_map = fetch_tags_map_for_notes(&conn, None, recycle)?;
         let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
         let mut rows = stmt.query(params![i64::from(recycle)]).map_err(db_err)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(db_err)? {
-            out.push(row_to_note_summary_with_tags(row, &mut tags_map)?);
+            out.push(row_to_note_summary_base(row)?);
         }
+        hydrate_note_summaries(&conn, &mut out, None, Some(recycle))?;
         Ok(out)
     }
 
@@ -659,7 +911,9 @@ impl SqliteNoteStore {
         text: &str,
     ) -> Result<(), StorageError> {
         let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(db_err)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
         let file_row_id: Option<i64> = tx
             .prepare_cached("SELECT id FROM file WHERE file_id = ?1")
             .map_err(db_err)?
@@ -751,7 +1005,9 @@ impl SqliteNoteStore {
     ) -> Result<bool, StorageError> {
         let (changed, effects) = {
             let mut conn = self.lock_conn()?;
-            let tx = conn.transaction().map_err(db_err)?;
+            let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
             let res = crate::sqlite_batch::purge_demo_seed_data_in_tx(
                 &tx, nb_ids, note_ids, smart_ids, todo_ids,
             )?;
@@ -772,7 +1028,9 @@ impl SqliteNoteStore {
     pub fn clear_account_data(&self) -> Result<(), StorageError> {
         let effects = {
             let mut conn = self.lock_conn()?;
-            let tx = conn.transaction().map_err(db_err)?;
+            let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
             let eff = crate::sqlite_batch::clear_account_data_in_tx(&tx)?;
             tx.commit().map_err(db_err)?;
             let dv = if self.file_backed {
@@ -793,7 +1051,9 @@ impl SqliteNoteStore {
     /// Returns [`StorageError::Database`] on SQLite error.
     pub fn repair_synced_metadata(&self, owner_uid: Option<i64>) -> Result<(), StorageError> {
         let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(db_err)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
         tx.prepare_cached("UPDATE todo SET due_date = NULL WHERE due_date IS NOT NULL AND due_date <= 0")
             .map_err(db_err)?
             .execute([])

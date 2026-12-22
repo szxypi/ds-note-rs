@@ -9,11 +9,59 @@ use crate::tls::{build_standard_http_client, build_tls_client_config};
 use ds_types::{
     BlobStore, ConflictInfo, NoteStore, ObjectId, ProtocolError, ServerInfo, VaultStore,
 };
+use crate::engine::wall_clock_epoch;
 use reqwest::Client;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const ROAM_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const ROAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const SYNC_LEASE_TTL_SECS: i64 = 60;
+const LEASE_RETRY_DELAYS_MS: [u64; 3] = [250, 500, 1000];
+static LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct SyncLeaseGuard<'a, S: NoteStore> {
+    store: &'a S,
+    owner: String,
+}
+
+impl<'a, S: NoteStore> SyncLeaseGuard<'a, S> {
+    async fn acquire(store: &'a S) -> Result<Option<Self>, ProtocolError> {
+        let owner = format!(
+            "pid-{}-{}",
+            std::process::id(),
+            LEASE_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        if store
+            .try_acquire_sync_lease(&owner, wall_clock_epoch(), SYNC_LEASE_TTL_SECS)
+            .map_err(|e| ProtocolError::Storage(e.to_string()))?
+        {
+            return Ok(Some(Self { store, owner }));
+        }
+        for delay_ms in LEASE_RETRY_DELAYS_MS {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            if store
+                .try_acquire_sync_lease(&owner, wall_clock_epoch(), SYNC_LEASE_TTL_SECS)
+                .map_err(|e| ProtocolError::Storage(e.to_string()))?
+            {
+                return Ok(Some(Self { store, owner }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn renew(&self) -> Result<bool, ProtocolError> {
+        self.store
+            .renew_sync_lease(&self.owner, wall_clock_epoch(), SYNC_LEASE_TTL_SECS)
+            .map_err(|e| ProtocolError::Storage(e.to_string()))
+    }
+}
+
+impl<S: NoteStore> Drop for SyncLeaseGuard<'_, S> {
+    fn drop(&mut self) {
+        let _ = self.store.release_sync_lease(&self.owner);
+    }
+}
 
 /// Options governing a recovery-aware [`sync_with_recovery`] execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,8 +79,10 @@ pub struct SyncRunOptions {
 pub enum SyncRunOutcome {
     /// Sync finished cleanly (all eligible pending items pushed and pull completed/deferred).
     Completed,
-    /// Sync halted cleanly on a note conflict waiting for user resolution.
+    /// Sync quarantined one or more conflicts while completing independent notes.
     Conflict(ConflictInfo),
+    /// Another process or sync runner currently holds the storage sync lease.
+    Busy,
     /// Push hit a non-network, non-auth error scheduled for retry.
     PushDeferred { error: String },
     /// NAS could not be reached even after endpoint roaming; offline edits remain queued.
@@ -52,7 +102,11 @@ pub struct SyncRunResult {
     pub remapped_ids: Vec<(ObjectId, ObjectId)>,
     /// Remote note `ver` updates committed during push.
     pub updated_note_vers: Vec<(ObjectId, String)>,
-    /// Pending queue items remaining after this run.
+    /// All conflicts quarantined (or halting) during this run.
+    pub conflicts: Vec<ConflictInfo>,
+    /// Notes resolved cleanly via 3-way auto-merge during this run.
+    pub auto_merged_notes: Vec<ObjectId>,
+    /// Non-conflicted pending queue items remaining after this run.
     pub remaining_pending: usize,
     /// Pull outcome from the final cycle.
     pub pull: PullOutcome,
@@ -192,9 +246,27 @@ pub async fn sync_with_recovery_and_resolver<S: NoteStore, B: BlobStore>(
         client.set_username(Some(info.username.clone()));
     }
 
+    let Some(lease) = SyncLeaseGuard::acquire(store).await? else {
+        let remaining_pending = store.pending_non_conflict_sync_len().unwrap_or(0);
+        return Ok(SyncRunResult {
+            pushed_count: 0,
+            remapped_ids: Vec::new(),
+            updated_note_vers: Vec::new(),
+            conflicts: Vec::new(),
+            auto_merged_notes: Vec::new(),
+            remaining_pending,
+            pull: PullOutcome::DeferredPendingPush,
+            outcome: SyncRunOutcome::Busy,
+            roamed_host: None,
+            updated_server_info: None,
+        });
+    };
+
     let mut pushed_count = 0usize;
     let mut remapped_ids = Vec::new();
     let mut updated_note_vers = Vec::new();
+    let mut all_conflicts = Vec::new();
+    let mut all_auto_merged = Vec::new();
     let mut roamed_host: Option<String> = None;
     let mut info_changed = false;
     let mut attempted_roam = false;
@@ -214,12 +286,30 @@ pub async fn sync_with_recovery_and_resolver<S: NoteStore, B: BlobStore>(
             attempted_roam = true;
             match re_resolve_with_resolver(client, &info, qc_resolver).await {
                 Ok(new_host) => {
-                    if let Some(changed) = apply_roamed_host(client, &mut info, vault, &new_host) {
-                        roamed_host = Some(changed);
-                        info_changed = true;
+                    if lease.renew()? {
+                        if let Some(changed) =
+                            apply_roamed_host(client, &mut info, vault, &new_host)
+                        {
+                            roamed_host = Some(changed);
+                            info_changed = true;
+                        }
+                        let _ = store.reset_sync_backoff();
+                        let _ = client.query_api_info("all").await;
+                    } else {
+                        let remaining_pending = store.pending_non_conflict_sync_len().unwrap_or(0);
+                        return Ok(SyncRunResult {
+                            pushed_count: 0,
+                            remapped_ids,
+                            updated_note_vers,
+                            conflicts: all_conflicts,
+                            auto_merged_notes: all_auto_merged,
+                            remaining_pending,
+                            pull: PullOutcome::DeferredPendingPush,
+                            outcome: SyncRunOutcome::Busy,
+                            roamed_host,
+                            updated_server_info: info_changed.then_some(info),
+                        });
                     }
-                    let _ = store.reset_sync_backoff();
-                    let _ = client.query_api_info("all").await;
                 }
                 Err(
                     roam_err @ (ProtocolError::UntrustedCertificate { .. }
@@ -228,11 +318,13 @@ pub async fn sync_with_recovery_and_resolver<S: NoteStore, B: BlobStore>(
                     return Err(roam_err);
                 }
                 Err(_) => {
-                    let remaining_pending = store.sync_queue_len().unwrap_or(0);
+                    let remaining_pending = store.pending_non_conflict_sync_len().unwrap_or(0);
                     return Ok(SyncRunResult {
                         pushed_count: 0,
                         remapped_ids,
                         updated_note_vers,
+                        conflicts: all_conflicts,
+                        auto_merged_notes: all_auto_merged,
                         remaining_pending,
                         pull: PullOutcome::DeferredPendingPush,
                         outcome: SyncRunOutcome::Offline {
@@ -246,13 +338,30 @@ pub async fn sync_with_recovery_and_resolver<S: NoteStore, B: BlobStore>(
         }
     }
 
-    let engine = SyncEngine::new(client.clone()).with_username(info.username.clone());
+    let engine = SyncEngine::new(client.clone())
+        .with_username(info.username.clone())
+        .with_sync_lease(lease.owner.clone(), SYNC_LEASE_TTL_SECS);
     let mut attempted_reauth = false;
 
     loop {
+        if !lease.renew()? {
+            let remaining_pending = store.pending_non_conflict_sync_len().unwrap_or(0);
+            return Ok(SyncRunResult {
+                pushed_count,
+                remapped_ids,
+                updated_note_vers,
+                conflicts: all_conflicts,
+                auto_merged_notes: all_auto_merged,
+                remaining_pending,
+                pull: PullOutcome::DeferredPendingPush,
+                outcome: SyncRunOutcome::Busy,
+                roamed_host,
+                updated_server_info: info_changed.then_some(info),
+            });
+        }
         let remaining_push = opts.max_push_steps.saturating_sub(pushed_count);
         let cycle_res = engine
-            .sync_cycle_with_force(
+            .sync_cycle_with_force_inner(
                 store,
                 blobs,
                 opts.now_epoch,
@@ -261,13 +370,29 @@ pub async fn sync_with_recovery_and_resolver<S: NoteStore, B: BlobStore>(
             )
             .await;
 
-        let report = match cycle_res {
-            Ok(r) => r,
+        let (report, lease_lost) = match cycle_res {
+            Ok(pair) => pair,
             Err(err) if err.is_network_error() => {
                 if !attempted_roam {
                     attempted_roam = true;
                     match re_resolve_with_resolver(client, &info, qc_resolver).await {
                         Ok(new_host) => {
+                            if !lease.renew()? {
+                                let remaining_pending =
+                                    store.pending_non_conflict_sync_len().unwrap_or(0);
+                                return Ok(SyncRunResult {
+                                    pushed_count,
+                                    remapped_ids,
+                                    updated_note_vers,
+                                    conflicts: all_conflicts,
+                                    auto_merged_notes: all_auto_merged,
+                                    remaining_pending,
+                                    pull: PullOutcome::DeferredPendingPush,
+                                    outcome: SyncRunOutcome::Busy,
+                                    roamed_host,
+                                    updated_server_info: info_changed.then_some(info),
+                                });
+                            }
                             if let Some(changed) =
                                 apply_roamed_host(client, &mut info, vault, &new_host)
                             {
@@ -287,11 +412,13 @@ pub async fn sync_with_recovery_and_resolver<S: NoteStore, B: BlobStore>(
                         Err(_) => {}
                     }
                 }
-                let remaining_pending = store.sync_queue_len().unwrap_or(0);
+                let remaining_pending = store.pending_non_conflict_sync_len().unwrap_or(0);
                 return Ok(SyncRunResult {
                     pushed_count,
                     remapped_ids,
                     updated_note_vers,
+                    conflicts: all_conflicts,
+                    auto_merged_notes: all_auto_merged,
                     remaining_pending,
                     pull: PullOutcome::DeferredPendingPush,
                     outcome: SyncRunOutcome::Offline {
@@ -307,12 +434,43 @@ pub async fn sync_with_recovery_and_resolver<S: NoteStore, B: BlobStore>(
         pushed_count += report.pushed_count;
         remapped_ids.extend(report.remapped_ids);
         updated_note_vers.extend(report.updated_note_vers);
+        all_conflicts.extend(report.conflicts);
+        all_auto_merged.extend(report.auto_merged_notes);
+
+        if lease_lost {
+            return Ok(SyncRunResult {
+                pushed_count,
+                remapped_ids,
+                updated_note_vers,
+                conflicts: all_conflicts,
+                auto_merged_notes: all_auto_merged,
+                remaining_pending: report.remaining_pending,
+                pull: PullOutcome::DeferredPendingPush,
+                outcome: SyncRunOutcome::Busy,
+                roamed_host,
+                updated_server_info: info_changed.then_some(info),
+            });
+        }
 
         if let Some(net_err) = report.network_error {
             if !attempted_roam {
                 attempted_roam = true;
                 match re_resolve_with_resolver(client, &info, qc_resolver).await {
                     Ok(new_host) => {
+                        if !lease.renew()? {
+                            return Ok(SyncRunResult {
+                                pushed_count,
+                                remapped_ids,
+                                updated_note_vers,
+                                conflicts: all_conflicts,
+                                auto_merged_notes: all_auto_merged,
+                                remaining_pending: report.remaining_pending,
+                                pull: report.pull,
+                                outcome: SyncRunOutcome::Busy,
+                                roamed_host,
+                                updated_server_info: info_changed.then_some(info),
+                            });
+                        }
                         if let Some(changed) =
                             apply_roamed_host(client, &mut info, vault, &new_host)
                         {
@@ -336,22 +494,11 @@ pub async fn sync_with_recovery_and_resolver<S: NoteStore, B: BlobStore>(
                 pushed_count,
                 remapped_ids,
                 updated_note_vers,
+                conflicts: all_conflicts,
+                auto_merged_notes: all_auto_merged,
                 remaining_pending: report.remaining_pending,
                 pull: report.pull,
                 outcome: SyncRunOutcome::Offline { error: net_err },
-                roamed_host,
-                updated_server_info: info_changed.then_some(info),
-            });
-        }
-
-        if let Some(conflict) = report.conflict {
-            return Ok(SyncRunResult {
-                pushed_count,
-                remapped_ids,
-                updated_note_vers,
-                remaining_pending: report.remaining_pending,
-                pull: report.pull,
-                outcome: SyncRunOutcome::Conflict(conflict),
                 roamed_host,
                 updated_server_info: info_changed.then_some(info),
             });
@@ -362,6 +509,8 @@ pub async fn sync_with_recovery_and_resolver<S: NoteStore, B: BlobStore>(
                 pushed_count,
                 remapped_ids,
                 updated_note_vers,
+                conflicts: all_conflicts,
+                auto_merged_notes: all_auto_merged,
                 remaining_pending: report.remaining_pending,
                 pull: report.pull,
                 outcome: SyncRunOutcome::PushDeferred { error: push_err },
@@ -381,6 +530,20 @@ pub async fn sync_with_recovery_and_resolver<S: NoteStore, B: BlobStore>(
                         .await
                     {
                         Ok(AuthOutcome::Authenticated(tokens)) => {
+                            if !lease.renew()? {
+                                return Ok(SyncRunResult {
+                                    pushed_count,
+                                    remapped_ids,
+                                    updated_note_vers,
+                                    conflicts: all_conflicts,
+                                    auto_merged_notes: all_auto_merged,
+                                    remaining_pending: report.remaining_pending,
+                                    pull: report.pull,
+                                    outcome: SyncRunOutcome::Busy,
+                                    roamed_host,
+                                    updated_server_info: info_changed.then_some(info),
+                                });
+                            }
                             info.sid = tokens.sid;
                             if tokens.did.is_some() {
                                 info.did = tokens.did;
@@ -396,6 +559,8 @@ pub async fn sync_with_recovery_and_resolver<S: NoteStore, B: BlobStore>(
                                 pushed_count,
                                 remapped_ids,
                                 updated_note_vers,
+                                conflicts: all_conflicts,
+                                auto_merged_notes: all_auto_merged,
                                 remaining_pending: report.remaining_pending,
                                 pull: report.pull,
                                 outcome: SyncRunOutcome::OtpRequired,
@@ -414,6 +579,8 @@ pub async fn sync_with_recovery_and_resolver<S: NoteStore, B: BlobStore>(
                                 pushed_count,
                                 remapped_ids,
                                 updated_note_vers,
+                                conflicts: all_conflicts,
+                                auto_merged_notes: all_auto_merged,
                                 remaining_pending: report.remaining_pending,
                                 pull: report.pull,
                                 outcome: SyncRunOutcome::Offline {
@@ -431,6 +598,8 @@ pub async fn sync_with_recovery_and_resolver<S: NoteStore, B: BlobStore>(
                 pushed_count,
                 remapped_ids,
                 updated_note_vers,
+                conflicts: all_conflicts,
+                auto_merged_notes: all_auto_merged,
                 remaining_pending: report.remaining_pending,
                 pull: report.pull,
                 outcome: SyncRunOutcome::AuthRequired,
@@ -439,13 +608,20 @@ pub async fn sync_with_recovery_and_resolver<S: NoteStore, B: BlobStore>(
             });
         }
 
+        let outcome = if let Some(first_conflict) = all_conflicts.first().cloned() {
+            SyncRunOutcome::Conflict(first_conflict)
+        } else {
+            SyncRunOutcome::Completed
+        };
         return Ok(SyncRunResult {
             pushed_count,
             remapped_ids,
             updated_note_vers,
+            conflicts: all_conflicts,
+            auto_merged_notes: all_auto_merged,
             remaining_pending: report.remaining_pending,
             pull: report.pull,
-            outcome: SyncRunOutcome::Completed,
+            outcome,
             roamed_host,
             updated_server_info: info_changed.then_some(info),
         });

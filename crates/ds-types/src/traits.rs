@@ -9,7 +9,9 @@ use crate::models::{
     Attachment, Note, NoteSortBy, NoteSummary, Notebook, SearchQuery, Shortcut, SmartNotebook,
     SortDirection, Tag, Todo, UserSetting,
 };
-use crate::sync_types::{ServerInfo, SyncQueueItem, TlsPinRecord};
+use crate::sync_types::{
+    ConflictMarkResult, NoteSyncBase, ServerInfo, SyncConflictRecord, SyncQueueItem, TlsPinRecord,
+};
 
 /// Persistent relational + full-text storage contract implemented by `ds-storage`.
 pub trait NoteStore: Send + Sync {
@@ -511,6 +513,235 @@ pub trait NoteStore: Send + Sync {
         &self,
     ) -> Result<std::collections::HashSet<ObjectId>, StorageError> {
         Ok(std::collections::HashSet::new())
+    }
+
+    /// Returns the oldest eligible sync queue item together with its monotonic row revision.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading the queue fails.
+    fn peek_sync_head_with_revision(
+        &self,
+        now_epoch: i64,
+    ) -> Result<Option<(SyncQueueItem, i64)>, StorageError> {
+        self.peek_sync_head(now_epoch)
+            .map(|opt| opt.map(|item| (item, 0)))
+    }
+
+    /// Completes `queue_id` only if its revision still matches `expected_revision`;
+    /// otherwise preserves the concurrently updated row and clears already-pushed state.
+    ///
+    /// Returns `Ok(true)` if the row was deleted/completed, or `Ok(false)` if kept pending.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if updating the queue fails.
+    fn complete_sync_item_checked(
+        &self,
+        queue_id: i64,
+        _expected_revision: i64,
+        _sent_deleted_attachments: &[String],
+        _remapped_from_create: bool,
+    ) -> Result<bool, StorageError> {
+        self.complete_sync_item(queue_id).map(|()| true)
+    }
+
+    /// Quarantines a `sync` queue row in `status = 'conflict'` if its revision is unchanged.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if persisting the conflict record fails.
+    fn mark_sync_conflict(
+        &self,
+        _queue_id: i64,
+        _expected_revision: i64,
+        _record: &SyncConflictRecord,
+    ) -> Result<ConflictMarkResult, StorageError> {
+        Ok(ConflictMarkResult::Unsupported)
+    }
+
+    /// Lists all quarantined sync conflicts in FIFO order.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading conflicts fails.
+    fn list_sync_conflicts(&self) -> Result<Vec<SyncConflictRecord>, StorageError> {
+        Ok(Vec::new())
+    }
+
+    /// Returns the quarantined conflict record for `note_id`, if any.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading conflicts fails.
+    fn get_sync_conflict_for_note(
+        &self,
+        _note_id: &ObjectId,
+    ) -> Result<Option<SyncConflictRecord>, StorageError> {
+        Ok(None)
+    }
+
+    /// Removes any quarantined conflict rows targeting `note_id`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if deletion fails.
+    fn clear_sync_conflict_for_note(&self, _note_id: &ObjectId) -> Result<usize, StorageError> {
+        Ok(0)
+    }
+
+    /// Returns the number of queued mutations excluding quarantined conflicts.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if counting fails.
+    fn pending_non_conflict_sync_len(&self) -> Result<usize, StorageError> {
+        self.sync_queue_len()
+    }
+
+    /// Returns the number of currently quarantined sync conflicts.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if counting fails.
+    fn sync_conflict_count(&self) -> Result<usize, StorageError> {
+        self.list_sync_conflicts().map(|v| v.len())
+    }
+
+    /// Loads the last-synced baseline snapshot for `note_id`, if recorded.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading fails.
+    fn get_note_sync_base(&self, _note_id: &ObjectId) -> Result<Option<NoteSyncBase>, StorageError> {
+        Ok(None)
+    }
+
+    /// Persists the last-synced baseline snapshot for `base.object_id`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if persistence fails.
+    fn save_note_sync_base(&self, _base: &NoteSyncBase) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    /// Resolves a recently remapped local ID to its canonical remote ID, if logged.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if lookup fails.
+    fn resolve_remapped_id(&self, _id: &ObjectId) -> Result<Option<ObjectId>, StorageError> {
+        Ok(None)
+    }
+
+    /// Saves a note while explicitly resolving a conflict, forcing `note.ver`, clearing
+    /// prior sync rows for `note.object_id`, and preserving `deleted_attachments` when enqueuing.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if persistence fails.
+    fn save_note_resolving_conflict(
+        &self,
+        note: &Note,
+        enqueue_sync: bool,
+        _deleted_attachments: &[String],
+    ) -> Result<(), StorageError> {
+        self.save_note(note, enqueue_sync)
+    }
+
+    /// Atomically commits a 3-way auto-merged note when `queue_id` is still at `expected_revision`
+    /// and no concurrent local edits have arrived; otherwise leaves `note.ver` and the sync
+    /// baseline untouched and keeps the newer local content queued with already-sent attachment
+    /// deletions stripped.
+    ///
+    /// Returns `Ok(true)` when `merged` was written as the current note state, or `Ok(false)` when
+    /// a newer local edit, conflict quarantine, or deletion won and was preserved.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if persistence fails.
+    fn commit_auto_merged_note(
+        &self,
+        queue_id: i64,
+        expected_revision: i64,
+        merged: &Note,
+        sent_deleted_attachments: &[String],
+        now_epoch: i64,
+    ) -> Result<bool, StorageError> {
+        if self.get_note(&merged.object_id).is_err() {
+            return Ok(false);
+        }
+        let fully_done = self.complete_sync_item_checked(
+            queue_id,
+            expected_revision,
+            sent_deleted_attachments,
+            false,
+        )?;
+        if fully_done && self.get_note(&merged.object_id).is_ok() {
+            self.save_note(merged, false)?;
+            if !merged.ver.is_empty() && !merged.object_id.is_local() {
+                let _ = self.save_note_sync_base(&NoteSyncBase::from_note(merged, now_epoch));
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Updates remote metadata (`remote_file_id`, optional `md5`, `progress = 100`) on an existing
+    /// attachment row without resurrecting concurrently deleted attachments or notes.
+    ///
+    /// Returns `Ok(true)` when the attachment row existed and was updated, or `Ok(false)` when
+    /// the note or attachment no longer exists.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if persistence fails.
+    fn update_attachment_remote_meta(
+        &self,
+        note_id: &ObjectId,
+        file_id: &ObjectId,
+        remote_file_id: &ObjectId,
+        md5: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let Ok(mut note) = self.get_note(note_id) else {
+            return Ok(false);
+        };
+        let Some(att) = note
+            .attachments
+            .values_mut()
+            .find(|a| &a.file_id == file_id)
+        else {
+            return Ok(false);
+        };
+        att.parent_id = note_id.clone();
+        att.remote_file_id = Some(remote_file_id.clone());
+        if let Some(m) = md5.filter(|s| !s.is_empty()) {
+            att.md5 = m.to_owned();
+        }
+        att.progress = 100;
+        self.save_attachment(att)?;
+        Ok(true)
+    }
+
+    /// Attempts to acquire an advisory cross-process sync lease in storage.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if lease persistence fails.
+    fn try_acquire_sync_lease(
+        &self,
+        _owner: &str,
+        _now_epoch: i64,
+        _ttl_secs: i64,
+    ) -> Result<bool, StorageError> {
+        Ok(true)
+    }
+
+    /// Renews an advisory cross-process sync lease held by `owner`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if lease persistence fails.
+    fn renew_sync_lease(
+        &self,
+        _owner: &str,
+        _now_epoch: i64,
+        _ttl_secs: i64,
+    ) -> Result<bool, StorageError> {
+        Ok(true)
+    }
+
+    /// Releases an advisory cross-process sync lease held by `owner`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if lease cleanup fails.
+    fn release_sync_lease(&self, _owner: &str) -> Result<(), StorageError> {
+        Ok(())
     }
 }
 
