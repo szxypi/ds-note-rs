@@ -1384,7 +1384,7 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "ds-ai"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "ds-core",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "ds-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "ds-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "ds-ai",
@@ -1459,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "ds-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes 0.8.4",
  "aho-corasick",
@@ -1482,7 +1482,7 @@ dependencies = [
 
 [[package]]
 name = "ds-installer"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -1495,7 +1495,7 @@ dependencies = [
 
 [[package]]
 name = "ds-storage"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1521,7 +1521,7 @@ dependencies = [
 
 [[package]]
 name = "ds-sync"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "base64 0.22.1",
  "ds-core",
@@ -1548,7 +1548,7 @@ dependencies = [
 
 [[package]]
 name = "ds-types"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rand 0.8.8",
  "serde",
