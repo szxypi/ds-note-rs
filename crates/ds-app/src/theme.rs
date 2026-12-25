@@ -2,7 +2,7 @@
 
 use crate::i18n_ui::{UiLocale, UiLocaleExt};
 use crate::theme_palettes::build_theme;
-use gpui::{BoxShadow, Global, Hsla, hsla, px};
+use gpui::{BoxShadow, Global, Hsla, px};
 use std::sync::{Arc, OnceLock};
 
 /// Paired appearances offered in the title bar and settings.
@@ -181,6 +181,8 @@ pub struct DsTheme {
     pub control_hover_bg: Hsla,
     /// Hairline structural border.
     pub border: Hsla,
+    /// Outline of unchecked checkboxes and switches; at least 3:1 on every content surface.
+    pub control_border: Hsla,
     /// Softer internal divider.
     pub divider: Hsla,
     /// Primary text color.
@@ -213,6 +215,8 @@ pub struct DsTheme {
     pub danger: Hsla,
     /// Soft danger tint.
     pub danger_soft: Hsla,
+    /// Marker hue behind highlighted text and search matches; never used as a text color.
+    pub highlight: Hsla,
     /// Modal backdrop scrim.
     pub modal_scrim: Hsla,
     /// Modal surface background.
@@ -265,7 +269,7 @@ impl DsTheme {
     pub(crate) fn reading_family<'a>(&self, chosen: Option<&'a str>) -> Option<&'a str> {
         let family = chosen.filter(|name| !name.trim().is_empty());
         match self.mode {
-            ThemeMode::FolioLight | ThemeMode::FolioDark => family.or(Some("Georgia")),
+            ThemeMode::FolioLight | ThemeMode::FolioDark => family.or(Some(reading_serif_family())),
             _ => family,
         }
     }
@@ -278,15 +282,38 @@ impl DsTheme {
         }
     }
 
-    /// Elevation shadow for modal dialogs and floating popovers.
+    /// Background behind text the user marked as highlighted.
+    #[must_use]
+    pub fn mark_bg(&self) -> Hsla {
+        self.highlight.alpha(if self.is_dark() { 0.24 } else { 0.32 })
+    }
+
+    /// Background behind a search match; the current match is stronger than the others.
+    #[must_use]
+    pub fn match_bg(&self, current: bool) -> Hsla {
+        self.highlight.alpha(match (self.is_dark(), current) {
+            (true, true) => 0.42,
+            (true, false) => 0.20,
+            (false, true) => 0.55,
+            (false, false) => 0.30,
+        })
+    }
+
+    /// Background behind selected text; dimmed while the input has no focus.
+    #[must_use]
+    pub fn selection_bg(&self, focused: bool) -> Hsla {
+        self.primary.alpha(if focused { 0.30 } else { 0.16 })
+    }
+
+    /// Elevation shadow for modal dialogs and floating popovers, tinted with the scrim hue.
     #[must_use]
     pub fn modal_shadow(&self) -> Vec<BoxShadow> {
         let alpha = if self.is_dark() { 0.55 } else { 0.16 };
         vec![
-            BoxShadow::new(px(0.0), px(18.0), hsla(220.0 / 360.0, 0.45, 0.08, alpha))
+            BoxShadow::new(px(0.0), px(18.0), self.modal_scrim.alpha(alpha))
                 .blur_radius(px(40.0))
                 .spread_radius(px(-6.0)),
-            BoxShadow::new(px(0.0), px(4.0), hsla(220.0 / 360.0, 0.35, 0.12, 0.10))
+            BoxShadow::new(px(0.0), px(4.0), self.modal_scrim.alpha(0.10))
                 .blur_radius(px(10.0))
                 .spread_radius(px(0.0)),
         ]
@@ -297,7 +324,7 @@ impl DsTheme {
     pub fn card_shadow(&self) -> Vec<BoxShadow> {
         let alpha = if self.is_dark() { 0.28 } else { 0.06 };
         vec![
-            BoxShadow::new(px(0.0), px(4.0), hsla(215.0 / 360.0, 0.40, 0.16, alpha))
+            BoxShadow::new(px(0.0), px(4.0), self.modal_scrim.alpha(alpha))
                 .blur_radius(px(14.0))
                 .spread_radius(px(-2.0)),
         ]
@@ -305,8 +332,8 @@ impl DsTheme {
 }
 
 pub use crate::theme_fonts::{
-    EDITOR_FONT_PRESETS, editor_font_display_label, editor_font_label, is_preset_editor_font,
-    mono_font, resolve_editor_font, ui_font,
+    EDITOR_FONT_PRESETS, detect_reading_serif, editor_font_display_label, editor_font_label,
+    is_preset_editor_font, mono_font, reading_serif_family, resolve_editor_font, ui_font,
 };
 
 #[cfg(test)]
@@ -360,5 +387,60 @@ mod tests {
         assert_eq!(ThemeMode::from_setting(None, false), ThemeMode::WorkBuddyLight);
         assert_eq!(ThemeMode::from_setting(None, true), ThemeMode::WorkBuddyDark);
         assert_eq!(ThemeMode::default(), ThemeMode::WorkBuddyLight);
+    }
+
+    fn contrast(fg: Hsla, layers: &[Hsla]) -> f32 {
+        let bg = layers[1..].iter().fold(layers[0], |base, &top| base.blend(top));
+        let luminance = |c: Hsla| {
+            let c = gpui::Rgba::from(c);
+            let lin = |v: f32| if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+        };
+        let (a, b) = (luminance(bg.blend(fg)), luminance(bg));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn every_palette_keeps_text_controls_and_marks_legible() {
+        for &mode in ThemeMode::all() {
+            let t = DsTheme::shared(mode);
+            let high = matches!(mode, ThemeMode::FocusContrastLight | ThemeMode::FocusContrastDark);
+            let body = if high { 7.0 } else { 4.5 };
+            let check = |name: &str, fg: Hsla, layers: &[Hsla], min: f32| {
+                let ratio = contrast(fg, layers);
+                assert!(ratio >= min, "{} {name}: {ratio:.2} < {min}", mode.id());
+            };
+            for base in [t.shell_bg, t.topbar_bg, t.sidebar_bg, t.list_bg, t.editor_bg, t.card_bg, t.modal_bg] {
+                for (name, fg) in [
+                    ("text", t.text),
+                    ("text_secondary", t.text_secondary),
+                    ("muted", t.muted),
+                    ("muted_subtle", t.muted_subtle),
+                    ("primary", t.primary),
+                ] {
+                    check(name, fg, &[base], body);
+                    check(name, fg, &[base, t.primary_soft], body);
+                    check(name, fg, &[base, t.control_hover_bg], 4.5);
+                }
+                for (name, fg, soft) in [
+                    ("success", t.success, t.success_soft),
+                    ("warning", t.warning, t.warning_soft),
+                    ("danger", t.danger, t.danger_soft),
+                ] {
+                    check(name, fg, &[base], body);
+                    check(name, fg, &[base, soft], body);
+                }
+            }
+            check("selected row", t.muted_subtle, &[t.list_bg, t.selected_bg], body);
+            check("active nav", t.primary, &[t.sidebar_bg, t.sidebar_active], body);
+            for surface in [t.list_bg, t.editor_bg, t.card_bg, t.modal_bg] {
+                check("control outline", t.control_border, &[surface], 3.0);
+            }
+            for mark in [t.mark_bg(), t.match_bg(false), t.match_bg(true), t.selection_bg(true)] {
+                check("marked text", t.text, &[t.editor_bg, mark], 4.5);
+            }
+            check("button", t.primary_fg, &[t.primary], body.min(5.0));
+            check("button hover", t.primary_fg, &[t.primary_hover], body.min(5.0));
+        }
     }
 }

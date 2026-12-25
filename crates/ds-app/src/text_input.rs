@@ -2,6 +2,7 @@
 //! cursor/selection navigation, clipboard operations, Markdown mode, and rich-run support.
 
 use crate::markdown_edit::MarkdownHistory;
+use crate::markdown_syntax::FenceState;
 use crate::rich_model::InlineRun;
 pub(crate) use crate::text_input_utf16::{clamp_byte_range, clamp_char_boundary};
 use crate::theme::ThemeMode;
@@ -57,9 +58,22 @@ pub enum TextInputEvent {
 /// Cached shaped wrapped line layout entry for hit-testing, selection, and IME bounds.
 pub struct LineLayoutEntry {
     pub byte_range: Range<usize>,
-    pub line: WrappedLine,
+    pub line: Arc<WrappedLine>,
     pub y_offset: Pixels,
     pub height: Pixels,
+    pub(crate) style: LineStyleKey,
+}
+
+/// Per-line highlight inputs that decide whether a shaped line can be reused after an edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct LineStyleKey {
+    /// Markdown code fence open before this line.
+    pub fence_in: FenceState,
+    /// Markdown code fence open after this line.
+    pub fence_out: FenceState,
+    pub dimmed: bool,
+    /// The IME preedit range touches this line.
+    pub marked: bool,
 }
 
 /// Revision-keyed shaped line cache avoiding `shape_text` on unchanged frames.
@@ -75,9 +89,30 @@ pub struct ShapedLineCache {
     pub focus_mode: bool,
     pub active_para: Option<(usize, usize)>,
     pub lines: Arc<Vec<LineLayoutEntry>>,
+    pub(crate) font_weight: FontWeight,
+    pub(crate) line_height: Pixels,
+    /// Lines were shaped from the plain text alone (no mask, placeholder, or rich inline runs).
+    pub(crate) line_reusable: bool,
 }
 
 impl ShapedLineCache {
+    /// Returns `true` when an unchanged line shaped for this cache looks the same in a new layout
+    /// of equal width.
+    pub(crate) fn can_reuse_lines(
+        &self,
+        input: &TextInput,
+        theme_mode: ThemeMode,
+        line_height: Pixels,
+    ) -> bool {
+        self.line_reusable
+            && self.theme_mode == theme_mode
+            && self.font_size_bits == input.font_size.to_bits()
+            && self.font_family == input.font_family
+            && self.font_weight == input.font_weight
+            && self.markdown_mode == input.markdown_mode
+            && self.line_height == line_height
+    }
+
     pub(crate) fn matches_input(
         &self,
         input: &TextInput,
@@ -95,6 +130,45 @@ impl ShapedLineCache {
             && self.markdown_mode == input.markdown_mode
             && self.focus_mode == input.focus_mode
             && self.active_para == active_para
+    }
+}
+
+/// Shaped lines for the last two wrap widths.
+///
+/// One layout pass may measure an input at two widths, so a single entry would miss every frame.
+#[derive(Clone, Default)]
+pub struct LayoutCaches([Option<ShapedLineCache>; 2]);
+
+impl LayoutCaches {
+    /// Edits after which an entry that was not refreshed belongs to an abandoned width.
+    const MAX_STALE_REVISIONS: u64 = 8;
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &ShapedLineCache> {
+        self.0.iter().flatten()
+    }
+
+    /// Returns the entry for `wrap_width_bits`, or the most recently added one.
+    pub(crate) fn closest(&self, wrap_width_bits: Option<u32>) -> Option<&ShapedLineCache> {
+        self.iter().find(|c| c.wrap_width_bits == wrap_width_bits).or_else(|| self.iter().next())
+    }
+
+    /// Replaces the entry of the same width, or else the older entry.
+    pub(crate) fn store(&mut self, cache: ShapedLineCache) {
+        let rev = cache.text_rev;
+        for slot in &mut self.0 {
+            if slot.as_ref().is_some_and(|c| rev.wrapping_sub(c.text_rev) > Self::MAX_STALE_REVISIONS) {
+                *slot = None;
+            }
+        }
+        let same_width = |c: &ShapedLineCache| c.wrap_width_bits == cache.wrap_width_bits;
+        if self.0[1].as_ref().is_some_and(same_width) {
+            self.0[1] = Some(cache);
+        } else {
+            if !self.0[0].as_ref().is_some_and(same_width) {
+                self.0.swap(0, 1);
+            }
+            self.0[0] = Some(cache);
+        }
     }
 }
 
@@ -133,7 +207,7 @@ pub struct TextInput {
     pub last_lines: Arc<Vec<LineLayoutEntry>>,
     pub last_line_height: Pixels,
     pub text_rev: u64,
-    pub layout_cache: Option<ShapedLineCache>,
+    pub layout_cache: LayoutCaches,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
@@ -181,7 +255,7 @@ impl TextInput {
             last_lines: Arc::new(Vec::new()),
             last_line_height: px(20.0),
             text_rev: 0,
-            layout_cache: None,
+            layout_cache: LayoutCaches::default(),
         }
     }
 
@@ -299,6 +373,20 @@ impl TextInput {
         }
     }
 
+    /// Index into `last_lines` of the line holding `byte`; requires at least one laid-out line.
+    pub(crate) fn line_index_for_byte(&self, byte: usize) -> usize {
+        self.last_lines
+            .partition_point(|e| e.byte_range.end < byte)
+            .min(self.last_lines.len() - 1)
+    }
+
+    /// Index into `last_lines` of the line at `y`; requires at least one laid-out line.
+    pub(crate) fn line_index_for_y(&self, y: Pixels) -> usize {
+        self.last_lines
+            .partition_point(|e| e.y_offset + e.height <= y)
+            .min(self.last_lines.len() - 1)
+    }
+
     /// Returns the measured Y offset relative to the top of this input for `byte_offset`.
     #[must_use]
     pub fn y_offset_for_byte(&self, byte_offset: usize) -> Option<Pixels> {
@@ -306,12 +394,7 @@ impl TextInput {
             return None;
         }
         let clamped = clamp_char_boundary(&self.text, byte_offset);
-        let idx = self
-            .last_lines
-            .iter()
-            .position(|e| clamped >= e.byte_range.start && clamped <= e.byte_range.end)
-            .unwrap_or(self.last_lines.len() - 1);
-        let entry = &self.last_lines[idx];
+        let entry = &self.last_lines[self.line_index_for_byte(clamped)];
         let rel = (clamped - entry.byte_range.start).min(entry.byte_range.len());
         let local_y = entry
             .line
@@ -328,7 +411,6 @@ impl TextInput {
             self.selected_range = next;
             self.selection_reversed = false;
             self.marked_range = None;
-            self.bump_rev();
             cx.notify();
         }
     }
@@ -393,7 +475,7 @@ impl TextInput {
 
     /// Replaces text programmatically (clearing history/IME preedit and placing cursor at end).
     pub fn set_text(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
-        let next = value.into();
+        let next = normalize_text_for_flags(value.into(), self.multiline, self.soft_wrap);
         self.md_history.clear();
         self.search_highlights.clear();
         self.active_search_highlight = None;
@@ -448,7 +530,7 @@ impl TextInput {
     }
 
     fn apply_text_and_selection(&mut self, next: String, sel: Range<usize>, cx: &mut Context<Self>) {
-        self.text = next;
+        self.text = normalize_text_for_flags(next, self.multiline, self.soft_wrap);
         let s = clamp_char_boundary(&self.text, sel.start);
         let e = clamp_char_boundary(&self.text, sel.end).max(s);
         self.selected_range = s..e;
@@ -462,7 +544,7 @@ impl TextInput {
 
     /// Updates text and optional shared rich inline runs without moving cursor unless out of bounds.
     pub fn set_text_and_runs(&mut self, value: impl Into<String>, runs: Option<Arc<Vec<InlineRun>>>, cx: &mut Context<Self>) {
-        let next = value.into();
+        let next = normalize_text_for_flags(value.into(), self.multiline, self.soft_wrap);
         self.styled_runs = runs;
         self.pending_click_pos = None;
         self.marked_range = None;
@@ -541,6 +623,20 @@ impl TextInput {
     }
 }
 
+pub(crate) fn normalize_text_for_flags(text: String, multiline: bool, soft_wrap: bool) -> String {
+    if multiline || soft_wrap {
+        if !text.as_bytes().contains(&b'\r') {
+            text
+        } else {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        }
+    } else if !text.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+        text
+    } else {
+        text.replace(['\r', '\n'], "")
+    }
+}
+
 pub(crate) fn apply_cursor_move(
     text: &str,
     selected_range: &mut Range<usize>,
@@ -571,4 +667,63 @@ pub(crate) fn apply_cursor_move(
         *selected_range != prev_range || *selection_reversed != prev_rev,
         cleared_marked,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_text_for_flags;
+
+    #[test]
+    fn normalize_text_for_flags_strips_single_line_and_normalizes_wrapping() {
+        assert_eq!(normalize_text_for_flags("a\r\nb\rc\nd".to_owned(), false, false), "abcd");
+        assert_eq!(normalize_text_for_flags("plain".to_owned(), false, false), "plain");
+        assert_eq!(normalize_text_for_flags("a\r\nb\rc\nd".to_owned(), false, true), "a\nb\nc\nd");
+        assert_eq!(normalize_text_for_flags("a\r\nb\rc\nd".to_owned(), true, false), "a\nb\nc\nd");
+    }
+}
+
+#[cfg(test)]
+mod layout_cache_tests {
+    use super::*;
+
+    fn entry(width: u32, text_rev: u64) -> ShapedLineCache {
+        ShapedLineCache {
+            text_rev,
+            theme_mode: ThemeMode::default(),
+            font_size_bits: 0,
+            font_family: None,
+            marked_range: None,
+            wrap_width_bits: Some(width),
+            markdown_mode: true,
+            focus_mode: false,
+            active_para: None,
+            lines: Arc::default(),
+            font_weight: FontWeight::NORMAL,
+            line_height: px(0.0),
+            line_reusable: true,
+        }
+    }
+
+    fn widths(caches: &LayoutCaches) -> Vec<(u32, u64)> {
+        caches.iter().map(|c| (c.wrap_width_bits.unwrap(), c.text_rev)).collect()
+    }
+
+    #[test]
+    fn layout_caches_keep_two_widths_and_drop_abandoned_ones() {
+        let mut caches = LayoutCaches::default();
+        caches.store(entry(100, 1));
+        caches.store(entry(200, 1));
+        assert_eq!(widths(&caches), [(200, 1), (100, 1)]);
+        // Alternating widths refresh their own entries.
+        caches.store(entry(100, 2));
+        caches.store(entry(200, 2));
+        assert_eq!(widths(&caches), [(200, 2), (100, 2)]);
+        // A third width evicts the older entry, not the newest.
+        caches.store(entry(300, 2));
+        assert_eq!(widths(&caches), [(300, 2), (200, 2)]);
+        assert_eq!(caches.closest(Some(200)).unwrap().wrap_width_bits, Some(200));
+        assert_eq!(caches.closest(Some(999)).unwrap().wrap_width_bits, Some(300));
+        caches.store(entry(300, 20));
+        assert_eq!(widths(&caches), [(300, 20)]);
+    }
 }

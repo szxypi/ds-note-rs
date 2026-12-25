@@ -264,14 +264,14 @@ pub fn toggle_switch(checked: bool, theme: &DsTheme) -> Div {
             .justify_start()
             .bg(theme.control_bg)
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.control_border)
     };
     let thumb = if checked {
         theme.primary_fg
     } else if theme.is_dark() {
         theme.text_secondary
     } else {
-        gpui::rgb(0xFFFFFF).into()
+        theme.control_border
     };
     track.child(div().w(px(16.0)).h(px(16.0)).rounded_full().bg(thumb))
 }

@@ -4,6 +4,7 @@ use crate::rich_markdown_parse::{
     is_fence_close, parse_checklist_line, parse_fence_open, parse_heading_line, parse_inline_md,
     parse_ordered_line, parse_table_alignments, split_table_row,
 };
+use crate::rich_markdown::common_affixes;
 use crate::rich_model::BlockAlign;
 use crate::rich_table::{MAX_TABLE_COLS, MAX_TABLE_ROWS};
 use crate::views::editor_toolbar::EditorToolbarAction;
@@ -619,39 +620,68 @@ pub fn apply_markdown_format_action(
 
 /// Bounded undo/redo snapshot history for raw Markdown editing (cap 200).
 #[derive(Debug, Clone, Default)]
-pub struct MarkdownHistory { undo_stack: VecDeque<(String, Range<usize>)>, redo_stack: VecDeque<(String, Range<usize>)> }
+pub struct MarkdownHistory { undo_stack: SnapshotStack, redo_stack: SnapshotStack }
 
-fn push_capped(stack: &mut VecDeque<(String, Range<usize>)>, item: (String, Range<usize>)) {
-    if stack.len() >= HISTORY_CAP { stack.pop_front(); }
-    stack.push_back(item);
+type Snapshot = (String, Range<usize>);
+
+/// Bounded stack of text snapshots: the newest is stored whole, each older one as its difference
+/// from the snapshot above it.
+#[derive(Debug, Clone, Default)]
+struct SnapshotStack { top: Option<Snapshot>, below: VecDeque<SnapshotDelta> }
+
+/// Rebuilds a text from the one above it as `above[..prefix] + middle + above[len - suffix..]`.
+#[derive(Debug, Clone)]
+struct SnapshotDelta { prefix: usize, middle: String, suffix: usize, sel: Range<usize> }
+
+impl SnapshotStack {
+    fn push(&mut self, item: Snapshot) {
+        if let Some((text, sel)) = self.top.take() {
+            let (prefix, suffix) = common_affixes(text.as_bytes(), item.0.as_bytes());
+            let prefix = clamp_char(&text, prefix);
+            let mut end = text.len() - suffix;
+            while !text.is_char_boundary(end) { end += 1; }
+            let suffix = text.len() - end;
+            self.below.push_back(SnapshotDelta { prefix, middle: text[prefix..end].to_owned(), suffix, sel });
+            if self.below.len() >= HISTORY_CAP { self.below.pop_front(); }
+        }
+        self.top = Some(item);
+    }
+
+    fn pop(&mut self) -> Option<Snapshot> {
+        let (text, sel) = self.top.take()?;
+        self.top = self.below.pop_back().map(|d| {
+            (replace_range(&text, d.prefix, text.len() - d.suffix, &d.middle), d.sel)
+        });
+        Some((text, sel))
+    }
 }
 
 impl MarkdownHistory {
     #[must_use] pub fn new() -> Self { Self::default() }
-    pub fn record(&mut self, prev_text: String, prev_sel: Range<usize>) { self.redo_stack.clear(); push_capped(&mut self.undo_stack, (prev_text, prev_sel)); }
+    pub fn record(&mut self, prev_text: String, prev_sel: Range<usize>) { self.redo_stack = SnapshotStack::default(); self.undo_stack.push((prev_text, prev_sel)); }
     pub fn undo(&mut self, cur_text: &str, cur_sel: Range<usize>) -> Option<(String, Range<usize>)> {
-        while let Some((prev_text, prev_sel)) = self.undo_stack.pop_back() {
+        while let Some((prev_text, prev_sel)) = self.undo_stack.pop() {
             if prev_text == cur_text {
                 continue;
             }
-            push_capped(&mut self.redo_stack, (cur_text.to_owned(), cur_sel));
+            self.redo_stack.push((cur_text.to_owned(), cur_sel));
             return Some((prev_text, prev_sel));
         }
         None
     }
     pub fn redo(&mut self, cur_text: &str, cur_sel: Range<usize>) -> Option<(String, Range<usize>)> {
-        while let Some((next_text, next_sel)) = self.redo_stack.pop_back() {
+        while let Some((next_text, next_sel)) = self.redo_stack.pop() {
             if next_text == cur_text {
                 continue;
             }
-            push_capped(&mut self.undo_stack, (cur_text.to_owned(), cur_sel));
+            self.undo_stack.push((cur_text.to_owned(), cur_sel));
             return Some((next_text, next_sel));
         }
         None
     }
-    #[must_use] pub fn can_undo(&self) -> bool { !self.undo_stack.is_empty() }
-    #[must_use] pub fn can_redo(&self) -> bool { !self.redo_stack.is_empty() }
-    pub fn clear(&mut self) { self.undo_stack.clear(); self.redo_stack.clear(); }
+    #[must_use] pub fn can_undo(&self) -> bool { self.undo_stack.top.is_some() }
+    #[must_use] pub fn can_redo(&self) -> bool { self.redo_stack.top.is_some() }
+    pub fn clear(&mut self) { *self = Self::default(); }
 }
 
 /// Heading entry extracted for document outline navigation.
@@ -859,6 +889,31 @@ mod tests {
         let (out, r) = apply_markdown_format_action(mb, cursor..cursor, &EditorToolbarAction::ClearFormat, None).unwrap();
         assert_eq!(out, "中文表情😀测");
         assert!(out.is_char_boundary(r.start));
+    }
+
+    #[test]
+    fn history_rebuilds_every_snapshot_and_stays_bounded() {
+        let mut hist = MarkdownHistory::new();
+        let mut text = "开头 😀\n".repeat(200);
+        let mut seen = Vec::new();
+        for i in 0..HISTORY_CAP + 20 {
+            seen.push(text.clone());
+            hist.record(text.clone(), i..i);
+            // Neighbouring characters share leading or trailing UTF-8 bytes.
+            let at = clamp_char(&text, (i * 37) % text.len());
+            if i % 7 == 0 { text.truncate(clamp_char(&text, text.len() - 9)); }
+            else { text.insert_str(at, ["你", "佣", "😁", "a", "\n"][i % 5]); }
+        }
+        let retained: usize = hist.undo_stack.below.iter().map(|d| d.middle.len()).sum();
+        assert!(retained < 16 * HISTORY_CAP, "{retained}");
+        let last = text.clone();
+        for want in seen.iter().rev().take(HISTORY_CAP) {
+            text = hist.undo(&text, 0..0).unwrap().0;
+            assert_eq!(&text, want);
+        }
+        assert_eq!(hist.undo(&text, 0..0), None);
+        for _ in 0..HISTORY_CAP { text = hist.redo(&text, 0..0).unwrap().0; }
+        assert_eq!(text, last);
     }
 
     #[test]

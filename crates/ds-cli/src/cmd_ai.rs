@@ -1440,7 +1440,7 @@ fn cmd_run(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, CliError> {
     })))
 }
 
-fn build_task_context(
+pub(crate) fn build_task_context(
     settings: &ds_types::UserSetting,
     lang_override: Option<&str>,
 ) -> Result<AiTaskContext, CliError> {
@@ -1463,7 +1463,7 @@ fn build_task_context(
     Ok(task_ctx)
 }
 
-fn load_ai_client(ctx: &CliCtx) -> Result<(ds_types::UserSetting, AiClient), CliError> {
+pub(crate) fn load_ai_client(ctx: &CliCtx) -> Result<(ds_types::UserSetting, AiClient), CliError> {
     let mut settings = ctx.store.load_settings()?;
     settings.sanitize();
     let client = AiClient::from_settings(&settings.ai, Some(ctx.vault.as_ref()))
@@ -1471,7 +1471,7 @@ fn load_ai_client(ctx: &CliCtx) -> Result<(ds_types::UserSetting, AiClient), Cli
     Ok((settings, client))
 }
 
-fn block_on_ai<F: std::future::Future>(fut: F) -> Result<F::Output, CliError> {
+pub(crate) fn block_on_ai<F: std::future::Future>(fut: F) -> Result<F::Output, CliError> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1529,12 +1529,12 @@ fn apply_prepended_summary(
 }
 
 #[derive(Default)]
-struct TagNotebookCatalog {
-    tags: Vec<String>,
-    notebooks: Vec<(ObjectId, String)>,
+pub(crate) struct TagNotebookCatalog {
+    pub(crate) tags: Vec<String>,
+    pub(crate) notebooks: Vec<(ObjectId, String)>,
 }
 
-fn collect_tag_and_notebook_catalog(ctx: &CliCtx) -> Result<TagNotebookCatalog, CliError> {
+pub(crate) fn collect_tag_and_notebook_catalog(ctx: &CliCtx) -> Result<TagNotebookCatalog, CliError> {
     let tags = ctx
         .store
         .list_tags()?
@@ -1667,7 +1667,7 @@ fn parse_prompt_scope(raw: &str) -> Result<AiPromptScope, CliError> {
     }
 }
 
-fn map_ai_err(err: AiError) -> CliError {
+pub(crate) fn map_ai_err(err: AiError) -> CliError {
     match err {
         AiError::EncryptedNoteForbidden => CliError::encrypted(err.to_string()),
         AiError::PromptNotFound(id) => CliError::not_found(format!("prompt template '{id}'")),
@@ -1731,7 +1731,7 @@ fn reload_note_for_ai_write(
     Ok(fresh)
 }
 
-fn markdown_to_checked_html(markdown: &str, ciphertext_err: &str) -> Result<String, CliError> {
+pub(crate) fn markdown_to_checked_html(markdown: &str, ciphertext_err: &str) -> Result<String, CliError> {
     let html = markdown_to_note_html(markdown);
     if is_salted_ciphertext(&html) {
         return Err(CliError::encrypted(ciphertext_err));
@@ -1754,7 +1754,7 @@ fn apply_markdown_body_to_note(
     ctx.save_note_respecting_sync(note, expected_ver.as_deref())
 }
 
-fn build_new_cli_note(
+pub(crate) fn build_new_cli_note(
     ctx: &CliCtx,
     object_id: ObjectId,
     parent_id: ObjectId,

@@ -1247,3 +1247,55 @@ fn save_note_prefers_fresher_db_ver_over_stale_sync_base_ver() {
     let (queued, _) = store.peek_sync_head_with_revision(i64::MAX).unwrap().unwrap();
     assert!(queued.payload_json.contains("\"ver\":\"6\""));
 }
+
+#[test]
+fn partial_pull_commit_protects_pending_rows_and_never_prunes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SqliteNoteStore::open(tmp.path().join("partial.db")).unwrap();
+    store.save_notebook(&make_notebook("1026_NB", "Local"), false).unwrap();
+    store.save_notebook(&make_notebook("1026_GONE", "Unlisted"), false).unwrap();
+    store
+        .save_note(&make_note("1026_kept", "1026_NB", "Kept", "<p>k</p>", "1"), false)
+        .unwrap();
+    store
+        .save_note(&make_note("1026_edit", "1026_NB", "Edit", "<p>mine</p>", "1"), true)
+        .unwrap();
+
+    let supported = store
+        .apply_pull_notes_partial(
+            &[make_notebook("1026_NB", "Remote")],
+            &[
+                make_note("1026_new", "1026_NB", "New", "<p>n</p>", "1"),
+                make_note("1026_edit", "1026_NB", "Edit", "<p>theirs</p>", "2"),
+            ],
+            &[],
+        )
+        .unwrap();
+    assert!(supported);
+    assert!(store.get_note(&ObjectId::from("1026_kept")).is_ok());
+    assert!(store.get_notebook(&ObjectId::from("1026_GONE")).unwrap().is_some());
+    assert_eq!(
+        store.get_notebook(&ObjectId::from("1026_NB")).unwrap().unwrap().title,
+        "Remote"
+    );
+    assert_eq!(store.get_note(&ObjectId::from("1026_edit")).unwrap().content, "<p>mine</p>");
+    assert!(store.get_note_sync_base(&ObjectId::from("1026_new")).unwrap().is_some());
+
+    // A queued shortcut change on the same notebook must not hide its pending deletion.
+    let shortcut = Shortcut {
+        ref_object_id: "1026_NB".to_owned(),
+        owner: 1024,
+        owner_name: "scott".to_owned(),
+        category: "notebook".to_owned(),
+        title: "Remote".to_owned(),
+    };
+    store.save_shortcut(&shortcut, true).unwrap();
+    NoteStore::delete_shortcut(&store, "1026_NB", "notebook", true).unwrap();
+    store.delete_notebook(&ObjectId::from("1026_NB"), true).unwrap();
+    assert!(
+        store
+            .pending_notebook_deletions()
+            .unwrap()
+            .contains(&ObjectId::from("1026_NB"))
+    );
+}

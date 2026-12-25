@@ -614,7 +614,7 @@ fn sanitize_and_guard_html(raw: &str) -> Result<String, CliError> {
     }
 }
 
-fn read_text_source(ctx: &CliCtx, path: &str) -> Result<String, CliError> {
+pub(crate) fn read_text_source(ctx: &CliCtx, path: &str) -> Result<String, CliError> {
     use std::io::Read as _;
     if path == "-" {
         ctx.read_stdin_string()

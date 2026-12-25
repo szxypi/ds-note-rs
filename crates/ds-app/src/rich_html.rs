@@ -230,12 +230,17 @@ impl<'a> StreamingParser<'a> {
             }
             return;
         }
-        if let Some(BlockFrame::Pre { language, .. }) = self.frames.last_mut() {
+        if let Some(BlockFrame::Pre { language, code }) = self.frames.last_mut() {
             if tb.eq_ignore_ascii_case(b"code") && language.is_empty()
                 && let Some(cls) = TagAttrs::parse(attr_str).class
                 && let Some(lang) = cls.strip_prefix("language-")
             {
                 *language = TagAttrs::decode_str(lang);
+            } else if (tb.eq_ignore_ascii_case(b"div") || tb.eq_ignore_ascii_case(b"p"))
+                && !code.is_empty()
+                && !code.ends_with('\n')
+            {
+                code.push('\n');
             }
             return;
         }
@@ -255,10 +260,22 @@ impl<'a> StreamingParser<'a> {
                 }
                 cur_cell.clear();
                 *in_cell = true;
+            } else if *in_cell
+                && (tb.eq_ignore_ascii_case(b"div") || tb.eq_ignore_ascii_case(b"p"))
+                && !cur_cell.is_empty()
+                && !cur_cell.ends_with('\n')
+            {
+                cur_cell.push('\n');
             }
             return;
         }
-        if matches!(self.frames.last(), Some(BlockFrame::Blockquote { .. })) {
+        if let Some(BlockFrame::Blockquote { text }) = self.frames.last_mut() {
+            if (tb.eq_ignore_ascii_case(b"div") || tb.eq_ignore_ascii_case(b"p"))
+                && !text.is_empty()
+                && !text.ends_with('\n')
+            {
+                text.push('\n');
+            }
             return;
         }
         if tb.eq_ignore_ascii_case(b"embed") {
@@ -492,9 +509,9 @@ impl<'a> StreamingParser<'a> {
             Some(BlockFrame::Container { runs, .. })
             | Some(BlockFrame::Heading { runs, .. })
             | Some(BlockFrame::ListItem { runs, .. }) => {
-                runs.push(InlineRun { text: "\n".to_owned(), style: self.cur_style.clone() });
+                append_inline_run(runs, "\n", &self.cur_style);
             }
-            _ => self.loose_runs.push(InlineRun { text: "\n".to_owned(), style: self.cur_style.clone() }),
+            _ => append_inline_run(&mut self.loose_runs, "\n", &self.cur_style),
         }
     }
 
@@ -502,11 +519,20 @@ impl<'a> StreamingParser<'a> {
         if raw.is_empty() {
             return;
         }
-        let text: &str = if memchr::memchr(b'&', raw.as_bytes()).is_none() {
+        let has_amp = memchr::memchr(b'&', raw.as_bytes()).is_some();
+        let has_cr = memchr::memchr(b'\r', raw.as_bytes()).is_some();
+        let text: &str = if !has_amp && !has_cr {
             raw
         } else {
             self.text_scratch.clear();
-            decode_entities_into(raw, true, &mut self.text_scratch);
+            if has_amp {
+                decode_entities_into(raw, true, &mut self.text_scratch);
+            } else {
+                self.text_scratch.push_str(raw);
+            }
+            if memchr::memchr(b'\r', self.text_scratch.as_bytes()).is_some() {
+                normalize_cr_in_place(&mut self.text_scratch);
+            }
             if self.text_scratch.is_empty() {
                 return;
             }
@@ -534,4 +560,25 @@ impl<'a> StreamingParser<'a> {
             }
         }
     }
+}
+
+fn normalize_cr_in_place(buf: &mut String) {
+    let bytes = buf.as_bytes();
+    let mut out = String::with_capacity(buf.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(rel) = memchr::memchr(b'\r', &bytes[i..]) else {
+            out.push_str(&buf[i..]);
+            break;
+        };
+        if rel > 0 {
+            out.push_str(&buf[i..i + rel]);
+        }
+        out.push('\n');
+        i += rel + 1;
+        if i < bytes.len() && bytes[i] == b'\n' {
+            i += 1;
+        }
+    }
+    *buf = out;
 }

@@ -405,8 +405,8 @@ impl DsNoteShell {
         self.editor_ui.active_block_idx = focus;
         self.editor_ui.active_table_cell = None;
         self.editor_ui.rich_selection = None;
-        self.editor_ui.block_list_state.reset(self.editor_total_items());
-        self.editor_ui.block_list_state.scroll_to_reveal_item(focus + 1);
+        self.sync_block_list();
+        self.editor_ui.block_list.reveal_block(focus);
         self.sync_block_input_to_active(cx);
         let md = self.state.editor_markdown.clone();
         self.editor_ui.md_input.update(cx, |inp, cx| inp.set_text(md, cx));

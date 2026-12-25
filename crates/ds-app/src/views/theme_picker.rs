@@ -46,6 +46,8 @@ fn preview(mode: ThemeMode, selected: bool, locale: UiLocale) -> gpui::Stateful<
             div()
                 .h_full()
                 .w(px(16.0))
+                // Inner corners follow the 8px card radius minus its 2px border.
+                .rounded_l(px(6.0))
                 .bg(p.sidebar_bg)
                 .flex()
                 .items_center()
@@ -55,7 +57,7 @@ fn preview(mode: ThemeMode, selected: bool, locale: UiLocale) -> gpui::Stateful<
         .child(
             div().font(resolve_editor_font(p.reading_family(None)))
                 .text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text).child("Aa"),
+                .text_color(p.text).child(locale.pick("Aa", "文")),
         )
         .child(
             div()

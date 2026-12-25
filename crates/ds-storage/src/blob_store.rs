@@ -341,6 +341,21 @@ impl BlobStore for FsBlobStore {
         Ok(buf)
     }
 
+    fn attachment_len(&self, file_id: &ObjectId) -> Result<Option<u64>, StorageError> {
+        let id = validate_id(file_id)?;
+        let path = self.attachments_dir.join(format!("{id}.bin"));
+        reject_if_symlink(&path)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
+            Ok(_) => Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("attachment blob '{id}' is not a regular file"),
+            ))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(StorageError::Io(err)),
+        }
+    }
+
     fn put_thumb(&self, note_id: &ObjectId, png_bytes: &[u8]) -> Result<String, StorageError> {
         let id = validate_id(note_id)?;
         let filename = format!("{id}.png");
@@ -633,6 +648,11 @@ mod tests {
 
         let prefix = store.read_attachment_prefix(&id, 10).unwrap();
         assert_eq!(prefix, b"U2FsdGVkX1");
+        assert_eq!(store.attachment_len(&id).unwrap(), Some(20));
+        assert_eq!(
+            store.attachment_len(&ObjectId::from("att_absent")).unwrap(),
+            None
+        );
     }
 
     #[cfg(unix)]
@@ -660,6 +680,7 @@ mod tests {
         );
         assert!(store.get_attachment(&id).is_err());
         assert!(store.read_attachment_prefix(&id, 8).is_err());
+        assert!(store.attachment_len(&id).is_err());
         assert!(store.put_attachment(&id, b"overwrite").is_err());
         assert_eq!(fs::read(&outside).unwrap(), b"top-secret");
 

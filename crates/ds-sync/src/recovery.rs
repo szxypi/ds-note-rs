@@ -504,7 +504,9 @@ pub async fn sync_with_recovery_and_resolver<S: NoteStore, B: BlobStore>(
             });
         }
 
-        if let Some(push_err) = report.push_error {
+        // An expired session outranks a rejected push item: silent re-auth must run first.
+        let session_expired = matches!(report.pull, PullOutcome::AuthRequired);
+        if let Some(push_err) = report.push_error.filter(|_| !session_expired) {
             return Ok(SyncRunResult {
                 pushed_count,
                 remapped_ids,
@@ -519,7 +521,7 @@ pub async fn sync_with_recovery_and_resolver<S: NoteStore, B: BlobStore>(
             });
         }
 
-        if matches!(report.pull, PullOutcome::AuthRequired) {
+        if session_expired {
             if !attempted_reauth {
                 attempted_reauth = true;
                 if let Ok(Some(secret)) = vault.load_secret(&info.username)

@@ -87,6 +87,19 @@ impl DsNoteShell {
         1 + self.state.editor_doc.blocks.len() + usize::from(has_att)
     }
 
+    /// Matches the rich editor's list items to `editor_doc`, keeping scroll and unchanged heights.
+    pub(crate) fn sync_block_list(&self) {
+        if let Some(note) = &self.state.active_note {
+            self.editor_ui.block_list.sync(
+                &note.object_id,
+                &self.state.editor_doc.blocks,
+                !note.attachments.is_empty(),
+            );
+        } else {
+            self.editor_ui.block_list.forget_other_notes(None);
+        }
+    }
+
     pub(crate) fn splice_block_list_item(&self, block_idx: usize) {
         let item = block_idx + 1;
         if item < self.editor_ui.block_list_state.item_count() {
@@ -359,9 +372,7 @@ impl DsNoteShell {
                         self.splice_block_list_item(occ.block_idx);
                         self.sync_block_input_to_active(cx);
                     }
-                    self.editor_ui
-                        .block_list_state
-                        .scroll_to_reveal_item(occ.block_idx + 1);
+                    self.editor_ui.block_list.reveal_block(occ.block_idx);
                     let query = self.state.find_in_note_query.clone();
                     self.editor_ui.block_input.update(cx, |inp, cx| {
                         let ranges = if occ.byte_range.is_empty() {
@@ -382,12 +393,9 @@ impl DsNoteShell {
                     self.editor_ui
                         .block_input
                         .update(cx, |inp, cx| inp.clear_search_highlights(cx));
-                    let total_blocks = self.state.editor_doc.blocks.len().saturating_sub(1).max(1);
-                    let ratio = (occ.block_idx as f32 / total_blocks as f32).clamp(0.0, 1.0);
-                    let max_y = f32::from(self.editor_ui.md_preview_scroll.max_offset().y).max(0.0);
                     self.editor_ui
-                        .md_preview_scroll
-                        .set_offset(point(px(0.0), px(-ratio * max_y)));
+                        .md_preview_list
+                        .scroll_to_block(occ.block_idx, 0.0, 0.32);
                 }
             }
         }
@@ -483,7 +491,7 @@ impl DsNoteShell {
             match_idx,
         );
         if count > 0 {
-            self.editor_ui.block_list_state.reset(self.editor_total_items());
+            self.sync_block_list();
         }
         let md = rich_doc_to_markdown(&self.state.editor_doc);
         self.state.editor_markdown = md.clone();
@@ -655,6 +663,7 @@ impl DsNoteShell {
                 cx.notify();
             }
             EditorToolbarAction::SetEditorMode(mode) => self.set_editor_mode(mode, cx),
+            EditorToolbarAction::ToggleZen => self.toggle_zen_mode(cx),
             EditorToolbarAction::OpenCustomFontSettings => {
                 self.editor_ui.menu = None;
                 self.sync_custom_font_input(cx);
@@ -739,7 +748,6 @@ impl DsNoteShell {
                     return;
                 }
                 let sel = self.editor_ui.block_input.read(cx).selected_range.clone();
-                let prev_len = self.state.editor_doc.blocks.len();
                 if apply_rich_toolbar_mutation(
                     &mut self.state,
                     self.editor_ui.active_block_idx,
@@ -747,13 +755,7 @@ impl DsNoteShell {
                     &other,
                     &mut self.editor_ui.active_table_cell,
                 ) {
-                    if self.state.editor_doc.blocks.len() != prev_len {
-                        self.editor_ui
-                            .block_list_state
-                            .reset(self.editor_total_items());
-                    } else {
-                        self.splice_block_list_item(self.editor_ui.active_block_idx);
-                    }
+                    self.sync_block_list();
                     self.sync_block_input_to_active(cx);
                     self.schedule_autosave(cx);
                     cx.notify();
@@ -1020,14 +1022,14 @@ impl DsNoteShell {
                 self.editor_ui.active_table_cell = None;
                 let total = self.editor_total_items();
                 if self.editor_ui.block_list_state.item_count() != total {
-                    self.editor_ui.block_list_state.reset(total);
+                    self.sync_block_list();
                 } else {
                     if prev_idx != next_idx {
                         self.splice_block_list_item(prev_idx);
                     }
                     self.splice_block_list_item(next_idx);
                 }
-                self.editor_ui.block_list_state.scroll_to_reveal_item(next_idx + 1);
+                self.editor_ui.block_list.reveal_block(next_idx);
                 self.sync_block_input_to_active(cx);
                 if prev_idx != next_idx {
                     self.editor_ui.block_input.update(cx, |inp, cx| {
@@ -1049,8 +1051,8 @@ impl DsNoteShell {
                 let next_idx = prev_idx.min(block_count.saturating_sub(1));
                 self.editor_ui.active_block_idx = next_idx;
                 self.editor_ui.active_table_cell = None;
-                self.editor_ui.block_list_state.reset(self.editor_total_items());
-                self.editor_ui.block_list_state.scroll_to_reveal_item(next_idx + 1);
+                self.sync_block_list();
+                self.editor_ui.block_list.reveal_block(next_idx);
                 self.sync_block_input_to_active(cx);
                 if let Some(w) = window {
                     self.focus_active_editor_target(w, cx);

@@ -1,7 +1,7 @@
 //! Note editing, tag, shortcut, and recycle operations on [`AppState`].
 
 use crate::i18n_ui::tr;
-use crate::rich_markdown::{markdown_to_rich_doc, rich_doc_to_markdown};
+use crate::rich_markdown::{ParsedMarkdown, rich_doc_to_markdown};
 use crate::rich_model::{RichBlock, RichDocument};
 use crate::state::{AppState, EditorMode, SidebarNav};
 use ds_types::id::{LocalPrefix, ObjectId};
@@ -43,6 +43,7 @@ impl AppState {
             self.active_note = Some(note);
             self.active_diverged_from_server = false;
             self.editor_markdown = rich_doc_to_markdown(&self.editor_doc);
+            self.md_parse = ParsedMarkdown::default();
             self.editor_dirty = false;
             self.editor_markdown_ahead = false;
             self.editor_revision = self.editor_revision.wrapping_add(1);
@@ -60,6 +61,7 @@ impl AppState {
         self.editor_title.clear();
         self.editor_doc = RichDocument::empty();
         self.editor_markdown.clear();
+        self.md_parse = ParsedMarkdown::default();
         self.editor_dirty = false;
         self.editor_markdown_ahead = false;
         self.editor_undo.clear();
@@ -84,6 +86,8 @@ impl AppState {
     }
 
     fn create_note_inner(&mut self, passphrase: Option<&str>) -> ObjectId {
+        // A new note must be editable.
+        self.leave_zen_mode();
         let now = chrono::Utc::now().timestamp();
         let parent_id = match &self.nav {
             SidebarNav::Notebook(id) => id.clone(),
@@ -150,6 +154,9 @@ impl AppState {
     /// Returns `true` if the active note can be edited in the editor.
     #[must_use]
     pub fn is_active_note_editable(&self) -> bool {
+        if self.is_zen() {
+            return false;
+        }
         let Some(note) = &self.active_note else {
             return false;
         };
@@ -185,7 +192,7 @@ impl AppState {
     /// Updates `editor_markdown` and immediately synchronizes `editor_doc` (used in Split/Preview).
     pub fn set_editor_markdown(&mut self, md: String) {
         self.editor_markdown = md;
-        self.editor_doc = markdown_to_rich_doc(&self.editor_markdown);
+        self.editor_doc = self.md_parse.update(&self.editor_markdown);
         self.editor_markdown_ahead = false;
         self.editor_dirty = true;
         self.editor_revision = self.editor_revision.wrapping_add(1);
@@ -207,7 +214,7 @@ impl AppState {
     /// Materializes pending `editor_markdown` into `editor_doc` when `editor_markdown_ahead` is set.
     pub fn flush_markdown_to_doc(&mut self) {
         if self.editor_markdown_ahead {
-            self.editor_doc = markdown_to_rich_doc(&self.editor_markdown);
+            self.editor_doc = self.md_parse.update(&self.editor_markdown);
             self.editor_doc_revision = self.editor_doc_revision.wrapping_add(1);
             self.editor_markdown_ahead = false;
         }
@@ -220,6 +227,7 @@ impl AppState {
         }
         if self.editor_mode == EditorMode::RichText {
             self.editor_markdown = rich_doc_to_markdown(&self.editor_doc);
+            self.md_parse = ParsedMarkdown::default();
             self.editor_markdown_revision = self.editor_markdown_revision.wrapping_add(1);
             self.editor_markdown_ahead = false;
         } else if self.editor_markdown_ahead
@@ -231,6 +239,49 @@ impl AppState {
             self.flush_markdown_to_doc();
         }
         self.editor_mode = mode;
+    }
+
+    /// Returns `true` while the read-only Zen reading view is on.
+    #[must_use]
+    pub fn is_zen(&self) -> bool {
+        self.zen_return_mode.is_some()
+    }
+
+    /// Saves pending edits and switches to the Zen reading view.
+    ///
+    /// Returns `Ok(false)` when there is nothing to read: Zen mode is already on, the To-Do
+    /// center is showing, no note is open, or the note is encrypted and locked.
+    ///
+    /// # Errors
+    ///
+    /// Returns the save error, leaving Zen mode off so the unsaved edits stay editable.
+    pub fn enter_zen_mode(&mut self) -> Result<bool, String> {
+        if self.is_zen() || self.nav.is_todo() {
+            return Ok(false);
+        }
+        let readable = self.active_note.as_ref().is_some_and(|n| {
+            !n.encrypt || self.unlocked_notes.contains_key(&n.object_id)
+        });
+        if !readable {
+            return Ok(false);
+        }
+        self.flush_markdown_to_doc();
+        if self.editor_dirty && self.is_active_note_editable() {
+            self.save_active_note()?;
+        }
+        let prev = self.editor_mode;
+        self.set_editor_mode(EditorMode::MarkdownPreview);
+        self.zen_return_mode = Some(prev);
+        Ok(true)
+    }
+
+    /// Leaves Zen mode and restores the previous editor mode. Returns `false` if it was off.
+    pub fn leave_zen_mode(&mut self) -> bool {
+        let Some(prev) = self.zen_return_mode.take() else {
+            return false;
+        };
+        self.set_editor_mode(prev);
+        true
     }
 
     /// Updates the editor title and pushes a coalesced delta undo entry.
@@ -801,5 +852,80 @@ mod tests {
         let saved = state.note_store.get_note(&id).unwrap();
         assert_eq!(saved.tags, vec!["work"]);
         assert!(saved.content.contains("Unsaved body"));
+    }
+
+    fn paragraph(text: &str) -> RichBlock {
+        RichBlock::Paragraph {
+            runs: vec![InlineRun::plain(text)],
+            align: BlockAlign::Left,
+            indent: 0,
+        }
+    }
+
+    #[test]
+    fn zen_mode_saves_pending_edits_and_is_read_only_until_left() {
+        let mut state = AppState::with_demo_store();
+        state.editor_mode = EditorMode::RichText;
+        let id = state.create_new_note(false);
+        state.mutate_editor_block(0, |b| *b = paragraph("Unsaved zen body"));
+        assert!(state.editor_dirty);
+        let doc = state.editor_doc.clone();
+
+        assert_eq!(state.enter_zen_mode(), Ok(true));
+        assert!(state.is_zen());
+        assert!(!state.is_active_note_editable());
+        assert!(!state.editor_dirty);
+        let saved = state.note_store.get_note(&id).unwrap();
+        assert!(saved.content.contains("Unsaved zen body"));
+        assert!(state.save_active_note().is_err());
+        state.add_tag_to_active_note("blocked");
+        assert!(state.note_store.get_note(&id).unwrap().tags.is_empty());
+        assert_eq!(state.editor_doc.to_html(), doc.to_html());
+
+        assert!(state.leave_zen_mode());
+        assert_eq!(state.editor_mode, EditorMode::RichText);
+        assert!(state.is_active_note_editable());
+        assert!(!state.leave_zen_mode());
+    }
+
+    #[test]
+    fn zen_mode_restores_every_editor_mode() {
+        let mut state = AppState::with_demo_store();
+        state.create_new_note(false);
+        for mode in [
+            EditorMode::RichText,
+            EditorMode::MarkdownEdit,
+            EditorMode::MarkdownPreview,
+            EditorMode::MarkdownSplit,
+        ] {
+            state.set_editor_mode(mode);
+            assert_eq!(state.enter_zen_mode(), Ok(true));
+            assert_eq!(state.editor_mode, EditorMode::MarkdownPreview);
+            assert_eq!(state.enter_zen_mode(), Ok(false));
+            assert!(state.leave_zen_mode());
+            assert_eq!(state.editor_mode, mode);
+        }
+    }
+
+    #[test]
+    fn zen_mode_rejects_locked_notes_and_todo_center_and_new_note_leaves_it() {
+        let mut state = AppState::with_demo_store();
+        let enc_id = state.create_encrypted_note("pw123").unwrap();
+        assert!(state.lock_note(&enc_id));
+        assert_eq!(state.enter_zen_mode(), Ok(false));
+
+        state.create_new_note(false);
+        state.select_nav(SidebarNav::TodoAll);
+        assert_eq!(state.enter_zen_mode(), Ok(false));
+        assert!(!state.is_zen());
+
+        state.select_nav(SidebarNav::AllNotes);
+        state.create_new_note(false);
+        state.set_editor_mode(EditorMode::MarkdownSplit);
+        assert_eq!(state.enter_zen_mode(), Ok(true));
+        state.create_new_note(false);
+        assert!(!state.is_zen());
+        assert_eq!(state.editor_mode, EditorMode::MarkdownSplit);
+        assert!(state.is_active_note_editable());
     }
 }

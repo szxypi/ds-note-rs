@@ -20,15 +20,15 @@ use crate::views::shell_workspace::{
 };
 use crate::views::sidebar::SidebarDropIndicator;
 use crate::views::theme_picker::render_topbar_theme_popover;
-use crate::views::titlebar::render_titlebar;
+use crate::views::titlebar::{render_titlebar, render_zen_titlebar};
 use crate::views::todo_center::{TodoUiState, render_todo_center};
 use crate::views::pdf_viewer::PdfViewerState;
 use crate::views::viewer::ImageViewerState;
-use crate::views::widgets::ui_button;
+use crate::views::widgets::{svg_icon, tool_button, ui_button};
 use ds_types::id::ObjectId;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, Global, InteractiveElement,
+    App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, Global, InteractiveElement,
     IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
@@ -88,6 +88,7 @@ pub struct DsNoteShell {
     pub todo_ui: TodoUiState,
     pub dialog_ui: DialogUiState,
     pub ai_ui: crate::ai_state::AiUiState,
+    pub web_clip_ui: crate::web_clip_state::WebClipUiState,
     pub viewer_ui: ImageViewerState,
     pub pdf_viewer_ui: PdfViewerState,
     pub pdf_cache: crate::pdf_cache::PdfPreviewCache,
@@ -205,6 +206,7 @@ impl DsNoteShell {
             todo_ui,
             dialog_ui,
             ai_ui: crate::ai_state::AiUiState::new(cx),
+            web_clip_ui: crate::web_clip_state::WebClipUiState::new(cx),
             viewer_ui: ImageViewerState::default(),
             pdf_viewer_ui,
             pdf_cache: crate::pdf_cache::PdfPreviewCache::new(),
@@ -243,6 +245,16 @@ impl DsNoteShell {
             tray_tx,
             _subscriptions: subs,
         };
+        shell._subscriptions.push(cx.subscribe(
+            &shell.web_clip_ui.urls_input,
+            |_this, ent, ev: &crate::text_input::TextInputEvent, cx| {
+                if ent.read(cx).marked_range.is_none()
+                    && matches!(ev, crate::text_input::TextInputEvent::Changed(_))
+                {
+                    cx.notify();
+                }
+            },
+        ));
         shell.sync_localized_placeholders(cx);
         shell.sync_editor_inputs_to_active_note(cx);
         let sel_td = shell
@@ -264,12 +276,21 @@ impl DsNoteShell {
         }
     }
 
+    /// Leaves Zen mode ahead of a shortcut that focuses an input it hides.
+    fn leave_zen_to_focus_input(&mut self, cx: &mut Context<Self>) {
+        if self.state.is_zen() {
+            self.exit_zen(cx);
+            self.editor_ui.pending_focus_shell = false;
+            cx.notify();
+        }
+    }
+
     /// Applies `mode` to state, cached `self.theme`, and global `DsTheme`, then notifies GPUI.
     pub(crate) fn apply_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         let applied = self.state.set_theme(mode);
         self.theme = DsTheme::shared(applied);
         cx.set_global(DsTheme::from_mode(applied));
-        self.editor_ui.block_list_state.remeasure();
+        self.editor_ui.remeasure_blocks();
         cx.notify();
     }
 }
@@ -288,27 +309,54 @@ impl Render for DsNoteShell {
             let fh = self.pdf_viewer_ui.focus_handle.clone();
             fh.focus(window, cx);
         }
+        if self.state.is_zen() && (self.state.active_note.is_none() || self.state.nav.is_todo()) {
+            self.exit_zen(cx);
+        }
+        if std::mem::take(&mut self.editor_ui.pending_focus_shell) {
+            self.focus_handle.focus(window, cx);
+        }
+        let zen = self.state.is_zen();
         let theme = self.theme.clone();
         let close_to_tray = self.state.settings.close_to_tray;
         let is_max = window.is_maximized();
 
         let widths = PaneWidths::new(&self.state, window);
-        let titlebar = render_titlebar(
-            window.is_window_active(),
-            is_max,
-            window.window_decorations(),
-            widths.sidebar.clamp(224.0, 340.0),
-            self.render_top_bar(window, cx),
-            &theme,
-            cx.listener(move |this, _, window, cx| {
-                this.flush_pending_edits_on_close();
-                if close_to_tray {
-                    window.remove_window();
-                } else {
-                    cx.quit();
-                }
-            }),
-        );
+        let on_close = cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.flush_pending_edits_on_close();
+            if close_to_tray {
+                window.remove_window();
+            } else {
+                cx.quit();
+            }
+        });
+        let titlebar = if zen {
+            let exit_tip = self.state.locale.pick("Exit Zen  Esc", "退出禅模式  Esc");
+            let exit_button = tool_button("zen-exit", exit_tip, false, &theme)
+                .px_2()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_zen_mode(cx)))
+                .child(svg_icon("icons/zen.svg", 16.0, theme.text_secondary))
+                .child(self.state.locale.pick("Exit Zen", "退出禅模式"));
+            render_zen_titlebar(
+                window.is_window_active(),
+                is_max,
+                window.window_decorations(),
+                exit_button,
+                &theme,
+                on_close,
+            )
+            .into_any_element()
+        } else {
+            render_titlebar(
+                window.is_window_active(),
+                is_max,
+                window.window_decorations(),
+                widths.sidebar.clamp(224.0, 340.0),
+                self.render_top_bar(window, cx),
+                &theme,
+                on_close,
+            )
+            .into_any_element()
+        };
 
         let sidebar = div()
             .flex_none()
@@ -378,7 +426,8 @@ impl Render for DsNoteShell {
                     this.handle_root_drag_move(ev, cx);
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| {
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, w, cx| {
+                this.finish_gutter_press(ev.position, w, cx);
                 this.editor_ui.rich_drag_anchor = None;
                 this.editor_ui.block_input.update(cx, |inp, _| inp.stop_selecting());
                 this.editor_ui.md_input.update(cx, |inp, _| inp.stop_selecting());
@@ -394,6 +443,7 @@ impl Render for DsNoteShell {
                 }
             }))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                this.editor_ui.gutter_press = None;
                 this.editor_ui.rich_drag_anchor = None;
                 this.editor_ui.block_input.update(cx, |inp, _| inp.stop_selecting());
                 this.editor_ui.md_input.update(cx, |inp, _| inp.stop_selecting());
@@ -413,10 +463,15 @@ impl Render for DsNoteShell {
                 this.md_preview_debounce_task = None;
                 this.state.create_new_note(false);
                 this.sync_editor_inputs_to_active_note(cx);
+                this.focus_editor_body_on_next_render();
                 this.schedule_auto_sync(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SaveNote, _, cx| {
+                // Zen is read-only and saved everything on entry.
+                if this.state.is_zen() {
+                    return;
+                }
                 match this.state.save_active_note() {
                     Ok(()) => {
                         this.show_toast(this.state.locale.pick("Saved", "已保存"), false, cx);
@@ -440,18 +495,24 @@ impl Render for DsNoteShell {
                     this.focus_current_find_match(cx);
                 } else {
                     this.clear_find_highlights(cx);
+                    if this.state.is_zen() {
+                        this.focus_handle.focus(w, cx);
+                    }
                 }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusGlobalSearch, w, cx| {
+                this.leave_zen_to_focus_input(cx);
                 this.global_search_input.read(cx).focus_handle.clone().focus(w, cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusNoteTitle, w, cx| {
+                this.leave_zen_to_focus_input(cx);
                 this.editor_ui.title_input.read(cx).focus_handle.clone().focus(w, cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusNoteTag, w, cx| {
+                this.leave_zen_to_focus_input(cx);
                 if !this.state.metadata_expanded {
                     this.state.metadata_expanded = true;
                     this.editor_ui.block_list_state.remeasure_items(0..1.min(this.editor_ui.block_list_state.item_count()));
@@ -460,7 +521,7 @@ impl Render for DsNoteShell {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &DeleteSelection, _, cx| {
-                if this.state.active_modal.is_some() {
+                if this.state.active_modal.is_some() || this.state.is_zen() {
                     return;
                 }
                 this.flush_pending_todo_saves();
@@ -526,6 +587,9 @@ impl Render for DsNoteShell {
                     this.dialog_ui.clear_sensitive_inputs(cx);
                     this.ai_ui.clear_sensitive_inputs(cx);
                     this.pdf_viewer_ui.clear_sensitive_inputs(cx);
+                    if this.state.is_zen() {
+                        this.focus_handle.focus(w, cx);
+                    }
                 } else if this.theme_menu_open {
                     this.theme_menu_open = false;
                 } else if this.editor_ui.menu.is_some() {
@@ -541,6 +605,11 @@ impl Render for DsNoteShell {
                 } else if this.state.find_in_note_open {
                     this.state.find_in_note_open = false;
                     this.clear_find_highlights(cx);
+                    if this.state.is_zen() {
+                        this.focus_handle.focus(w, cx);
+                    }
+                } else if this.state.is_zen() {
+                    this.exit_zen(cx);
                 } else if this.cancel_block_quick_edit(Some(w), cx) {
                 } else if w.is_fullscreen() {
                     w.toggle_fullscreen();
@@ -564,6 +633,9 @@ impl Render for DsNoteShell {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &MoveNoteToNotebook, _, cx| {
+                if this.state.is_zen() {
+                    return;
+                }
                 if !this.state.selected_note_ids.is_empty()
                     && this.state.nav != SidebarNav::RecycleBin
                 {
@@ -581,7 +653,7 @@ impl Render for DsNoteShell {
             }));
         root = Self::bind_editor_actions(root, cx)
             .child(titlebar)
-            .when(!self.state.settings.welcome_seen, |el| {
+            .when(!zen && !self.state.settings.welcome_seen, |el| {
                 let loc = self.state.locale;
                 el.child(
                     div()
@@ -604,7 +676,19 @@ impl Render for DsNoteShell {
                         }))),
                 )
             })
-            .child(div().flex_1().min_w_0().min_h_0().flex().child(sidebar).child(workspace));
+            .child(div().flex_1().min_w_0().min_h_0().flex().map(|el| {
+                if zen {
+                    el.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.editor_view.clone().cached(cached_fill_style())),
+                    )
+                } else {
+                    el.child(sidebar).child(workspace)
+                }
+            }));
 
         if self.theme_menu_open {
             root = root.child(render_topbar_theme_popover(
@@ -663,5 +747,339 @@ impl Render for DsNoteShell {
         }
 
         root
+    }
+}
+
+// GPUI's macOS platform requires creation on the OS main thread, which libtest does not provide.
+#[cfg(all(test, not(target_os = "macos")))]
+pub(crate) mod shell_test_support {
+    use crate::state::AppState;
+    use crate::views::shell::DsNoteShell;
+    use gpui::{App, AppContext as _, AsyncApp, Bounds, Window, WindowBounds, WindowHandle, WindowOptions, point, px, size};
+    use std::panic::AssertUnwindSafe;
+    use std::sync::{Arc, Mutex};
+
+    /// Runs `body` synchronously using top-level window updates against a real headless `DsNoteShell`.
+    /// Always quits the app loop so a failing assertion cannot hang the test process.
+    pub(crate) fn run_headless_shell<F>(
+        setup: impl FnOnce(&mut AppState) + Send + 'static,
+        body: F,
+    ) where
+        F: 'static + FnOnce(WindowHandle<DsNoteShell>, &mut AsyncApp) + Send,
+    {
+        let error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let slot_in_app = Arc::clone(&error_slot);
+        gpui_platform::headless()
+            .with_assets(crate::assets::EmbeddedAssets)
+            .run(move |cx: &mut App| {
+                let slot = Arc::clone(&slot_in_app);
+                let bounds = Bounds {
+                    origin: point(px(-6000.0), px(-6000.0)),
+                    size: size(px(1440.0), px(900.0)),
+                };
+                let opening = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        focus: true,
+                        show: true,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let mut state = AppState::with_demo_store();
+                        setup(&mut state);
+                        cx.new(|cx| DsNoteShell::new(state, None, window, cx))
+                    },
+                );
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    let opened = opening.await;
+                    let result = match opened {
+                        Ok(handle) => std::panic::catch_unwind(AssertUnwindSafe(|| body(handle, cx))),
+                        Err(err) => Err(Box::new(format!("open window error: {err}")) as Box<dyn std::any::Any + Send>),
+                    };
+                    if let Err(payload) = result {
+                        let msg = payload
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                            .unwrap_or_else(|| "unknown panic payload".to_owned());
+                        *slot.lock().expect("error slot") = Some(msg);
+                    }
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        if let Some(msg) = error_slot.lock().expect("error slot").take() {
+            panic!("headless shell test failed: {msg}");
+        }
+    }
+
+    pub(crate) fn draw_window(handle: WindowHandle<DsNoteShell>, cx: &mut AsyncApp) {
+        cx.update_window(handle.into(), |_, window: &mut Window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .expect("window still open");
+    }
+
+    pub(crate) fn step(
+        handle: WindowHandle<DsNoteShell>,
+        cx: &mut AsyncApp,
+        f: impl FnOnce(&mut DsNoteShell, &mut Window, &mut gpui::Context<DsNoteShell>),
+    ) {
+        handle
+            .update(cx, |shell, window, cx| f(shell, window, cx))
+            .expect("window still open");
+        draw_window(handle, cx);
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod headless_smoke_tests {
+    #[test]
+    fn headless_shell_opens_and_draws() {
+        super::shell_test_support::run_headless_shell(
+            |state| {
+                state.create_new_note(false);
+            },
+            |handle, cx| {
+                super::shell_test_support::step(handle, cx, |shell, _w, _cx| {
+                    assert!(shell.state.active_note.is_some(), "expected an active note");
+                });
+            },
+        );
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod shell_regression_tests {
+    use super::shell_test_support::{draw_window, run_headless_shell, step};
+    use crate::state::{ActiveModal, EditorMode};
+    use crate::views::editor_block_list::LEAD_ITEMS;
+    use crate::views::editor_toolbar::EditorToolbarAction;
+    use gpui::{EntityInputHandler, ListOffset};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn watch_shell_notify(
+        handle: gpui::WindowHandle<super::DsNoteShell>,
+        cx: &mut gpui::AsyncApp,
+    ) -> Arc<AtomicUsize> {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        handle
+            .update(cx, move |_shell, _window, cx| {
+                let entity = cx.entity();
+                let sub = cx.observe(&entity, move |_, _, _| {
+                    hits_cb.fetch_add(1, Ordering::SeqCst);
+                });
+                std::mem::forget(sub);
+            })
+            .expect("window open");
+        hits
+    }
+
+    #[test]
+    fn web_clip_urls_input_change_notifies_shell_to_update_run_button() {
+        run_headless_shell(
+            |state| {
+                state.create_new_note(false);
+            },
+            |handle, cx| {
+                step(handle, cx, |shell, _w, cx| {
+                    shell.state.active_modal = Some(ActiveModal::WebClip);
+                    cx.notify();
+                });
+                draw_window(handle, cx);
+                let hits = watch_shell_notify(handle, cx);
+                let before = hits.load(Ordering::SeqCst);
+
+                step(handle, cx, |shell, window, cx| {
+                    let input = shell.web_clip_ui.urls_input.clone();
+                    input.update(cx, |inp, cx| {
+                        inp.replace_text_in_range(None, "https://example.com/article", window, cx);
+                    });
+                });
+                draw_window(handle, cx);
+
+                let after = hits.load(Ordering::SeqCst);
+                assert!(
+                    after > before,
+                    "typing a URL into urls_input must notify DsNoteShell so can_run and button update (before={before}, after={after})"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn open_web_clip_modal_focuses_urls_input_instead_of_background_editor() {
+        run_headless_shell(
+            |state| {
+                state.create_new_note(false);
+                state.set_editor_mode(EditorMode::MarkdownEdit);
+            },
+            |handle, cx| {
+                step(handle, cx, |shell, window, cx| {
+                    let title_fh = shell.editor_ui.title_input.read(cx).focus_handle.clone();
+                    title_fh.focus(window, cx);
+                });
+                let title_was_focused = handle
+                    .update(cx, |shell, window, cx| {
+                        shell.editor_ui.title_input.read(cx).focus_handle.is_focused(window)
+                    })
+                    .unwrap_or(false);
+                assert!(title_was_focused, "precondition: background title input focused");
+
+                step(handle, cx, |shell, window, cx| {
+                    shell.open_web_clip_modal(None, window, cx);
+                });
+
+                let focused_urls = handle
+                    .update(cx, |shell, window, cx| {
+                        shell.web_clip_ui.urls_input.read(cx).focus_handle.is_focused(window)
+                    })
+                    .unwrap_or(false);
+                assert!(focused_urls, "urls_input must be focused after opening Web Clip modal");
+            },
+        );
+    }
+
+    #[test]
+    fn markdown_edit_typing_while_dirty_still_notifies_editor_pane() {
+        run_headless_shell(
+            |state| {
+                state.create_new_note(false);
+                state.set_editor_mode(EditorMode::MarkdownEdit);
+            },
+            |handle, cx| {
+                step(handle, cx, |shell, _w, _cx| {
+                    shell.state.editor_dirty = true;
+                });
+                draw_window(handle, cx);
+                let hits = watch_shell_notify(handle, cx);
+                let before = hits.load(Ordering::SeqCst);
+
+                step(handle, cx, |shell, window, cx| {
+                    let input = shell.editor_ui.md_input.clone();
+                    input.update(cx, |inp, cx| {
+                        inp.replace_text_in_range(None, "extra", window, cx);
+                    });
+                });
+                draw_window(handle, cx);
+
+                assert!(shell_dirty_still_true(handle, cx), "precondition: note stays dirty across edits");
+                let after = hits.load(Ordering::SeqCst);
+                assert!(
+                    after > before,
+                    "continuous MarkdownEdit input while dirty must notify shell so cached pane/status bar refresh (before={before}, after={after})"
+                );
+            },
+        );
+    }
+
+    fn shell_dirty_still_true(
+        handle: gpui::WindowHandle<super::DsNoteShell>,
+        cx: &mut gpui::AsyncApp,
+    ) -> bool {
+        handle.read_with(cx, |s, _| s.state.editor_dirty).unwrap_or(false)
+    }
+
+    #[test]
+    fn exit_zen_to_rich_text_aligns_active_block_with_restored_scroll() {
+        let md = (0..30)
+            .map(|i| format!("Paragraph number {i} with enough words to be a block."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        run_headless_shell(
+            move |state| {
+                state.create_new_note(false);
+                state.set_editor_markdown(md);
+                state.set_editor_mode(EditorMode::RichText);
+            },
+            |handle, cx| {
+                step(handle, cx, |shell, _w, cx| {
+                    assert!(shell.state.editor_doc.blocks.len() >= 20, "expected many blocks");
+                    shell.editor_ui.active_block_idx = 2;
+                    shell.sync_block_input_to_active(cx);
+                    shell.toggle_zen_mode(cx);
+                });
+                assert!(
+                    handle.read_with(cx, |s, _| s.state.is_zen()).unwrap_or(false),
+                    "precondition: zen mode entered"
+                );
+
+                let top_item = 12usize;
+                step(handle, cx, move |shell, _w, _cx| {
+                    shell.editor_ui.md_preview_list.state.scroll_to(ListOffset {
+                        item_ix: top_item,
+                        offset_in_item: gpui::px(0.0),
+                    });
+                });
+
+                step(handle, cx, |shell, _w, cx| {
+                    shell.exit_zen(cx);
+                });
+                draw_window(handle, cx);
+
+                let (active_idx, scroll_ix, is_rich) = handle
+                    .read_with(cx, |s, _| {
+                        (
+                            s.editor_ui.active_block_idx,
+                            s.editor_ui.block_list_state.logical_scroll_top().item_ix,
+                            s.state.editor_mode == EditorMode::RichText,
+                        )
+                    })
+                    .unwrap();
+                assert!(is_rich, "should return to RichText after leaving zen");
+                assert!(scroll_ix > 0, "restored scroll should not be at document top (scroll_ix={scroll_ix})");
+                assert_eq!(
+                    active_idx,
+                    scroll_ix.saturating_sub(LEAD_ITEMS),
+                    "active_block_idx must match the block at the restored viewport, not hardcoded 0"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn toolbar_insert_block_preserves_list_scroll_position() {
+        let md = (0..80)
+            .map(|i| format!("Long paragraph block number {i} with several words inside it."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        run_headless_shell(
+            move |state| {
+                state.create_new_note(false);
+                state.set_editor_markdown(md);
+                state.set_editor_mode(EditorMode::RichText);
+            },
+            |handle, cx| {
+                draw_window(handle, cx);
+                step(handle, cx, |shell, _w, cx| {
+                    shell.editor_ui.active_block_idx = 20;
+                    shell.sync_block_input_to_active(cx);
+                    shell.editor_ui.block_list_state.scroll_to(ListOffset {
+                        item_ix: 25,
+                        offset_in_item: gpui::px(0.0),
+                    });
+                });
+                draw_window(handle, cx);
+                let before_ix = handle
+                    .read_with(cx, |s, _| s.editor_ui.block_list_state.logical_scroll_top().item_ix)
+                    .unwrap_or(0);
+                assert!(before_ix >= 20, "precondition: list scrolled into middle, got {before_ix}");
+
+                step(handle, cx, |shell, _w, cx| {
+                    shell.handle_editor_toolbar_action(EditorToolbarAction::InsertHr, cx);
+                });
+                draw_window(handle, cx);
+
+                let after_ix = handle
+                    .read_with(cx, |s, _| s.editor_ui.block_list_state.logical_scroll_top().item_ix)
+                    .unwrap_or(0);
+                assert!(
+                    after_ix >= 15,
+                    "toolbar InsertHr must sync block list incrementally without resetting scroll to top (before={before_ix}, after={after_ix})"
+                );
+            },
+        );
     }
 }

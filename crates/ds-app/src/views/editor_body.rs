@@ -10,6 +10,7 @@ use crate::rich_table::{DEFAULT_TABLE_COLS, DEFAULT_TABLE_ROWS, TableAction};
 use crate::state::CachedImageEntry;
 use crate::text_input::TextInput;
 use crate::theme::DsTheme;
+use crate::views::editor_block_list::EditorBlockList;
 use crate::views::editor_md_chrome::OutlineJumpCb;
 use crate::views::editor_popups::{BlockActionMenuState, SlashMenuState, TagSuggestState};
 use crate::views::editor_toolbar::{EditorMenu, EditorToolbarAction};
@@ -24,7 +25,7 @@ use ds_types::models::Note;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, ExternalPaths, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, ListAlignment, ListState, MouseDownEvent, MouseMoveEvent, ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, Window, div,
+    InteractiveElement, IntoElement, ListState, MouseDownEvent, MouseMoveEvent, ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, Window, div,
     px,
 };
 use std::rc::Rc;
@@ -40,6 +41,8 @@ pub struct EditorUiState {
     pub block_input: Entity<TextInput>,
     pub md_input: Entity<TextInput>,
     pub linked_todo_input: Entity<TextInput>,
+    pub block_list: EditorBlockList,
+    /// The [`ListState`] of `block_list`.
     pub block_list_state: ListState,
     pub unlock_error: Option<String>,
     pub unlock_show_password: bool,
@@ -47,6 +50,8 @@ pub struct EditorUiState {
     pub active_table_cell: Option<(usize, usize)>,
     pub rich_selection: Option<RichBlockSelection>,
     pub rich_drag_anchor: Option<usize>,
+    /// Where the left button went down in a block's gutter, until it is released.
+    pub gutter_press: Option<gpui::Point<gpui::Pixels>>,
     pub slash_menu: Option<SlashMenuState>,
     pub tag_suggest: Option<TagSuggestState>,
     pub block_menu: Option<BlockActionMenuState>,
@@ -54,12 +59,14 @@ pub struct EditorUiState {
     pub table_picker_size: (usize, usize),
     pub pending_focus_block_input: bool,
     pub pending_focus_md_input: bool,
+    /// Hands the focus to the shell root, away from inputs that are not rendered.
+    pub pending_focus_shell: bool,
     pub md_outline_open: bool,
     pub md_sync_scroll: bool,
     pub md_edit_scroll: ScrollHandle,
-    pub md_preview_scroll: ScrollHandle,
+    pub md_preview_list: EditorBlockList,
     pub md_split_edit_scroll: ScrollHandle,
-    pub md_split_preview_scroll: ScrollHandle,
+    pub md_split_preview_list: EditorBlockList,
     pub body_focus: FocusHandle,
     pub hydrating_images: bool,
 }
@@ -102,6 +109,8 @@ impl EditorUiState {
         let linked_todo_input = cx.new(|cx| {
             TextInput::new(cx).with_placeholder("New linked task...").with_min_height(30.0)
         });
+        let block_list = EditorBlockList::default();
+        let block_list_state = block_list.state.clone();
         Self {
             title_input,
             tag_input,
@@ -111,13 +120,15 @@ impl EditorUiState {
             block_input,
             md_input,
             linked_todo_input,
-            block_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
+            block_list,
+            block_list_state,
             unlock_error: None,
             unlock_show_password: false,
             active_block_idx: 0,
             active_table_cell: None,
             rich_selection: None,
             rich_drag_anchor: None,
+            gutter_press: None,
             slash_menu: None,
             tag_suggest: None,
             block_menu: None,
@@ -125,15 +136,25 @@ impl EditorUiState {
             table_picker_size: (DEFAULT_TABLE_ROWS, DEFAULT_TABLE_COLS),
             pending_focus_block_input: false,
             pending_focus_md_input: false,
+            pending_focus_shell: false,
             md_outline_open: false,
             md_sync_scroll: true,
             md_edit_scroll: ScrollHandle::new(),
-            md_preview_scroll: ScrollHandle::new(),
+            md_preview_list: EditorBlockList::default(),
             md_split_edit_scroll: ScrollHandle::new(),
-            md_split_preview_scroll: ScrollHandle::new(),
+            md_split_preview_list: EditorBlockList::default(),
             body_focus: cx.focus_handle(),
             hydrating_images: false,
         }
+    }
+}
+
+impl EditorUiState {
+    /// Re-measures every block after a font or theme change, keeping scroll positions.
+    pub(crate) fn remeasure_blocks(&self) {
+        self.block_list_state.remeasure();
+        self.md_preview_list.state.remeasure();
+        self.md_split_preview_list.state.remeasure();
     }
 }
 
@@ -159,6 +180,10 @@ pub(crate) type RcEditorCtxCb<T> =
     Rc<dyn Fn(&mut T, EditorCtxTarget, Option<String>, f32, f32, &mut Context<T>)>;
 pub(crate) type NotifyCb<T> = Box<dyn Fn(&mut T, &mut Context<T>)>;
 pub(crate) type WinArgCb<T, A> = Box<dyn Fn(&mut T, A, &mut Window, &mut Context<T>)>;
+pub(crate) type BlankClickCb<T> =
+    Box<dyn Fn(&mut T, &gpui::MouseDownEvent, &mut Window, &mut Context<T>)>;
+pub(crate) type RcBlankClickCb<T> =
+    Rc<dyn Fn(&mut T, &gpui::MouseDownEvent, &mut Window, &mut Context<T>)>;
 
 /// Callback bundle for [`super::editor::render_editor_pane`] to keep argument counts clean.
 pub struct EditorCallbacks<T: 'static> {
@@ -167,6 +192,7 @@ pub struct EditorCallbacks<T: 'static> {
     pub cached_image: fn(&mut T, &str) -> Option<CachedImageEntry>,
     pub on_toolbar: ArgCb<T, EditorToolbarAction>,
     pub on_new_note: ClickCb<T>,
+    pub on_body_blank_click: BlankClickCb<T>,
     pub on_remove_tag: ArgCb<T, String>,
     pub on_toggle_meta: ClickCb<T>,
     pub on_move_active_note: ClickCb<T>,

@@ -9,7 +9,7 @@ use crate::theme::DsTheme;
 use crate::views::editor_blocks::{RICH_BLOCK_GUTTER_PAD, RichBlockStyle, render_rich_block};
 pub use crate::views::editor_body::{EditorCallbacks, EditorUiState};
 use crate::views::editor_body::{
-    RcDragHoverBlockCb, RcEditorCtxCb, RcOpenBlockMenuCb, RcSelectBlockCb, centered_editor_row,
+    RcBlankClickCb, RcDragHoverBlockCb, RcEditorCtxCb, RcOpenBlockMenuCb, RcSelectBlockCb, centered_editor_row,
     render_attachments_section, render_editor_header,
 };
 use crate::views::shell_workspace::PaneWidths;
@@ -81,6 +81,7 @@ pub fn render_editor_pane<T: 'static>(
     cb: EditorCallbacks<T>,
 ) -> AnyElement {
     let locale = state.locale;
+    let zen = state.is_zen();
     let Some(note) = state.active_note.as_ref().map(clone_note_metadata) else {
         return div()
             .flex_1()
@@ -120,7 +121,12 @@ pub fn render_editor_pane<T: 'static>(
         table_picker_size: ui.table_picker_size,
         editable,
     };
-    let (toolbar, menu) = render_editor_toolbar(state, layout, theme, cx, on_toolbar_rc.clone());
+    let (toolbar, menu) = if zen {
+        (None, None)
+    } else {
+        let (toolbar, menu) = render_editor_toolbar(state, layout, theme, cx, on_toolbar_rc.clone());
+        (Some(toolbar), menu)
+    };
     let mut root = div()
         .relative()
         .flex_1()
@@ -129,9 +135,10 @@ pub fn render_editor_pane<T: 'static>(
         .bg(theme.editor_bg)
         .flex()
         .flex_col()
-        .child(toolbar);
+        .children(toolbar);
 
-    if note.recycle {
+    if zen {
+    } else if note.recycle {
         root = root.child(
             div()
                 .px_4()
@@ -198,7 +205,7 @@ pub fn render_editor_pane<T: 'static>(
                 .flex_wrap()
                 .gap_2()
                 .child(div().w(px(180.0)).child(ui.find_input.clone()))
-                .child(div().w(px(160.0)).child(ui.replace_input.clone()))
+                .when(!zen, |el| el.child(div().w(px(160.0)).child(ui.replace_input.clone())))
                 .child(div().text_size(px(12.5)).text_color(theme.muted).child(format!("{cur_idx}/{match_count}")))
                 .child(ui_button("find-prev-btn", locale.pick("Prev", "上一个"), false, theme).on_click(cx.listener(move |this, _, _, cx| nav_prev(this, -1, cx))))
                 .child(ui_button("find-next-btn", locale.pick("Next", "下一个"), false, theme).on_click(cx.listener(move |this, _, _, cx| nav_next(this, 1, cx))))
@@ -311,6 +318,10 @@ pub fn render_editor_pane<T: 'static>(
     let main_pane: AnyElement = match state.editor_mode {
         EditorMode::MarkdownEdit | EditorMode::MarkdownPreview | EditorMode::MarkdownSplit => {
             let md_cb = MdPaneCallbacks {
+                on_body_blank_click: cb.on_body_blank_click.into(),
+                block_at: cb.block_at,
+                is_find_match: cb.is_find_match,
+                cached_image: cb.cached_image,
                 on_toggle_meta: cb.on_toggle_meta.into(),
                 on_move_active_note: move_active_rc.clone(),
                 on_remove_tag: cb.on_remove_tag.into(),
@@ -339,7 +350,7 @@ pub fn render_editor_pane<T: 'static>(
             let has_attachments = !note.attachments.is_empty();
             let total_items = 1 + blocks_len + usize::from(has_attachments);
             if ui.block_list_state.item_count() != total_items {
-                ui.block_list_state.reset(total_items);
+                ui.block_list.sync(&note.object_id, &state.editor_doc.blocks, has_attachments);
             }
             let title_focused = win_active
                 && !modal_open
@@ -554,6 +565,7 @@ pub fn render_editor_pane<T: 'static>(
             .min_w_0()
             .h_full();
 
+            let blank_click_cb: RcBlankClickCb<T> = cb.on_body_blank_click.into();
             let rm_blk_cb = Rc::new(cb.on_remove_block);
             let del_sel_cb = Rc::new(cb.on_delete_rich_selection);
             let has_multi_sel =
@@ -581,6 +593,12 @@ pub fn render_editor_pane<T: 'static>(
                 .py_5()
                 .flex()
                 .flex_col()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, w, cx| {
+                        blank_click_cb(this, ev, w, cx);
+                    }),
+                )
                 .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, w, cx| {
                     let key = ev.keystroke.key.as_str();
                     let mods = ev.keystroke.modifiers;
@@ -663,7 +681,7 @@ pub fn render_editor_pane<T: 'static>(
     let md_cursor = ui.md_input.read(cx).cursor_offset();
     let outline_open = ui.md_outline_open;
     let tasks_open = state.note_todo_drawer_open;
-    if outline_open || tasks_open {
+    if !zen && (outline_open || tasks_open) {
         let outline_width = if outline_open { 220.0 } else { 0.0 };
         let tasks_width = if tasks_open { 270.0 } else { 0.0 };
         let min_body = if state.editor_mode == EditorMode::MarkdownSplit { 560.0 } else { 360.0 };
@@ -708,7 +726,8 @@ pub fn render_editor_pane<T: 'static>(
     }
 
     root = root.child(body_row);
-    if is_md_mode {
+    if zen {
+    } else if is_md_mode {
         let heading_count = state.cached_markdown_outline().len();
         root = root.child(render_md_status_bar(
             state, ui, md_cursor, heading_count, layout.width, theme, cx,
@@ -737,9 +756,50 @@ pub(crate) fn is_rich_body_edit_active(
     window_active && !modal_open && (body_focused || block_input_focused)
 }
 
+/// Returns `true` when `x` is left or right of the text in the `width`-wide column centered in
+/// `viewport`. The gutter that holds the block handle counts as beside the text.
+pub(crate) fn is_beside_text(
+    x: gpui::Pixels,
+    viewport: gpui::Bounds<gpui::Pixels>,
+    width: f32,
+) -> bool {
+    let half = viewport.size.width.min(px(width)) / 2.0;
+    let center = viewport.center().x;
+    x < center - half + px(RICH_BLOCK_GUTTER_PAD) || x > center + half
+}
+
+/// Returns `true` when `pos` lies beside the `column_width`-wide column centered in `viewport`,
+/// or below `content_bottom`, the bottom edge of the last item when it is on screen.
+pub(crate) fn is_blank_point(
+    pos: gpui::Point<gpui::Pixels>,
+    viewport: gpui::Bounds<gpui::Pixels>,
+    column_width: f32,
+    content_bottom: Option<gpui::Pixels>,
+) -> bool {
+    let half = viewport.size.width.min(px(column_width)) / 2.0;
+    let center = viewport.center().x;
+    pos.x < center - half
+        || pos.x > center + half
+        || content_bottom.is_some_and(|bottom| pos.y > bottom)
+}
+
+pub(crate) fn editor_body_click_hits_block(
+    block_input_focused: bool,
+    block_bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    click: &gpui::Point<gpui::Pixels>,
+) -> bool {
+    if !block_input_focused {
+        return false;
+    }
+    block_bounds.is_some_and(|bounds| bounds.contains(click))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_rich_body_edit_active;
+    use super::{
+        editor_body_click_hits_block, is_beside_text, is_blank_point, is_rich_body_edit_active,
+    };
+    use gpui::{Bounds, point, px, size};
 
     #[test]
     fn rich_body_edit_requires_active_window_no_modal_and_focus() {
@@ -750,5 +810,60 @@ mod tests {
         assert!(!is_rich_body_edit_active(false, false, true, true));
         assert!(!is_rich_body_edit_active(true, true, true, true));
         assert!(!is_rich_body_edit_active(true, false, false, false));
+    }
+
+    #[test]
+    fn beside_text_covers_margins_pane_padding_and_block_gutter() {
+        // A 1000px list holds an 800px column at x = 200..=1000, with text from x = 228.
+        let wide = Bounds::new(point(px(100.0), px(0.0)), size(px(1000.0), px(500.0)));
+        assert!(is_beside_text(px(150.0), wide, 800.0));
+        assert!(is_beside_text(px(210.0), wide, 800.0));
+        assert!(!is_beside_text(px(230.0), wide, 800.0));
+        assert!(!is_beside_text(px(990.0), wide, 800.0));
+        assert!(is_beside_text(px(1050.0), wide, 800.0));
+        // A narrow list is all column; only the gutter and the pane padding are beside the text.
+        let narrow = Bounds::new(point(px(100.0), px(0.0)), size(px(500.0), px(500.0)));
+        assert!(is_beside_text(px(110.0), narrow, 800.0));
+        assert!(!is_beside_text(px(130.0), narrow, 800.0));
+        assert!(is_beside_text(px(90.0), narrow, 800.0));
+        assert!(is_beside_text(px(610.0), narrow, 800.0));
+    }
+
+    #[test]
+    fn blank_point_is_beside_the_column_or_below_the_last_item() {
+        // A 1000px viewport holds an 800px column at x = 200..=1000.
+        let viewport = Bounds::new(point(px(100.0), px(0.0)), size(px(1000.0), px(500.0)));
+        let bottom = Some(px(300.0));
+        assert!(is_blank_point(point(px(150.0), px(100.0)), viewport, 800.0, bottom));
+        assert!(is_blank_point(point(px(1050.0), px(100.0)), viewport, 800.0, bottom));
+        assert!(!is_blank_point(point(px(210.0), px(100.0)), viewport, 800.0, bottom));
+        assert!(!is_blank_point(point(px(600.0), px(300.0)), viewport, 800.0, bottom));
+        assert!(is_blank_point(point(px(600.0), px(310.0)), viewport, 800.0, bottom));
+        assert!(!is_blank_point(point(px(600.0), px(490.0)), viewport, 800.0, None));
+    }
+
+    #[test]
+    fn body_click_hits_focused_block_only_inside_input_bounds() {
+        let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(100.0), px(30.0)));
+        assert!(editor_body_click_hits_block(
+            true,
+            Some(bounds),
+            &point(px(50.0), px(30.0)),
+        ));
+        assert!(!editor_body_click_hits_block(
+            true,
+            Some(bounds),
+            &point(px(50.0), px(80.0)),
+        ));
+        assert!(!editor_body_click_hits_block(
+            false,
+            Some(bounds),
+            &point(px(50.0), px(30.0)),
+        ));
+        assert!(!editor_body_click_hits_block(
+            true,
+            None,
+            &point(px(50.0), px(30.0)),
+        ));
     }
 }

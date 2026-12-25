@@ -1,6 +1,7 @@
 //! Typed async `reqwest` client for Synology DSM `webapi` endpoints
 //! (`query.cgi`, `entry.cgi`, `auth.cgi`, `encryption.cgi`, and `SYNO.Entry.Request`).
 
+use crate::retry::TransportFault;
 use crate::tls::{TofuCertVerifier, build_tls_client_config};
 use ds_types::{ApiEndpointInfo, ProtocolError, SynoErrorCode};
 use reqwest::Client;
@@ -486,10 +487,8 @@ impl SynoClient {
         let text = String::from_utf8(bytes)
             .map_err(|e| ProtocolError::Transport(format!("{api} invalid UTF-8 response: {e}")))?;
         if !status.is_success() {
-            return Err(ProtocolError::Transport(format!(
-                "{api} HTTP {status}: {}",
-                truncate_preview(&text)
-            )));
+            return Err(TransportFault::Http(status.as_u16())
+                .into_error(&format!("{api} HTTP {status}: {}", truncate_preview(&text))));
         }
         serde_json::from_str(&text).map_err(|e| {
             ProtocolError::Transport(format!(
@@ -516,7 +515,11 @@ impl SynoClient {
                 };
             }
         }
-        ProtocolError::Transport(sanitize_reqwest_error(&err))
+        let detail = sanitize_reqwest_error(&err);
+        match TransportFault::from_reqwest(&err) {
+            Some(fault) => fault.into_error(&detail),
+            None => ProtocolError::Transport(detail),
+        }
     }
 }
 
@@ -672,5 +675,20 @@ mod tests {
             !msg.contains("SUPER_SECRET_SID_VALUE"),
             "unexpected SID leak in {msg}"
         );
+        assert_eq!(TransportFault::of(&err), Some(TransportFault::Connect));
+    }
+
+    #[test]
+    fn transport_fault_survives_message_roundtrip() {
+        for fault in [
+            TransportFault::Connect,
+            TransportFault::Timeout,
+            TransportFault::Interrupted,
+            TransportFault::Http(503),
+        ] {
+            assert_eq!(TransportFault::of(&fault.into_error("x")), Some(fault));
+        }
+        let spoofed = ProtocolError::Transport("SYNO.X invalid json: [http:503] x".into());
+        assert_eq!(TransportFault::of(&spoofed), None);
     }
 }

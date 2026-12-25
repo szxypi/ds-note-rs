@@ -532,16 +532,29 @@ pub fn reset_backoff(conn: &Connection) -> Result<usize, StorageError> {
 }
 
 /// Returns all distinct `source` IDs currently referenced by pending rows in `sync`.
-pub(crate) fn pending_source_ids_in_tx(
-    tx: &Transaction<'_>,
-) -> Result<HashSet<String>, StorageError> {
-    let mut stmt = tx
+pub(crate) fn pending_source_ids(conn: &Connection) -> Result<HashSet<String>, StorageError> {
+    let mut stmt = conn
         .prepare_cached("SELECT DISTINCT source FROM sync")
         .map_err(db_err)?;
     let rows = stmt
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(db_err)?;
     rows.collect::<Result<HashSet<String>, _>>().map_err(db_err)
+}
+
+/// Returns the `source` IDs of all queued `delete_notebook` rows.
+pub(crate) fn pending_notebook_deletions(
+    conn: &Connection,
+) -> Result<HashSet<ObjectId>, StorageError> {
+    let action = action_to_str(SyncActionKind::DeleteNotebook)?;
+    let mut stmt = conn
+        .prepare_cached("SELECT DISTINCT source FROM sync WHERE action = ?1")
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![action], |row| row.get::<_, String>(0))
+        .map_err(db_err)?;
+    rows.map(|row| row.map(ObjectId::from).map_err(db_err))
+        .collect()
 }
 
 const NOTE_ENTITY_ACTIONS_SQL: &str = "('create_note','create_note_with_file','set_note','set_note_with_file','delete_note','restore_note','copy_note')";

@@ -337,6 +337,7 @@ pub enum ActiveModal {
         auth_required: bool,
     },
     Ai(AiModalKind),
+    WebClip,
 }
 
 /// TLS certificate fingerprint mismatch warning awaiting explicit user review.

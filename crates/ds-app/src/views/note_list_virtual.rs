@@ -37,6 +37,9 @@ const SCROLLBAR_VERT_MARGIN: f32 = 4.0;
 const SCROLLBAR_MIN_THUMB_HEIGHT: f32 = 32.0;
 const SCROLLBAR_THUMB_IDLE_WIDTH: f32 = 4.0;
 const SCROLLBAR_THUMB_ACTIVE_WIDTH: f32 = 6.0;
+/// Right-side space removed from every row while the scrollbar is visible. Together with the
+/// row's own horizontal padding (at least `6px`) it keeps row cards clear of the widest thumb.
+const SCROLLBAR_GUTTER: f32 = 8.0;
 
 const TEXT_CACHE_MAX_ENTRIES: usize = 1024;
 const SINGLE_LINE_MAX_DISPLAY_UNITS: usize = 256;
@@ -415,7 +418,8 @@ impl NoteListRowGeometry {
     }
 }
 
-type RowRenderer = Box<dyn Fn(usize, &mut Window, &mut App) -> AnyElement>;
+/// Renders row `usize`; the `f32` is the scrollbar gutter already removed from the row width.
+type RowRenderer = Box<dyn Fn(usize, f32, &mut Window, &mut App) -> AnyElement>;
 
 /// Lightweight virtualized list element that renders only visible rows with calibrated wheel
 /// smoothing and an interactive overlay scrollbar thumb.
@@ -438,7 +442,7 @@ impl NoteVirtualList {
         line_px: f32,
         thumb_idle_color: Hsla,
         thumb_active_color: Hsla,
-        render_row: impl Fn(usize, &mut Window, &mut App) -> AnyElement + 'static,
+        render_row: impl Fn(usize, f32, &mut Window, &mut App) -> AnyElement + 'static,
     ) -> Self {
         Self {
             id: id.into(),
@@ -514,13 +518,15 @@ impl Element for NoteVirtualList {
 
         let scroll_y = self.scroll_state.scroll_y();
         let range = self.geometry.visible_range(scroll_y, viewport_h);
-        let row_w = bounds.size.width;
+        let scrollbar_geometry = self.scroll_state.scrollbar_geometry(bounds);
+        let gutter = if scrollbar_geometry.is_some() { SCROLLBAR_GUTTER } else { 0.0 };
+        let row_w = (bounds.size.width - px(gutter)).max(px(0.0));
         let mut items = Vec::with_capacity(range.len());
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for idx in range {
                 let (row_y, row_h) = self.geometry.row_span(idx);
-                let mut child = (self.render_row)(idx, window, cx);
+                let mut child = (self.render_row)(idx, gutter, window, cx);
                 child.layout_as_root(
                     size(AvailableSpace::Definite(row_w), AvailableSpace::Definite(px(row_h))),
                     window,
@@ -535,7 +541,7 @@ impl Element for NoteVirtualList {
             }
         });
 
-        let scrollbar = self.scroll_state.scrollbar_geometry(bounds).map(|sb| {
+        let scrollbar = scrollbar_geometry.map(|sb| {
             let hb = window.insert_hitbox(sb.track_bounds, HitboxBehavior::BlockMouseExceptScroll);
             (hb, sb)
         });
@@ -1354,6 +1360,14 @@ mod tests {
         assert!((f32::from(sb.thumb_bounds.origin.y) - 24.0).abs() < 0.01);
         assert!(sb.thumb_h >= SCROLLBAR_MIN_THUMB_HEIGHT);
         assert_eq!(sb.thumb_w, SCROLLBAR_THUMB_IDLE_WIDTH);
+
+        // The widest (hovered) thumb stays clear of row cards at the smallest row padding (6px).
+        assert!(state.set_scrollbar_hovered(true));
+        let hovered = state.scrollbar_geometry(bounds).expect("scrollbar expected");
+        assert_eq!(hovered.thumb_w, SCROLLBAR_THUMB_ACTIVE_WIDTH);
+        let card_right = f32::from(bounds.right()) - SCROLLBAR_GUTTER - 6.0;
+        assert!(f32::from(hovered.thumb_bounds.left()) >= card_right + 2.0);
+        assert!(state.set_scrollbar_hovered(false));
 
         let track_bottom = f32::from(sb.track_bounds.origin.y) + f32::from(sb.track_bounds.size.height);
         let max_scroll_mapped =

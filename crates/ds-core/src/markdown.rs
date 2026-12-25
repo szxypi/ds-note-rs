@@ -405,9 +405,20 @@ fn render_inline_md_inner(s: &str, base_offset: usize, out: &mut String, marks: 
                     out.push_str("\" alt=\"");
                     push_escaped_html(alt, out);
                     out.push_str("\" />");
-                    i += 2 + mid + 2 + end + 1;
-                    continue;
+                } else {
+                    let link_url = url.trim();
+                    if is_safe_href(link_url) {
+                        out.push_str("<a href=\"");
+                        push_escaped_html(link_url, out);
+                        out.push_str("\">");
+                        render_inline_md_inner(alt, abs + 2, out, marks);
+                        out.push_str("</a>");
+                    } else {
+                        render_inline_md_inner(alt, abs + 2, out, marks);
+                    }
                 }
+                i += 2 + mid + 2 + end + 1;
+                continue;
             } else {
                 marks.image = base_offset + s.len();
             }
@@ -641,6 +652,27 @@ let x = 1;
         assert!(round.contains("- [ ] 待办"));
         assert!(round.contains("| 列1 | 列2 |"));
         assert!(round.contains("![图](img_1)"));
+    }
+
+    #[test]
+    fn external_markdown_images_render_as_links_without_stray_bang() {
+        let html = markdown_to_note_html("前文 ![架构图](https://example.com/a.png) 后文");
+        assert_eq!(
+            html,
+            "<div>前文 <a href=\"https://example.com/a.png\">架构图</a> 后文</div>"
+        );
+
+        let mixed = markdown_to_note_html(
+            "![外](https://example.com/x.png) 与 ![内](notestation-img://img_1)",
+        );
+        assert!(mixed.contains("<a href=\"https://example.com/x.png\">外</a>"));
+        assert!(mixed.contains("ref=\"img_1\""));
+        assert!(!mixed.contains('!'), "unexpected stray '!': {mixed}");
+
+        let unsafe_url = markdown_to_note_html("![危险](javascript:alert(1))");
+        assert!(!unsafe_url.contains("javascript:"));
+        assert!(!unsafe_url.contains('!'));
+        assert!(unsafe_url.contains("危险"));
     }
 
     #[test]

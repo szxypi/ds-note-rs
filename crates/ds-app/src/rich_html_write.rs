@@ -764,6 +764,45 @@ mod tests {
     }
 
     #[test]
+    fn br_inside_blocks_merges_same_style_runs_and_round_trips() {
+        let html = "<div>user<br>pass</div><h2>h1<br>h2</h2><ul><li>li1<br>li2</li></ul>";
+        let doc = RichDocument::from_html(html);
+        assert_eq!(doc.blocks.len(), 3);
+        assert_eq!(doc.blocks[0].runs().unwrap().len(), 1);
+        assert_eq!(doc.blocks[0].plain_text(), "user\npass");
+        assert_eq!(doc.blocks[1].runs().unwrap().len(), 1);
+        assert_eq!(doc.blocks[1].plain_text(), "h1\nh2");
+        assert_eq!(doc.blocks[2].runs().unwrap().len(), 1);
+        assert_eq!(doc.blocks[2].plain_text(), "li1\nli2");
+        let rt = doc.to_html();
+        assert!(rt.contains("<div>user<br />pass</div>"));
+        assert!(rt.contains("<h2>h1<br />h2</h2>"));
+        assert!(rt.contains("<li>li1<br />li2</li>"));
+    }
+
+    #[test]
+    fn nested_blocks_in_quote_table_pre_and_crlf_normalize_cleanly() {
+        let html = "<blockquote><p>q1</p><p>q2</p></blockquote>\
+            <blockquote><p>q3</p>\n<p>q4</p></blockquote>\
+            <table><tr><td><div>c1</div><div>c2</div></td><td><div>c3</div>\r\n<div>c4</div></td></tr></table>\
+            <pre><div>p1</div><div>p2</div></pre>\
+            <div>win\r\nline\rmac</div>";
+        let doc = RichDocument::from_html(html);
+        assert_eq!(doc.blocks.len(), 5);
+        assert_eq!(doc.blocks[0].plain_text(), "q1\nq2");
+        assert_eq!(doc.blocks[1].plain_text(), "q3\nq4");
+        if let RichBlock::Table { rows, .. } = doc.blocks[2].as_ref() {
+            assert_eq!(rows[0][0], "c1\nc2");
+            assert_eq!(rows[0][1], "c3\nc4");
+        } else {
+            panic!("expected table");
+        }
+        assert_eq!(doc.blocks[3].plain_text(), "p1\np2");
+        assert_eq!(doc.blocks[4].plain_text(), "win\nline\nmac");
+        assert!(!doc.blocks[4].plain_text().contains('\r'));
+    }
+
+    #[test]
     fn table_alignment_and_multiline_cells_round_trip_through_html() {
         let mut doc = RichDocument::default();
         doc.push_block(RichBlock::table_from_rows(

@@ -24,10 +24,8 @@ pub(crate) fn render_highlighted_text(
     {
         let ranges = find_all_match_ranges(text, q);
         if !ranges.is_empty() {
-            let mut bg = theme.warning;
-            bg.a = if active { 0.62 } else { 0.28 };
             let style = HighlightStyle {
-                background_color: Some(bg),
+                background_color: Some(theme.match_bg(active)),
                 ..Default::default()
             };
             return StyledText::new(text.to_owned())
@@ -38,8 +36,34 @@ pub(crate) fn render_highlighted_text(
     text.to_owned().into_any_element()
 }
 
+pub(crate) fn split_runs_into_lines(runs: &[InlineRun]) -> Vec<Vec<InlineRun>> {
+    let mut lines: Vec<Vec<InlineRun>> = vec![Vec::new()];
+    for run in runs {
+        let mut parts = run.text.split('\n');
+        if let Some(first) = parts.next()
+            && !first.is_empty()
+        {
+            lines.last_mut().unwrap().push(InlineRun {
+                text: first.to_owned(),
+                style: run.style.clone(),
+            });
+        }
+        for part in parts {
+            let mut next_line = Vec::new();
+            if !part.is_empty() {
+                next_line.push(InlineRun {
+                    text: part.to_owned(),
+                    style: run.style.clone(),
+                });
+            }
+            lines.push(next_line);
+        }
+    }
+    lines
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_runs<T: 'static>(
+fn render_run_line<T: 'static>(
     runs: &[InlineRun],
     font_size: f32,
     base_font_family: Option<&str>,
@@ -52,6 +76,24 @@ pub(crate) fn render_runs<T: 'static>(
     on_open_link: impl Fn(&mut T, String, &mut Context<T>) + Clone + 'static,
     on_context_menu: impl Fn(&mut T, EditorCtxTarget, Option<String>, f32, f32, &mut Context<T>) + Clone + 'static,
 ) -> AnyElement {
+    if runs.is_empty() {
+        return build_run_span(
+            0,
+            &InlineRun::plain(""),
+            font_size,
+            base_font_family,
+            heading_bold,
+            true,
+            align,
+            find_query,
+            active_find,
+            theme,
+            cx,
+            on_open_link,
+            on_context_menu,
+        )
+        .into_any_element();
+    }
     if runs.len() == 1 {
         let single = build_run_span(
             0,
@@ -100,6 +142,56 @@ pub(crate) fn render_runs<T: 'static>(
         ));
     }
     row.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_runs<T: 'static>(
+    runs: &[InlineRun],
+    font_size: f32,
+    base_font_family: Option<&str>,
+    heading_bold: bool,
+    align: BlockAlign,
+    find_query: Option<&str>,
+    active_find: bool,
+    theme: &DsTheme,
+    cx: &mut Context<T>,
+    on_open_link: impl Fn(&mut T, String, &mut Context<T>) + Clone + 'static,
+    on_context_menu: impl Fn(&mut T, EditorCtxTarget, Option<String>, f32, f32, &mut Context<T>) + Clone + 'static,
+) -> AnyElement {
+    if !runs.iter().any(|r| r.text.contains('\n')) {
+        return render_run_line(
+            runs,
+            font_size,
+            base_font_family,
+            heading_bold,
+            align,
+            find_query,
+            active_find,
+            theme,
+            cx,
+            on_open_link,
+            on_context_menu,
+        );
+    }
+
+    let lines = split_runs_into_lines(runs);
+    let mut col = div().w_full().min_w_0().flex().flex_col();
+    for (line_idx, line_runs) in lines.iter().enumerate() {
+        col = col.child(div().id(("run-line", line_idx)).w_full().min_w_0().child(render_run_line(
+            line_runs,
+            font_size,
+            base_font_family,
+            heading_bold,
+            align,
+            find_query,
+            active_find,
+            theme,
+            cx,
+            on_open_link.clone(),
+            on_context_menu.clone(),
+        )));
+    }
+    col.into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -172,7 +264,7 @@ fn build_run_span<T: 'static>(
             .border_color(theme.divider)
             .text_color(theme.primary);
     } else if run.style.bg_color.is_some() {
-        span = span.px_1().rounded(px(3.0)).bg(theme.warning_soft);
+        span = span.px_1().rounded(px(3.0)).bg(theme.mark_bg());
     }
     if run.style.sub {
         span = span.text_size(px((size * 0.78).max(9.0))).mt(px(3.0));
@@ -231,7 +323,47 @@ pub(crate) fn effective_run_font_size(raw_px: u8, base_font_size: f32, heading_b
 
 #[cfg(test)]
 mod tests {
-    use super::effective_run_font_size;
+    use super::{effective_run_font_size, split_runs_into_lines};
+    use crate::rich_model::{InlineRun, InlineStyle};
+
+    #[test]
+    fn split_runs_into_lines_preserves_styles_and_blank_lines() {
+        let bold = InlineStyle {
+            bold: true,
+            ..Default::default()
+        };
+        let runs = vec![
+            InlineRun::plain("user"),
+            InlineRun::plain("\npass"),
+            InlineRun {
+                text: "\n".to_owned(),
+                style: InlineStyle::default(),
+            },
+            InlineRun {
+                text: "bold1\n\nbold2".to_owned(),
+                style: bold.clone(),
+            },
+        ];
+        let lines = split_runs_into_lines(&runs);
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], vec![InlineRun::plain("user")]);
+        assert_eq!(lines[1], vec![InlineRun::plain("pass")]);
+        assert_eq!(
+            lines[2],
+            vec![InlineRun {
+                text: "bold1".to_owned(),
+                style: bold.clone(),
+            }]
+        );
+        assert!(lines[3].is_empty());
+        assert_eq!(
+            lines[4],
+            vec![InlineRun {
+                text: "bold2".to_owned(),
+                style: bold,
+            }]
+        );
+    }
 
     #[test]
     fn scales_legacy_web_clipped_font_sizes_proportionally() {

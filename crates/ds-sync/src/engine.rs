@@ -6,26 +6,39 @@ use crate::api::SynoClient;
 use crate::conflict::{build_conflict_info, notes_semantically_equal, try_three_way_auto_merge};
 use crate::endpoints::NoteApi;
 use crate::engine_pull::{
-    build_pull_compound_calls, diff_snapshot_notes, fetch_and_materialize_notes,
+    ParsedSnapshot, build_pull_compound_calls, diff_snapshot_notes, fetch_and_materialize_notes,
     fetch_remaining_pages, parse_compound_snapshot, validate_compound_results,
+};
+use crate::engine_pull_guard::{
+    confirm_pruned_notes, needs_prune_confirmation, retain_unlisted_collections,
 };
 use crate::engine_push::{
     PushDispatchResult, apply_returned_attachments, collect_upload_files, dispatch_push_item,
     extract_deleted_attachments_from_payload, extract_ver_and_attachments,
     persist_updated_attachment_meta, resolve_ver_with_get_fallback,
 };
+use crate::retry::retry_opening_read;
 use ds_types::{
-    BlobStore, ConflictInfo, ConflictMarkResult, NoteStore, NoteSyncBase, ObjectId, ProtocolError,
-    StorageError, SyncActionKind, SyncConflictRecord, SynoErrorCode,
+    BlobStore, ConflictInfo, ConflictMarkResult, Note, NoteStore, NoteSyncBase, ObjectId,
+    ProtocolError, StorageError, SyncActionKind, SyncConflictRecord, SynoErrorCode,
 };
 use serde_json::Value;
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_AUTO_MERGE_RETRIES: usize = 2;
 const MAX_STALE_CONFLICT_RETRIES: usize = 3;
 pub(crate) const SYNC_LEASE_LOST_ERR: &str = "sync lease expired and was taken by another process";
+/// Interval between lease renewals while one network operation is in flight.
+const LEASE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// New notes that trigger a pull checkpoint commit.
+const PULL_CHECKPOINT_NOTES: usize = 256;
+/// Longest time new notes stay uncommitted during a pull.
+const PULL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
+/// Queue rows inspected when deciding whether only already rejected items remain.
+const REJECTED_ITEM_SCAN_LIMIT: usize = 4096;
 
 /// Maximum exponential backoff delay in seconds (`300s` = 5 minutes).
 pub const MAX_BACKOFF_SECS: i64 = 300;
@@ -36,6 +49,10 @@ pub(crate) fn wall_clock_epoch() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+fn is_lease_lost(err: &ProtocolError) -> bool {
+    matches!(err, ProtocolError::Storage(msg) if msg == SYNC_LEASE_LOST_ERR)
 }
 
 /// Computes exponential backoff delay `min(2^retry_count, 300)` seconds,
@@ -98,6 +115,8 @@ pub struct PullStats {
     pub notes_seen: usize,
     /// Notes fetched in full (`SYNO.NoteStation.Note` `get`) due to new or changed `ver`.
     pub notes_fetched: usize,
+    /// Listed notes the server refused to return; the next pull tries them again.
+    pub notes_skipped: usize,
     /// Local synced notes deleted because they were absent from server snapshot.
     pub notes_deleted: usize,
 }
@@ -128,9 +147,10 @@ pub struct SyncCycleReport {
     pub conflicts: Vec<ConflictInfo>,
     /// Notes resolved cleanly via deterministic 3-way auto-merge during this cycle.
     pub auto_merged_notes: Vec<ObjectId>,
-    /// Optional transient non-network push error message that deferred pull.
+    /// Optional transient non-network push error message. The pull is deferred unless every
+    /// remaining pushable item was already tried and rejected by the server.
     pub push_error: Option<String>,
-    /// Optional network/transport error message when NAS became unreachable during push.
+    /// Optional network/transport error message when NAS became unreachable during push or pull.
     pub network_error: Option<String>,
     /// Remaining non-conflicted pending items in the offline sync queue after this cycle.
     pub remaining_pending: usize,
@@ -143,6 +163,22 @@ pub(crate) struct PushStepInternal {
     pub(crate) updated_ver: Option<(ObjectId, String)>,
     pub(crate) auto_merged: Option<ObjectId>,
     pub(crate) quarantined: bool,
+}
+
+/// Steps executed by one push wave.
+pub(crate) struct PushWave {
+    pub(crate) steps: Vec<PushStepInternal>,
+    /// Error that ended the wave after `steps` were already committed.
+    pub(crate) halted: Option<ProtocolError>,
+}
+
+impl From<PushStepInternal> for PushWave {
+    fn from(step: PushStepInternal) -> Self {
+        Self {
+            steps: vec![step],
+            halted: None,
+        }
+    }
 }
 
 pub(crate) struct NullBlobStore;
@@ -175,6 +211,15 @@ impl BlobStore for NullBlobStore {
 pub struct SyncEngine {
     client: SynoClient,
     lease: Option<Arc<Mutex<LeaseRenewalState>>>,
+    keepalive_interval: Duration,
+}
+
+/// Commit progress of one pull that stores fetched notes in several transactions.
+struct PullCheckpoints {
+    supported: bool,
+    collections_sent: bool,
+    committed_notes: usize,
+    last_commit: Instant,
 }
 
 #[derive(Debug)]
@@ -191,6 +236,7 @@ impl SyncEngine {
         Self {
             client,
             lease: None,
+            keepalive_interval: LEASE_KEEPALIVE_INTERVAL,
         }
     }
 
@@ -207,7 +253,15 @@ impl SyncEngine {
                 ttl_secs,
                 last_renew_epoch: initial_renew_epoch,
             }))),
+            keepalive_interval: self.keepalive_interval,
         }
+    }
+
+    /// Overrides the lease keepalive interval so tests do not wait for the production interval.
+    #[cfg(test)]
+    pub(crate) fn with_keepalive_interval(mut self, interval: Duration) -> Self {
+        self.keepalive_interval = interval;
+        self
     }
 
     /// Renews the advisory sync lease immediately (no-op when no lease is bound).
@@ -248,6 +302,66 @@ impl SyncEngine {
         let mut state = lease_mutex.lock().unwrap_or_else(|e| e.into_inner());
         state.last_renew_epoch = now;
         Ok(())
+    }
+
+    /// Throttled renewal for long-running loops: only a lost lease is an error. A storage failure
+    /// such as `SQLITE_BUSY` is logged and the next call tries again.
+    fn refresh_lease<S: NoteStore>(&self, store: &S) -> Result<(), ProtocolError> {
+        match self.renew_lease_throttled(store, false) {
+            Err(err) if !is_lease_lost(&err) => {
+                tracing::warn!(error = %err, "sync lease renewal failed; will retry");
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    /// Awaits a read-only network operation while keeping the lease alive.
+    ///
+    /// # Errors
+    /// Cancels `fut` and returns the lease-lost error when another process took the lease.
+    pub(crate) async fn hold_lease_for_read<S: NoteStore, F: Future>(
+        &self,
+        store: &S,
+        fut: F,
+    ) -> Result<F::Output, ProtocolError> {
+        if self.lease.is_none() {
+            return Ok(fut.await);
+        }
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                biased;
+                out = &mut fut => return Ok(out),
+                () = tokio::time::sleep(self.keepalive_interval) => self.refresh_lease(store)?,
+            }
+        }
+    }
+
+    /// Awaits an operation that sends server writes while keeping the lease alive.
+    ///
+    /// The operation always runs to completion, because cancelling a sent write would lose its
+    /// result and cause a duplicate on the next push. The caller checks the lease before committing.
+    pub(crate) async fn hold_lease_for_write<S: NoteStore, F: Future>(
+        &self,
+        store: &S,
+        fut: F,
+    ) -> F::Output {
+        if self.lease.is_none() {
+            return fut.await;
+        }
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                biased;
+                out = &mut fut => return out,
+                () = tokio::time::sleep(self.keepalive_interval) => {
+                    if let Err(err) = self.refresh_lease(store) {
+                        tracing::warn!(error = %err, "sync lease lost while a write is in flight");
+                    }
+                }
+            }
+        }
     }
 
     /// Sets the authenticated DSM username on the underlying client for ACL parsing.
@@ -369,7 +483,10 @@ impl SyncEngine {
             };
             last_queue_id = Some(item.id);
 
-            match dispatch_push_item(&self.client, store, blobs, &item).await {
+            let dispatched = self
+                .hold_lease_for_write(store, dispatch_push_item(&self.client, store, blobs, &item))
+                .await;
+            match dispatched {
                 Ok(PushDispatchResult {
                     remapped_id,
                     updated_ver,
@@ -552,7 +669,10 @@ impl SyncEngine {
                 .unwrap_or(&local_note.object_id)
                 .as_str()
                 .to_owned();
-            let server_note = match NoteApi.get(&self.client, &remote_id).await {
+            let fetched = self
+                .hold_lease_for_read(store, NoteApi.get(&self.client, &remote_id))
+                .await?;
+            let server_note = match fetched {
                 Ok(note) => note,
                 Err(err) if err.requires_reauth() => {
                     return Ok(Some(PushStepInternal {
@@ -668,16 +788,19 @@ impl SyncEngine {
                         }));
                     }
                 };
-                match NoteApi
-                    .set_with_attachment_ops(
-                        &self.client,
-                        &merged,
-                        true,
-                        files,
-                        &deleted_remote_ids,
+                let pushed = self
+                    .hold_lease_for_write(
+                        store,
+                        NoteApi.set_with_attachment_ops(
+                            &self.client,
+                            &merged,
+                            true,
+                            files,
+                            &deleted_remote_ids,
+                        ),
                     )
-                    .await
-                {
+                    .await;
+                match pushed {
                     Ok(resp) => {
                         let (raw_ver, att_resp) = extract_ver_and_attachments(&resp);
                         let note_id = merged.object_id.clone();
@@ -686,14 +809,18 @@ impl SyncEngine {
                                 apply_returned_attachments(&mut merged, &note_id, att_map)
                             })
                             .unwrap_or_default();
-                        let final_ver = resolve_ver_with_get_fallback(
-                            &self.client,
-                            &remote_id,
-                            raw_ver,
-                            Some(&merged),
-                            &deleted_remote_ids,
-                        )
-                        .await;
+                        let final_ver = self
+                            .hold_lease_for_write(
+                                store,
+                                resolve_ver_with_get_fallback(
+                                    &self.client,
+                                    &remote_id,
+                                    raw_ver,
+                                    Some(&merged),
+                                    &deleted_remote_ids,
+                                ),
+                            )
+                            .await;
                         if let Some(ref v) = final_ver {
                             merged.ver = v.clone();
                         } else {
@@ -852,16 +979,32 @@ impl SyncEngine {
         store: &S,
         blobs: &B,
     ) -> Result<PullOutcome, ProtocolError> {
+        self.pull_snapshot_inner(store, blobs, false).await
+    }
+
+    /// Pull implementation. With `allow_pending` it runs although the push queue is non-empty; the
+    /// guarded store commits then protect every entity that has a queued mutation.
+    async fn pull_snapshot_inner<S: NoteStore, B: BlobStore>(
+        &self,
+        store: &S,
+        blobs: &B,
+        allow_pending: bool,
+    ) -> Result<PullOutcome, ProtocolError> {
         self.renew_lease(store)?;
-        let pending = store
-            .peek_sync_head(i64::MAX)
-            .map_err(|e| ProtocolError::Storage(e.to_string()))?;
-        if pending.is_some() {
+        if !allow_pending
+            && store
+                .peek_sync_head(i64::MAX)
+                .map_err(|e| ProtocolError::Storage(e.to_string()))?
+                .is_some()
+        {
             return Ok(PullOutcome::DeferredPendingPush);
         }
 
         if self.client.endpoint_info("SYNO.NoteStation.Note").is_none() {
-            match self.client.query_api_info("all").await {
+            let info = self
+                .hold_lease_for_read(store, self.client.query_api_info("all"))
+                .await?;
+            match info {
                 Ok(_) => {}
                 Err(err) if err.requires_reauth() => {
                     return Ok(PullOutcome::AuthRequired);
@@ -882,7 +1025,13 @@ impl SyncEngine {
         }
 
         let calls = build_pull_compound_calls(&self.client);
-        let compound_res = match self.client.call_compound(&calls, false, false).await {
+        let opening = self
+            .hold_lease_for_read(
+                store,
+                retry_opening_read(|| self.client.call_compound(&calls, false, false)),
+            )
+            .await?;
+        let compound_res = match opening {
             Ok(r) => r,
             Err(err) if err.requires_reauth() => {
                 return Ok(PullOutcome::AuthRequired);
@@ -895,8 +1044,15 @@ impl SyncEngine {
         }
 
         let username = self.client.username();
-        let mut parsed = parse_compound_snapshot(&compound_res, username.as_deref())?;
-        match fetch_remaining_pages(&self.client, &mut parsed, username.as_deref()).await {
+        let mut parsed = parse_compound_snapshot(&calls, &compound_res, username.as_deref());
+        drop(compound_res);
+        let paged = self
+            .hold_lease_for_read(
+                store,
+                fetch_remaining_pages(&self.client, &mut parsed, username.as_deref()),
+            )
+            .await?;
+        match paged {
             Ok(()) => {}
             Err(err) if err.requires_reauth() => {
                 return Ok(PullOutcome::AuthRequired);
@@ -913,26 +1069,80 @@ impl SyncEngine {
             .into_iter()
             .map(|rec| rec.info.note_id.as_str().to_owned())
             .collect();
+        let deleted_notebooks = store
+            .pending_notebook_deletions()
+            .map_err(|e| ProtocolError::Storage(e.to_string()))?;
+        let pending_sources = store
+            .pending_sync_sources()
+            .map_err(|e| ProtocolError::Storage(e.to_string()))?;
         let (mut notes_to_fetch, mut pruned_note_ids) =
             diff_snapshot_notes(&parsed.notes, &local_sync_meta);
         if !conflicted_ids.is_empty() {
             notes_to_fetch.retain(|t| !conflicted_ids.contains(&t.object_id));
             pruned_note_ids.retain(|id| !conflicted_ids.contains(id.as_str()));
         }
+        // The guarded commit skips rows with a queued mutation, but attachments and thumbnails are
+        // written to disk while fetching, so such notes must not be fetched at all.
+        if !pending_sources.is_empty() {
+            notes_to_fetch.retain(|t| !pending_sources.contains(&t.object_id));
+            pruned_note_ids.retain(|id| !pending_sources.contains(id.as_str()));
+        }
+        if !deleted_notebooks.is_empty() {
+            notes_to_fetch
+                .retain(|t| !deleted_notebooks.contains(&parsed.notes[t.index].parent_id));
+        }
+        let synced_total = local_sync_meta.keys().filter(|id| !id.is_local()).count();
+        if needs_prune_confirmation(parsed.notes_complete(), pruned_note_ids.len(), synced_total) {
+            let candidates = pruned_note_ids.len();
+            let confirmed = self
+                .hold_lease_for_read(store, confirm_pruned_notes(&self.client, pruned_note_ids))
+                .await?;
+            pruned_note_ids = match confirmed {
+                Ok(ids) => ids,
+                Err(err) if err.requires_reauth() => {
+                    return Ok(PullOutcome::AuthRequired);
+                }
+                Err(e) => return Err(e),
+            };
+            if pruned_note_ids.len() < candidates {
+                parsed.distrust_collections();
+            }
+        }
         let supports_att_text = self
             .client
             .endpoint_info("SYNO.NoteStation.Note")
             .is_some_and(|i| i.max_version >= 4);
 
-        let fetched_notes = match fetch_and_materialize_notes(
-            &self.client,
-            blobs,
-            notes_to_fetch,
-            supports_att_text,
-            || self.renew_lease(store),
-        )
-        .await
-        {
+        let mut checkpoints = PullCheckpoints {
+            supported: true,
+            collections_sent: false,
+            committed_notes: 0,
+            last_commit: Instant::now(),
+        };
+        let on_ready = |ready: &mut Vec<Note>| {
+            if checkpoints.supported
+                && !ready.is_empty()
+                && (ready.len() >= PULL_CHECKPOINT_NOTES
+                    || checkpoints.last_commit.elapsed() >= PULL_CHECKPOINT_INTERVAL)
+            {
+                self.commit_pull_checkpoint(store, &parsed, ready, &mut checkpoints)
+            } else {
+                self.refresh_lease(store)
+            }
+        };
+        let fetched = self
+            .hold_lease_for_read(
+                store,
+                fetch_and_materialize_notes(
+                    &self.client,
+                    blobs,
+                    notes_to_fetch,
+                    supports_att_text,
+                    on_ready,
+                ),
+            )
+            .await?;
+        let fetched = match fetched {
             Ok(v) => v,
             Err(err) if err.requires_reauth() => {
                 return Ok(PullOutcome::AuthRequired);
@@ -941,10 +1151,16 @@ impl SyncEngine {
         };
 
         self.renew_lease(store)?;
+        let mut final_notes = fetched.new_notes;
+        final_notes.extend(fetched.updated_notes);
+        discard_notes_of_deleted_notebooks(store, &mut final_notes)?;
+        let notebooks_seen = parsed.notebooks.len();
+        retain_unlisted_collections(store, &mut parsed)
+            .map_err(|e| ProtocolError::Storage(e.to_string()))?;
         store
             .apply_pull_snapshot_batch_guarded(
                 &parsed.notebooks,
-                &fetched_notes,
+                &final_notes,
                 &parsed.tags,
                 &parsed.shortcuts,
                 &parsed.smarts,
@@ -965,14 +1181,46 @@ impl SyncEngine {
         }
 
         Ok(PullOutcome::Completed(PullStats {
-            notebooks_seen: parsed.notebooks.len(),
+            notebooks_seen,
             notes_seen: parsed.notes.len(),
-            notes_fetched: fetched_notes.len(),
+            notes_fetched: checkpoints.committed_notes + final_notes.len(),
+            notes_skipped: fetched.skipped,
             notes_deleted,
         }))
     }
 
+    /// Commits the new notes in `ready` without pruning and clears the vector. When the store
+    /// does not support checkpoints, the notes stay in `ready` for the final commit.
+    fn commit_pull_checkpoint<S: NoteStore>(
+        &self,
+        store: &S,
+        parsed: &ParsedSnapshot,
+        ready: &mut Vec<Note>,
+        checkpoints: &mut PullCheckpoints,
+    ) -> Result<(), ProtocolError> {
+        self.renew_lease(store)?;
+        discard_notes_of_deleted_notebooks(store, ready)?;
+        let (notebooks, tags) = if checkpoints.collections_sent {
+            (&[][..], &[][..])
+        } else {
+            (parsed.notebooks.as_slice(), parsed.tags.as_slice())
+        };
+        checkpoints.supported = store
+            .apply_pull_notes_partial(notebooks, ready, tags)
+            .map_err(|e| ProtocolError::Storage(e.to_string()))?;
+        if checkpoints.supported {
+            checkpoints.collections_sent = true;
+            checkpoints.committed_notes += ready.len();
+            checkpoints.last_commit = Instant::now();
+            ready.clear();
+        }
+        Ok(())
+    }
+
     /// Runs up to `max_push_steps` push operations followed by `pull_snapshot`.
+    ///
+    /// A network failure in either stage is reported in [`SyncCycleReport::network_error`] so the
+    /// results of items already pushed are never lost.
     ///
     /// # Errors
     /// Returns [`ProtocolError`] if storage or unrecoverable RPC calls fail.
@@ -1035,52 +1283,41 @@ impl SyncEngine {
         let mut sequential_fallback = false;
 
         while budget > 0 {
-            let results: Vec<PushStepInternal> =
-                if supports_batch && budget > 1 && !sequential_fallback {
-                    match crate::engine_batch::run_parallel_push_wave(
-                        self, store, blobs, peek_epoch, now_epoch, budget,
-                    )
+            let wave = if supports_batch && budget > 1 && !sequential_fallback {
+                crate::engine_batch::run_parallel_push_wave(
+                    self, store, blobs, peek_epoch, now_epoch, budget,
+                )
+                .await
+            } else {
+                self.push_once_inner(store, Some(blobs), peek_epoch, now_epoch)
                     .await
-                    {
-                        Ok(Some(list)) => {
-                            if list.is_empty() {
-                                break;
-                            }
-                            let n = list.len().max(1);
-                            budget = budget.saturating_sub(n);
-                            list
-                        }
-                        Ok(None) => break,
-                        Err(ProtocolError::Storage(ref msg)) if msg == SYNC_LEASE_LOST_ERR => {
-                            report.remaining_pending =
-                                store.pending_non_conflict_sync_len().unwrap_or(1);
-                            return Ok((report, true));
-                        }
-                        Err(err) => return Err(err),
-                    }
-                } else {
-                    let res = match self
-                        .push_once_inner(store, Some(blobs), peek_epoch, now_epoch)
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(ProtocolError::Storage(ref msg)) if msg == SYNC_LEASE_LOST_ERR => {
-                            report.remaining_pending =
-                                store.pending_non_conflict_sync_len().unwrap_or(1);
-                            return Ok((report, true));
-                        }
-                        Err(err) => return Err(err),
-                    };
-                    budget = budget.saturating_sub(1);
-                    vec![res]
-                };
+                    .map(|step| Some(PushWave::from(step)))
+            };
+            let PushWave { steps, halted } = match wave {
+                Ok(Some(wave)) => wave,
+                Ok(None) => break,
+                Err(err) => PushWave {
+                    steps: Vec::new(),
+                    halted: Some(err),
+                },
+            };
+            if steps.is_empty() && halted.is_none() {
+                break;
+            }
+            budget = budget.saturating_sub(steps.len().max(1));
 
-            for internal in results {
+            // Record every step of the wave before acting on the first terminal outcome, so
+            // committed ID remaps and versions always reach the caller.
+            let mut terminal: Option<PushStepOutcome> = None;
+            for internal in steps {
+                // The wave goes on after a rejected item, so a later network, auth, certificate, or
+                // conflict stop replaces a `RetryScheduled` terminal.
+                let replaceable = matches!(
+                    terminal,
+                    None | Some(PushStepOutcome::RetryScheduled { .. })
+                );
                 match internal.outcome {
-                    PushStepOutcome::Idle => {
-                        budget = 0;
-                        break;
-                    }
+                    PushStepOutcome::Idle => budget = 0,
                     PushStepOutcome::Pushed { remapped_id, .. } => {
                         report.pushed_count += 1;
                         if let Some(pair) = remapped_id {
@@ -1100,60 +1337,122 @@ impl SyncEngine {
                         sequential_fallback = true;
                     }
                     PushStepOutcome::Conflict(info) => {
-                        report.conflicts.push(info);
-                        if internal.quarantined {
-                            continue;
+                        report.conflicts.push(info.clone());
+                        if !internal.quarantined && replaceable {
+                            terminal = Some(PushStepOutcome::Conflict(info));
                         }
-                        report.conflict = report.conflicts.first().cloned();
-                        report.pull = PullOutcome::DeferredPendingPush;
-                        report.remaining_pending =
-                            store.pending_non_conflict_sync_len().unwrap_or(1);
-                        return Ok((report, false));
                     }
-                    PushStepOutcome::RetryScheduled { error, .. } => {
-                        report.push_error = Some(error);
-                        report.remaining_pending =
-                            store.pending_non_conflict_sync_len().unwrap_or(1);
-                        return Ok((report, false));
+                    outcome @ PushStepOutcome::RetryScheduled { .. } => {
+                        if terminal.is_none() {
+                            terminal = Some(outcome);
+                        }
                     }
-                    PushStepOutcome::NetworkError { error, .. } => {
-                        report.network_error = Some(error);
-                        report.remaining_pending =
-                            store.pending_non_conflict_sync_len().unwrap_or(1);
-                        return Ok((report, false));
+                    outcome => {
+                        if replaceable {
+                            terminal = Some(outcome);
+                        }
                     }
-                    PushStepOutcome::UntrustedCertificate {
+                }
+            }
+
+            if let Some(err) = halted {
+                if is_lease_lost(&err) {
+                    report.remaining_pending = store.pending_non_conflict_sync_len().unwrap_or(1);
+                    return Ok((report, true));
+                }
+                return Err(err);
+            }
+            match terminal {
+                None => {}
+                Some(PushStepOutcome::RetryScheduled { error, .. }) => {
+                    report.push_error = Some(error);
+                    if only_rejected_items_remain(store) {
+                        return self.run_pull_stage(store, blobs, report, true).await;
+                    }
+                    report.remaining_pending = store.pending_non_conflict_sync_len().unwrap_or(1);
+                    return Ok((report, false));
+                }
+                Some(PushStepOutcome::UntrustedCertificate {
+                    host_port,
+                    fingerprint,
+                }) => {
+                    return Err(ProtocolError::UntrustedCertificate {
                         host_port,
                         fingerprint,
-                    } => {
-                        return Err(ProtocolError::UntrustedCertificate {
-                            host_port,
-                            fingerprint,
-                        });
+                    });
+                }
+                Some(outcome) => {
+                    match outcome {
+                        PushStepOutcome::Conflict(_) => {
+                            report.conflict = report.conflicts.first().cloned();
+                        }
+                        PushStepOutcome::NetworkError { error, .. } => {
+                            report.network_error = Some(error);
+                        }
+                        PushStepOutcome::AuthRequired => report.pull = PullOutcome::AuthRequired,
+                        _ => {}
                     }
-                    PushStepOutcome::AuthRequired => {
-                        report.pull = PullOutcome::AuthRequired;
-                        report.remaining_pending =
-                            store.pending_non_conflict_sync_len().unwrap_or(1);
-                        return Ok((report, false));
-                    }
+                    report.remaining_pending = store.pending_non_conflict_sync_len().unwrap_or(1);
+                    return Ok((report, false));
                 }
             }
         }
 
+        // While rejected items wait out their backoff the pull stays deferred: their next retry
+        // round, at most `MAX_BACKOFF_SECS` away, pulls. This bounds full pulls to the retry rate
+        // instead of the caller's polling rate.
+        self.run_pull_stage(store, blobs, report, false).await
+    }
+
+    /// Runs the pull stage of a cycle and folds its result into `report`. The second tuple field is
+    /// `true` when the sync lease was lost.
+    async fn run_pull_stage<S: NoteStore, B: BlobStore>(
+        &self,
+        store: &S,
+        blobs: &B,
+        mut report: SyncCycleReport,
+        allow_pending: bool,
+    ) -> Result<(SyncCycleReport, bool), ProtocolError> {
         report.conflict = report.conflicts.first().cloned();
-        let pull = match self.pull_snapshot(store, blobs).await {
-            Ok(p) => p,
-            Err(ProtocolError::Storage(ref msg)) if msg == SYNC_LEASE_LOST_ERR => {
-                report.remaining_pending = store.pending_non_conflict_sync_len().unwrap_or(0);
-                return Ok((report, true));
-            }
+        let mut lease_lost = false;
+        match self.pull_snapshot_inner(store, blobs, allow_pending).await {
+            Ok(pull) => report.pull = pull,
+            Err(err) if is_lease_lost(&err) => lease_lost = true,
+            Err(err) if err.is_network_error() => report.network_error = Some(err.to_string()),
             Err(err) => return Err(err),
-        };
-        if !matches!(report.pull, PullOutcome::AuthRequired) {
-            report.pull = pull;
         }
         report.remaining_pending = store.pending_non_conflict_sync_len().unwrap_or(0);
-        Ok((report, false))
+        Ok((report, lease_lost))
     }
+}
+
+/// Returns `true` when the queue is non-empty and the server already rejected every pushable item at
+/// least once. Returns `false` when an item was never tried, when the queue exceeds the scan limit,
+/// or when the store cannot protect queued entities during a pull.
+fn only_rejected_items_remain<S: NoteStore>(store: &S) -> bool {
+    store.supports_batch_push_commit()
+        && store
+            .list_eligible_sync_batch(i64::MAX, REJECTED_ITEM_SCAN_LIMIT)
+            .is_ok_and(|items| {
+                !items.is_empty()
+                    && items.len() < REJECTED_ITEM_SCAN_LIMIT
+                    && items.iter().all(|(item, _)| item.retry_count > 0)
+            })
+}
+
+/// Drops fetched notes whose notebook is queued for deletion, so a pull cannot bring them back.
+fn discard_notes_of_deleted_notebooks<S: NoteStore>(
+    store: &S,
+    notes: &mut Vec<Note>,
+) -> Result<(), ProtocolError> {
+    if notes.is_empty() {
+        return Ok(());
+    }
+    let deleted = store
+        .pending_notebook_deletions()
+        .map_err(|e| ProtocolError::Storage(e.to_string()))?;
+    if !deleted.is_empty() {
+        notes.retain(|n| !deleted.contains(&n.parent_id));
+    }
+    Ok(())
 }

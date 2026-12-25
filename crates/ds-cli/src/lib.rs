@@ -6,6 +6,7 @@ mod cmd_ai;
 mod cmd_io;
 mod cmd_note;
 mod cmd_org;
+mod cmd_web;
 mod mcp;
 mod mcp_tools;
 
@@ -104,14 +105,14 @@ const VALUE_FLAGS: &[&str] = &[
     "priority", "note", "due", "star", "comment", "add-subtask", "toggle-subtask",
     "remove-subtask", "max-push", "id", "kind", "base-url", "model", "name", "api-key",
     "api-key-env", "temperature", "max-tokens", "timeout-secs", "profile", "template", "system",
-    "description", "scope", "prompt", "action", "lang", "glossary", "locale",
+    "description", "scope", "prompt", "action", "lang", "glossary", "locale", "urls-file",
 ];
 
 const BOOL_FLAGS: &[&str] = &[
     "local-only", "compact", "help", "version", "include-archived", "include-subtags", "trash",
     "all-tags", "raw", "clear-tags", "clear-stack", "preset", "permanent", "inline", "starred",
     "star", "include-todos", "force", "activate", "apply", "prepend", "move-notebook", "save",
-    "bilingual", "plain", "create-note",
+    "bilingual", "plain", "create-note", "auto-assign", "no-ai", "no-summary", "no-tags",
 ];
 
 impl Args {
@@ -574,6 +575,7 @@ pub fn run_cli(raw_args: &[String], stdin_override: Option<&[u8]>) -> Result<(Cl
             | "sync"
             | "mcp"
             | "ai"
+            | "web"
     ) {
         return Err(CliError::usage(format!("unknown command: {cmd}")));
     }
@@ -598,6 +600,7 @@ pub fn run_cli(raw_args: &[String], stdin_override: Option<&[u8]>) -> Result<(Cl
         "import" => cmd_io::handle_import(&ctx, &mut args)?,
         "sync" => cmd_io::handle_sync(&ctx, &mut args)?,
         "ai" => cmd_ai::handle_ai(&ctx, &mut args)?,
+        "web" => cmd_web::handle_web(&ctx, &mut args)?,
         "mcp" => {
             args.finish(1)?;
             ctx.allow_stdin_dash = false;
@@ -688,7 +691,7 @@ fn cli_schema() -> Value {
         "global_flags": ["--data-dir <path>", "--local-only", "--compact", "-h|--help", "-V|--version"],
         "exit_codes": {
             "0": "OK",
-            "1": "INTERNAL_ERROR | READ_ONLY | NOTE_IN_TRASH",
+            "1": "INTERNAL_ERROR | READ_ONLY | NOTE_IN_TRASH | WEB_CLIP_FAILED",
             "2": "INVALID_ARGS | AMBIGUOUS_MATCH",
             "3": "ENCRYPTED_NOTE_FORBIDDEN",
             "4": "NOT_FOUND"
@@ -787,6 +790,11 @@ fn cli_schema() -> Value {
                 }
             },
             "mcp": "mcp",
+            "web": {
+                "subcommands": {
+                    "clip": "web clip <url>... [--urls-file <path|->] [--notebook <id-or-title> | --auto-assign] [--no-ai] [--no-summary] [--no-tags] [--prompt <text>] [--lang <lang>]"
+                }
+            },
             "ai": {
                 "subcommands": {
                     "config": "ai config show | set-provider --id <id> --kind <openai|anthropic|gemini|ollama> --base-url <url> --model <model> [--name <name>] [--api-key <key> | --api-key-env <VAR>] [--temperature <f32>] [--max-tokens <u32>] [--timeout-secs <u64>] [--activate] | set-local-only <true|false> | set-output-language <match|follow|code> | exclude-notebook <id-or-title> | unexclude-notebook <id-or-title> | exclude-tag <tag> | unexclude-tag <tag> | test [--profile <id>]",

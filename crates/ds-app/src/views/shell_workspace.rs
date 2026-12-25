@@ -739,6 +739,60 @@ impl DsNoteShell {
                 on_new_note: Box::new(|this, _, _, cx| {
                     this.state.create_new_note(false);
                     this.sync_editor_inputs_to_active_note(cx);
+                    this.focus_editor_body_on_next_render();
+                    cx.notify();
+                }),
+                on_body_blank_click: Box::new(|this, ev, w, cx| {
+                    let pos = ev.position;
+                    // Exactly two: a third click must not leave the view the second one entered.
+                    if ev.click_count == 2 && this.is_blank_editor_point(pos, cx) {
+                        cx.stop_propagation();
+                        this.toggle_zen_mode(cx);
+                        return;
+                    }
+                    if this.state.editor_mode != EditorMode::RichText {
+                        let on_source = match this.state.editor_mode {
+                            EditorMode::MarkdownEdit => true,
+                            EditorMode::MarkdownSplit => {
+                                this.editor_ui.md_split_edit_scroll.bounds().contains(&pos)
+                            }
+                            EditorMode::MarkdownPreview | EditorMode::RichText => false,
+                        };
+                        // The click also reaches the shell root, which ends any block selection.
+                        if on_source {
+                            this.editor_ui.md_input.update(cx, |inp, cx| {
+                                inp.move_to(inp.cursor_offset(), false, cx);
+                            });
+                        }
+                        return;
+                    }
+                    if this.is_beside_rich_text(pos.x) {
+                        // The shell root ends the edit and takes the focus.
+                        return;
+                    }
+                    if crate::views::editor::editor_body_click_hits_block(
+                        this.editor_ui.block_input.read(cx).focus_handle.is_focused(w),
+                        this.editor_ui.block_input.read(cx).last_bounds,
+                        &pos,
+                    ) {
+                        return;
+                    }
+                    let Some(target_idx) = rich_body_click_target(&this.state, this.editor_ui.active_block_idx)
+                    else {
+                        return;
+                    };
+                    cx.stop_propagation();
+                    this.editor_ui.active_block_idx = target_idx;
+                    this.editor_ui.active_table_cell = None;
+                    this.editor_ui.rich_selection = None;
+                    this.editor_ui.rich_drag_anchor = None;
+                    this.sync_multi_selection_flag(cx);
+                    this.dismiss_editor_popups(cx);
+                    this.sync_block_input_to_active(cx);
+                    this.editor_ui.block_input.update(cx, |inp, cx| {
+                        inp.move_to(inp.cursor_offset(), false, cx);
+                    });
+                    this.focus_active_editor_target(w, cx);
                     cx.notify();
                 }),
                 on_remove_tag: Box::new(|this, tag, cx| {
@@ -792,6 +846,17 @@ impl DsNoteShell {
                     cx.notify();
                 }),
                 on_select_block: Box::new(|this, idx, cell, ev, w, cx| {
+                    if cell.is_none()
+                        && this.state.editor_mode == EditorMode::RichText
+                        && !ev.modifiers.shift
+                        && ev.click_count == 2
+                        && this.is_beside_rich_text(ev.position.x)
+                    {
+                        this.editor_ui.gutter_press = None;
+                        this.editor_ui.rich_drag_anchor = None;
+                        this.toggle_zen_mode(cx);
+                        return;
+                    }
                     if cell.is_none() && ev.modifiers.shift {
                         if this.editor_ui.rich_drag_anchor.is_none() {
                             this.editor_ui.rich_drag_anchor = Some(this.editor_ui.active_block_idx);
@@ -799,6 +864,9 @@ impl DsNoteShell {
                         this.extend_rich_selection_to_block(idx, cx);
                         return;
                     }
+                    this.editor_ui.gutter_press = (this.state.editor_mode == EditorMode::RichText
+                        && this.is_beside_rich_text(ev.position.x))
+                    .then_some(ev.position);
                     this.editor_ui.rich_selection = None;
                     this.sync_multi_selection_flag(cx);
                     this.editor_ui.rich_drag_anchor = cell.is_none().then_some(idx);
@@ -1138,9 +1206,62 @@ fn notebook_drag_toast(res: &NotebookDragResult, locale: UiLocale) -> Option<Str
     }
 }
 
+pub(crate) fn rich_body_click_target(state: &AppState, active_block_idx: usize) -> Option<usize> {
+    let count = state.editor_doc.blocks.len();
+    if count == 0 {
+        return None;
+    }
+    let idx = active_block_idx.min(count - 1);
+    let is_nontext = |block: &RichBlock| {
+        matches!(
+            block,
+            RichBlock::Table { .. }
+                | RichBlock::HorizontalRule
+                | RichBlock::InlineImage { .. }
+                | RichBlock::InlinePdf { .. }
+        )
+    };
+    match state.editor_doc.block(idx) {
+        Some(block) if !is_nontext(block) => Some(idx),
+        _ => (0..count)
+            .rev()
+            .find(|&i| state.editor_doc.block(i).is_some_and(|b| !is_nontext(b))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rich_model::{InlineRun, RichDocument};
+    use std::sync::Arc;
+
+    #[test]
+    fn blank_editor_click_targets_editable_text_block() {
+        let mut state = AppState::with_demo_store();
+        state.create_new_note(false);
+        assert_eq!(rich_body_click_target(&state, 0), Some(0));
+
+        state.editor_doc = RichDocument {
+            blocks: vec![
+                Arc::new(RichBlock::HorizontalRule),
+                Arc::new(RichBlock::Paragraph {
+                    runs: vec![InlineRun::plain("body")],
+                    align: crate::rich_model::BlockAlign::Left,
+                    indent: 0,
+                }),
+            ],
+        };
+        assert_eq!(rich_body_click_target(&state, 0), Some(1));
+        assert_eq!(rich_body_click_target(&state, 99), Some(1));
+
+        state.editor_doc = RichDocument {
+            blocks: vec![Arc::new(RichBlock::Table {
+                rows: vec![vec!["cell".to_owned()]],
+                alignments: vec![crate::rich_model::BlockAlign::Left],
+            })],
+        };
+        assert_eq!(rich_body_click_target(&state, 0), None);
+    }
 
     #[test]
     fn sh7_tag_drop_preserves_dirty_edits_and_updates_active_note_tags() {

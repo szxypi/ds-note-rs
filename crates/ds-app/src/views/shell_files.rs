@@ -347,7 +347,7 @@ impl DsNoteShell {
         if let Some(new_mode) = apply_settings_action(&mut self.state, action) {
             self.theme = DsTheme::shared(new_mode);
             cx.set_global(DsTheme::from_mode(new_mode));
-            self.editor_ui.block_list_state.remeasure();
+            self.editor_ui.remeasure_blocks();
         }
         if is_close {
             self.ai_ui.clear_sensitive_inputs(cx);
@@ -456,6 +456,7 @@ impl DsNoteShell {
             );
         });
         self.ai_ui.sync_placeholders(loc, cx);
+        self.web_clip_ui.sync_placeholders(loc, cx);
     }
 
     pub(crate) fn sync_custom_font_input(&mut self, cx: &mut Context<Self>) {

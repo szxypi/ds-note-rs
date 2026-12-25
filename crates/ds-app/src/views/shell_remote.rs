@@ -1131,7 +1131,9 @@ impl DsNoteShell {
                                 };
                             }
                             SyncRunOutcome::PushDeferred { error } => {
-                                if !res.auto_merged_notes.is_empty() {
+                                if matches!(res.pull, PullOutcome::Completed(_)) {
+                                    shell.reconcile_post_pull(cx);
+                                } else if !res.auto_merged_notes.is_empty() {
                                     shell.cancel_async_note_list_load();
                                     shell.state.refresh_all();
                                     shell.reload_active_if_auto_merged(&res.auto_merged_notes, cx);

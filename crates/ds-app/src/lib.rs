@@ -58,3 +58,5 @@ pub mod theme_palettes;
 pub(crate) mod theme_palettes_immersive;
 pub mod tray;
 pub mod views;
+pub mod web_clip_ops;
+pub mod web_clip_state;

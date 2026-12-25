@@ -666,15 +666,7 @@ impl DsNoteShell {
                 shift_menu(&mut self.editor_ui.slash_menu, |m| &mut m.block_idx, shift);
                 shift_menu(&mut self.editor_ui.tag_suggest, |m| &mut m.block_idx, shift);
                 self.sync_popup_active_flag(cx);
-                if self.editor_ui.block_list_state.item_count() > stripped {
-                    self.editor_ui
-                        .block_list_state
-                        .splice(1..(1 + stripped), inserted);
-                } else {
-                    self.editor_ui
-                        .block_list_state
-                        .reset(self.editor_total_items());
-                }
+                self.sync_block_list();
                 if self.state.editor_mode != EditorMode::RichText {
                     let md = self.state.editor_markdown.clone();
                     self.editor_ui

@@ -7,6 +7,7 @@ use crate::rich_markdown_parse::{
 };
 use crate::rich_model::{BlockAlign, InlineRun, RichBlock, RichDocument};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 /// Converts a [`RichDocument`] to GitHub-Flavored Markdown.
 #[must_use]
@@ -182,33 +183,154 @@ fn write_runs_md(runs: &[InlineRun], out: &mut String) {
 /// Parses GitHub-Flavored Markdown into a [`RichDocument`].
 #[must_use]
 pub fn markdown_to_rich_doc(md: &str) -> RichDocument {
-    let norm = md.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = norm.split('\n').collect();
-    let mut doc = RichDocument::default();
-    let mut i = 0usize;
+    ParsedMarkdown::default().update(md)
+}
+
+/// A parsed Markdown source that can be re-parsed incrementally after an edit.
+#[derive(Debug, Clone, Default)]
+pub struct ParsedMarkdown {
+    /// Source with `\n` line endings.
+    source: String,
+    blocks: Vec<Arc<RichBlock>>,
+    /// 0-based source line on which each block starts.
+    starts: Vec<usize>,
+}
+
+impl ParsedMarkdown {
+    /// 0-based source line on which each block starts; empty for a blank source.
+    #[must_use]
+    pub fn block_lines(&self) -> &[usize] {
+        &self.starts
+    }
+
+    /// Parses `md`, re-parsing only the blocks around the text that differs from the last call.
+    ///
+    /// The result equals a full parse. Untouched blocks keep their `Arc` identity.
+    pub fn update(&mut self, md: &str) -> RichDocument {
+        let source = if memchr::memchr(b'\r', md.as_bytes()).is_some() {
+            md.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            md.to_owned()
+        };
+        let lines: Vec<&str> = source.split('\n').collect();
+        let (prefix, suffix) = common_affixes(self.source.as_bytes(), source.as_bytes());
+        let newlines = |s: &str| memchr::memchr_iter(b'\n', s.as_bytes()).count();
+        let first_changed = newlines(&source[..floor_char_boundary(&source, prefix)]);
+
+        // Restart one block above the edit: a block's kind also depends on the line below its first.
+        let keep = self.starts.partition_point(|&s| s <= first_changed).saturating_sub(2);
+        let from = if keep == 0 { 0 } else { self.starts[keep] };
+        let old_blocks = std::mem::take(&mut self.blocks);
+        let old_starts = std::mem::take(&mut self.starts);
+        self.blocks.extend_from_slice(&old_blocks[..keep]);
+        self.starts.extend_from_slice(&old_starts[..keep]);
+
+        // Every line after a newline inside the common suffix is unchanged through the end.
+        let old_line_count = if self.source.is_empty() { 1 } else { newlines(&self.source) + 1 };
+        let tail_start = ceil_char_boundary(&source, source.len() - suffix);
+        let first_stable = lines.len() - newlines(&source[tail_start..]);
+        let resync = |line: usize, blocks: &mut Vec<Arc<RichBlock>>, starts: &mut Vec<usize>| {
+            if line < first_stable {
+                return false;
+            }
+            let old_line = line + old_line_count - lines.len();
+            let Ok(ix) = old_starts.binary_search(&old_line) else {
+                return false;
+            };
+            blocks.extend_from_slice(&old_blocks[ix..]);
+            starts.extend(old_starts[ix..].iter().map(|s| s + lines.len() - old_line_count));
+            true
+        };
+        parse_blocks(&lines, from, &mut self.blocks, &mut self.starts, resync);
+        crate::rich_model::renumber_ordered_lists(&mut self.blocks);
+        self.source = source;
+        if self.blocks.is_empty() {
+            RichDocument::empty()
+        } else {
+            RichDocument { blocks: self.blocks.clone() }
+        }
+    }
+}
+
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    crate::text_input_utf16::clamp_char_boundary(s, idx)
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    while !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Lengths of the common prefix and of the common suffix after it.
+pub(crate) fn common_affixes(a: &[u8], b: &[u8]) -> (usize, usize) {
+    const CHUNK: usize = 64;
+    let max = a.len().min(b.len());
+    let mut prefix = 0;
+    while prefix + CHUNK <= max && a[prefix..prefix + CHUNK] == b[prefix..prefix + CHUNK] {
+        prefix += CHUNK;
+    }
+    prefix += a[prefix..max].iter().zip(&b[prefix..max]).take_while(|(x, y)| x == y).count();
+    let max = max - prefix;
+    let (a, b) = (&a[a.len() - max..], &b[b.len() - max..]);
+    let mut suffix = 0;
+    while suffix + CHUNK <= max
+        && a[max - suffix - CHUNK..max - suffix] == b[max - suffix - CHUNK..max - suffix]
+    {
+        suffix += CHUNK;
+    }
+    suffix += a[..max - suffix]
+        .iter()
+        .rev()
+        .zip(b[..max - suffix].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    (prefix, suffix)
+}
+
+/// Parses `lines[from..]` onto `blocks` and `starts`.
+///
+/// Between blocks, `resync(line, ..)` may append the remaining blocks itself and return `true`.
+fn parse_blocks(
+    lines: &[&str],
+    from: usize,
+    blocks: &mut Vec<Arc<RichBlock>>,
+    starts: &mut Vec<usize>,
+    resync: impl Fn(usize, &mut Vec<Arc<RichBlock>>, &mut Vec<usize>) -> bool,
+) {
     let mut para_buf: Vec<&str> = Vec::new();
-    let flush_para = |buf: &mut Vec<&str>, doc: &mut RichDocument| {
+    let mut line_start = from;
+    let mut i = from;
+    // Buffered paragraph lines are always the ones directly above line `end`.
+    let flush_para = |buf: &mut Vec<&str>, blocks: &mut Vec<Arc<RichBlock>>, starts: &mut Vec<usize>, end: usize| {
         if !buf.is_empty() {
+            starts.push(end - buf.len());
             let joined = buf.join("\n");
-            doc.push_block(RichBlock::Paragraph {
+            blocks.push(Arc::new(RichBlock::Paragraph {
                 runs: parse_inline_md(&joined),
                 align: BlockAlign::Left,
                 indent: 0,
-            });
+            }));
             buf.clear();
         }
     };
 
     while i < lines.len() {
+        starts.resize(blocks.len(), line_start);
+        if para_buf.is_empty() && resync(i, blocks, starts) {
+            return;
+        }
+        line_start = i;
         let line = lines[i];
         let trimmed = line.trim();
         if trimmed.is_empty() {
-            flush_para(&mut para_buf, &mut doc);
+            flush_para(&mut para_buf, blocks, starts, i);
             i += 1;
             continue;
         }
         if let Some((fence, fence_len, lang)) = parse_fence_open(trimmed) {
-            flush_para(&mut para_buf, &mut doc);
+            flush_para(&mut para_buf, blocks, starts, i);
             let mut code_lines = Vec::new();
             i += 1;
             while i < lines.len() && !is_fence_close(lines[i].trim(), fence, fence_len) {
@@ -218,46 +340,46 @@ pub fn markdown_to_rich_doc(md: &str) -> RichDocument {
             if i < lines.len() {
                 i += 1;
             }
-            doc.push_block(RichBlock::CodeBlock {
+            blocks.push(Arc::new(RichBlock::CodeBlock {
                 language: lang.to_owned(),
                 code: code_lines.join("\n"),
-            });
+            }));
             continue;
         }
         if is_hr_line(trimmed) {
-            flush_para(&mut para_buf, &mut doc);
-            doc.push_block(RichBlock::HorizontalRule);
+            flush_para(&mut para_buf, blocks, starts, i);
+            blocks.push(Arc::new(RichBlock::HorizontalRule));
             i += 1;
             continue;
         }
         if let Some((lvl, rest)) = parse_heading_line(trimmed) {
-            flush_para(&mut para_buf, &mut doc);
-            doc.push_block(RichBlock::Heading {
+            flush_para(&mut para_buf, blocks, starts, i);
+            blocks.push(Arc::new(RichBlock::Heading {
                 level: lvl,
                 runs: parse_inline_md(rest),
                 align: BlockAlign::Left,
-            });
+            }));
             i += 1;
             continue;
         }
         if let Some((alt, ref_id)) = parse_notestation_img(trimmed) {
-            flush_para(&mut para_buf, &mut doc);
-            doc.push_block(RichBlock::InlineImage {
+            flush_para(&mut para_buf, blocks, starts, i);
+            blocks.push(Arc::new(RichBlock::InlineImage {
                 ref_id,
                 alt,
                 width_px: None,
-            });
+            }));
             i += 1;
             continue;
         }
         if let Some((filename, pdf_ref)) = parse_notestation_pdf(trimmed) {
-            flush_para(&mut para_buf, &mut doc);
-            doc.push_block(RichBlock::InlinePdf { pdf_ref, filename });
+            flush_para(&mut para_buf, blocks, starts, i);
+            blocks.push(Arc::new(RichBlock::InlinePdf { pdf_ref, filename }));
             i += 1;
             continue;
         }
         if line.contains('|') && i + 1 < lines.len() && is_table_sep(lines[i + 1]) {
-            flush_para(&mut para_buf, &mut doc);
+            flush_para(&mut para_buf, blocks, starts, i);
             let alignments = parse_table_alignments(lines[i + 1]).unwrap_or_default();
             let mut rows = vec![split_table_row(line)];
             i += 2;
@@ -265,11 +387,11 @@ pub fn markdown_to_rich_doc(md: &str) -> RichDocument {
                 rows.push(split_table_row(lines[i]));
                 i += 1;
             }
-            doc.push_block(RichBlock::table_from_rows(rows, alignments));
+            blocks.push(Arc::new(RichBlock::table_from_rows(rows, alignments)));
             continue;
         }
         if trimmed.starts_with('>') {
-            flush_para(&mut para_buf, &mut doc);
+            flush_para(&mut para_buf, blocks, starts, i);
             let mut qlines = Vec::new();
             while i < lines.len() {
                 let qt = lines[i].trim();
@@ -280,17 +402,17 @@ pub fn markdown_to_rich_doc(md: &str) -> RichDocument {
                     break;
                 }
             }
-            doc.push_block(RichBlock::Blockquote {
+            blocks.push(Arc::new(RichBlock::Blockquote {
                 text: qlines.join("\n"),
-            });
+            }));
             continue;
         }
         if let Some((checked, text)) = parse_checklist_line(trimmed) {
-            flush_para(&mut para_buf, &mut doc);
-            doc.push_block(RichBlock::ChecklistItem {
+            flush_para(&mut para_buf, blocks, starts, i);
+            blocks.push(Arc::new(RichBlock::ChecklistItem {
                 checked,
                 text: text.to_owned(),
-            });
+            }));
             i += 1;
             continue;
         }
@@ -302,39 +424,97 @@ pub fn markdown_to_rich_doc(md: &str) -> RichDocument {
             .or_else(|| after_indent.strip_prefix("* "))
             .or_else(|| after_indent.strip_prefix("+ "))
         {
-            flush_para(&mut para_buf, &mut doc);
-            doc.push_block(RichBlock::BulletItem {
+            flush_para(&mut para_buf, blocks, starts, i);
+            blocks.push(Arc::new(RichBlock::BulletItem {
                 runs: parse_inline_md(rest),
                 indent,
-            });
+            }));
             i += 1;
             continue;
         }
         if let Some((idx, rest)) = parse_ordered_line(after_indent) {
-            flush_para(&mut para_buf, &mut doc);
-            doc.push_block(RichBlock::OrderedItem {
+            flush_para(&mut para_buf, blocks, starts, i);
+            blocks.push(Arc::new(RichBlock::OrderedItem {
                 index: idx,
                 runs: parse_inline_md(rest),
                 indent,
-            });
+            }));
             i += 1;
             continue;
         }
         para_buf.push(line);
         i += 1;
     }
-    flush_para(&mut para_buf, &mut doc);
-    if doc.blocks.is_empty() {
-        RichDocument::empty()
-    } else {
-        crate::rich_model::renumber_ordered_lists(&mut doc.blocks);
-        doc
-    }
+    starts.resize(blocks.len(), line_start);
+    flush_para(&mut para_buf, blocks, starts, i);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_lines_match_every_block_kind() {
+        let md = "p1\np1b\n# h\n\n- a\npara\n```\ncode\n\n```\n> q1\n> q2\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\ntail";
+        let mut parsed = ParsedMarkdown::default();
+        let doc = parsed.update(md);
+        assert_eq!(parsed.block_lines(), [0, 2, 4, 5, 6, 10, 12, 16, 17]);
+        assert_eq!(doc.blocks.len(), parsed.block_lines().len());
+    }
+
+    /// Applies random line-level and character-level edits and checks each against a full parse.
+    #[test]
+    fn incremental_update_equals_full_parse_for_random_edits() {
+        const PIECES: [&str; 22] = [
+            "", "para 文本", "a | b", "|---|---|", "| 1 | 2 |", "```", "````rs", "~~~", "> quote",
+            ">", "- item", "  * nested", "1. one", "7. seven", "- [ ] todo", "- [x] done", "---",
+            "# head", "- x | y", "> q | r", "tail 🚀\r\nnext", "   ",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut rnd = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for _ in 0..60 {
+            let mut lines: Vec<String> =
+                (0..rnd(30)).map(|_| PIECES[rnd(PIECES.len())].to_owned()).collect();
+            let mut parsed = ParsedMarkdown::default();
+            parsed.update(&lines.join("\n"));
+            for _ in 0..60 {
+                let at = rnd(lines.len() + 1);
+                match rnd(4) {
+                    0 => lines.insert(at, PIECES[rnd(PIECES.len())].to_owned()),
+                    1 if at < lines.len() => {
+                        lines.remove(at);
+                    }
+                    2 if at < lines.len() => lines[at] = PIECES[rnd(PIECES.len())].to_owned(),
+                    _ if at < lines.len() => {
+                        if lines[at].pop().is_none() {
+                            lines[at].push('`');
+                        }
+                    }
+                    _ => lines.push("|---|---|".to_owned()),
+                }
+                let md = lines.join("\n");
+                let doc = parsed.update(&md);
+                let mut fresh = ParsedMarkdown::default();
+                assert_eq!(doc, fresh.update(&md), "{md:?}");
+                assert_eq!(parsed.block_lines(), fresh.block_lines(), "{md:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_update_keeps_untouched_blocks_shared() {
+        let mut parsed = ParsedMarkdown::default();
+        let md: String = (0..200).map(|i| format!("para {i}\n\n")).collect();
+        let before = parsed.update(&md);
+        let after = parsed.update(&md.replace("para 100\n", "para 100 edited\n"));
+        let shared = before.blocks.iter().zip(&after.blocks).filter(|(a, b)| Arc::ptr_eq(a, b)).count();
+        assert!(shared >= 198, "{shared}");
+    }
 
     #[test]
     fn markdown_round_trip_covers_all_blocks_inline_cjk_and_images() {

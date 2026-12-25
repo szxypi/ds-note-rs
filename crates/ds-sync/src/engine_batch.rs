@@ -16,7 +16,7 @@ use crate::endpoints::{
 use crate::endpoints_misc::{
     smart_create_params, smart_set_params, tag_delete_params, tag_set_params, todo_delete_params,
 };
-use crate::engine::{PushStepInternal, PushStepOutcome, SyncEngine};
+use crate::engine::{PushStepInternal, PushStepOutcome, PushWave, SyncEngine};
 use crate::engine_push::{PreExecuted, PushDispatchResult, dispatch_push_item_pre};
 use ds_types::{
     BlobStore, Note, NoteSortBy, NoteStore, NoteSyncBase, Notebook, ObjectId, ProtocolError,
@@ -48,7 +48,7 @@ pub(crate) async fn run_parallel_push_wave<S, B>(
     peek_epoch: i64,
     now_epoch: i64,
     max_items: usize,
-) -> Result<Option<Vec<PushStepInternal>>, ProtocolError>
+) -> Result<Option<PushWave>, ProtocolError>
 where
     S: NoteStore,
     B: BlobStore,
@@ -57,7 +57,7 @@ where
         let out = engine
             .push_once_inner(store, Some(blobs), peek_epoch, now_epoch)
             .await?;
-        return Ok(Some(vec![out]));
+        return Ok(Some(out.into()));
     }
     let limit = max_items.min(PUSH_WAVE_SIZE);
     let batch = store
@@ -74,7 +74,7 @@ where
         let internal = engine
             .push_item_on_store(store, Some(blobs), &item, rev, peek_epoch, now_epoch, true)
             .await?;
-        return Ok(Some(vec![internal]));
+        return Ok(Some(internal.into()));
     }
 
     let client = engine.client().clone();
@@ -89,7 +89,9 @@ where
     }
 
     // Execute compound batches concurrently (up to 8 in flight, 40 subcalls each).
-    let mut pre_map = execute_compound_plan(&client, &pre_plans).await?;
+    let mut pre_map = engine
+        .hold_lease_for_write(store, execute_compound_plan(&client, &pre_plans))
+        .await?;
 
     let stream = futures_util::stream::iter(batch.into_iter().map(|(item, rev)| {
         let client = client.clone();
@@ -107,10 +109,9 @@ where
         }
     }));
     use futures_util::StreamExt;
-    let mut ordered: Vec<WaveItemResult> =
-        futures_util::stream::StreamExt::buffer_unordered(stream, PUSH_WAVE_SIZE)
-            .collect()
-            .await;
+    let mut ordered: Vec<WaveItemResult> = engine
+        .hold_lease_for_write(store, stream.buffer_unordered(PUSH_WAVE_SIZE).collect())
+        .await;
     ordered.sort_by_key(|r| r.item.id);
 
     // Pre-check lease before committing a batch of side-effects; if another runner stole it,
@@ -234,20 +235,25 @@ where
                 fingerprint,
             } = err
             {
-                return Err(ProtocolError::UntrustedCertificate {
-                    host_port: host_port.clone(),
-                    fingerprint: fingerprint.clone(),
-                });
+                return Ok(halted_wave(
+                    outcomes,
+                    ProtocolError::UntrustedCertificate {
+                        host_port: host_port.clone(),
+                        fingerprint: fingerprint.clone(),
+                    },
+                ));
             }
             if matches!(err, ProtocolError::CertificatePinMismatch { .. }) {
-                return Err(err.clone());
+                return Ok(halted_wave(outcomes, err.clone()));
             }
         }
 
-        let Some((cur, cur_rev)) = find_item_in_store(store, item.id, peek_epoch)? else {
-            continue;
+        let (cur, cur_rev) = match find_item_in_store(store, item.id, peek_epoch) {
+            Ok(Some(found)) => found,
+            Ok(None) => continue,
+            Err(err) => return Ok(halted_wave(outcomes, err)),
         };
-        let internal = engine
+        let replayed = engine
             .push_item_on_store(
                 store,
                 Some(blobs),
@@ -257,10 +263,16 @@ where
                 now_epoch,
                 true,
             )
-            .await?;
+            .await;
+        let internal = match replayed {
+            Ok(step) => step,
+            Err(err) => return Ok(halted_wave(outcomes, err)),
+        };
         match &internal.outcome {
             PushStepOutcome::Idle => break,
-            PushStepOutcome::Pushed { .. } | PushStepOutcome::Superseded { .. } => {
+            PushStepOutcome::Pushed { .. }
+            | PushStepOutcome::Superseded { .. }
+            | PushStepOutcome::RetryScheduled { .. } => {
                 outcomes.push(internal);
             }
             PushStepOutcome::Conflict(_) => {
@@ -270,9 +282,7 @@ where
                     stop_failures = true;
                 }
             }
-            PushStepOutcome::RetryScheduled { .. }
-            | PushStepOutcome::NetworkError { .. }
-            | PushStepOutcome::AuthRequired => {
+            PushStepOutcome::NetworkError { .. } | PushStepOutcome::AuthRequired => {
                 outcomes.push(internal);
                 stop_failures = true;
             }
@@ -280,15 +290,26 @@ where
                 host_port,
                 fingerprint,
             } => {
-                return Err(ProtocolError::UntrustedCertificate {
+                let err = ProtocolError::UntrustedCertificate {
                     host_port: host_port.clone(),
                     fingerprint: fingerprint.clone(),
-                });
+                };
+                return Ok(halted_wave(outcomes, err));
             }
         }
     }
 
-    Ok(Some(outcomes))
+    Ok(Some(PushWave {
+        steps: outcomes,
+        halted: None,
+    }))
+}
+
+fn halted_wave(steps: Vec<PushStepInternal>, err: ProtocolError) -> Option<PushWave> {
+    Some(PushWave {
+        steps,
+        halted: Some(err),
+    })
 }
 
 fn find_item_in_store<S: NoteStore>(
@@ -1135,5 +1156,37 @@ mod tests {
         assert!(out.is_some());
         let got = store.get_smart_notebook(&ObjectId::from("1026_SM_REMOTE")).unwrap().unwrap();
         assert_eq!(got.link_id.as_deref(), Some("LID999"));
+    }
+
+    #[tokio::test]
+    async fn lease_keepalive_renews_in_flight_and_reports_loss_to_reads_only() {
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ds_storage::SqliteNoteStore::open(tmp.path().join("lease.db")).unwrap();
+        let now = crate::engine::wall_clock_epoch();
+        // The lease is already expired, so only a renewal can keep the other runner out.
+        assert!(store.try_acquire_sync_lease("a", now - 1_000, 1).unwrap());
+        let verifier = Arc::new(crate::tls::TofuCertVerifier::new(Arc::new(crate::tls::MemoryPinStore::new()), None));
+        let client = crate::api::SynoClient::new("http://127.0.0.1:1", verifier).unwrap();
+        let engine = SyncEngine::new(client)
+            .with_sync_lease("a", 60)
+            .with_keepalive_interval(Duration::from_millis(10));
+        let slow = || async {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            7
+        };
+        assert_eq!(engine.hold_lease_for_write(&store, slow()).await, 7);
+        assert!(!store.try_acquire_sync_lease("b", now, 60).unwrap());
+
+        store.release_sync_lease("a").unwrap();
+        assert!(store.try_acquire_sync_lease("b", now, 60).unwrap());
+        let engine = engine.with_sync_lease("a", 60);
+        let lost = engine
+            .hold_lease_for_read(&store, std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        assert!(lost.to_string().contains(crate::engine::SYNC_LEASE_LOST_ERR));
+        assert_eq!(engine.hold_lease_for_write(&store, slow()).await, 7);
     }
 }

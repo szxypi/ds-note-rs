@@ -75,7 +75,7 @@ pub fn render_todo_row<T: 'static>(
                 .h(px(17.0))
                 .rounded(px(4.0))
                 .border_1()
-                .border_color(if todo.done { theme.primary } else { theme.border })
+                .border_color(if todo.done { theme.primary } else { theme.control_border })
                 .bg(if todo.done { theme.primary } else { theme.editor_bg })
                 .flex()
                 .items_center()

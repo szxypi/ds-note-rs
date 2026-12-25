@@ -270,6 +270,7 @@ impl DsNoteShell {
                         self.dialog_ui.clear_sensitive_inputs(cx);
                         self.state.active_modal = None;
                         self.sync_editor_inputs_to_active_note(cx);
+                        self.focus_editor_body_on_next_render();
                         self.show_toast(self.state.locale.pick("Encrypted note created", "已创建加密笔记"), false, cx);
                         self.schedule_auto_sync(cx);
                     }

@@ -141,8 +141,7 @@ pub fn render_rich_block<T: 'static>(
     let ctx_wrap = on_context_menu.clone();
     let mut active_bg = theme.primary_soft;
     active_bg.a = active_bg.a.min(0.42);
-    let mut multi_bg = theme.primary;
-    multi_bg.a = 0.24;
+    let multi_bg = theme.selection_bg(true);
     let gutter_pad = if style.show_gutter {
         RICH_BLOCK_GUTTER_PAD
     } else {
@@ -161,7 +160,7 @@ pub fn render_rich_block<T: 'static>(
         .rounded(px(6.0))
         .when(style.focus_dimmed, |el| el.opacity(0.42))
         .bg(if style.highlight_match {
-            theme.warning_soft
+            theme.match_bg(false)
         } else if style.multi_selected && !is_active {
             multi_bg
         } else if is_active && active_table_cell.is_none() {
@@ -441,7 +440,7 @@ pub fn render_rich_block<T: 'static>(
                             .flex_none()
                             .rounded(px(4.0))
                             .border_1()
-                            .border_color(if *checked { theme.primary } else { theme.border })
+                            .border_color(if *checked { theme.primary } else { theme.control_border })
                             .bg(if *checked { theme.primary } else { theme.editor_bg })
                             .flex()
                             .items_center()

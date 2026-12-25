@@ -44,6 +44,13 @@ pub(crate) fn attach_shell_subscriptions(
                 cx.notify();
             }
         }),
+        // Zen shows the focused block in a virtualized list. Once it scrolls out of view, keys such
+        // as Esc reach the shell only if the shell takes over the focus.
+        cx.on_focus_lost(window, |shell, win, cx| {
+            if shell.state.is_zen() {
+                shell.focus_handle.focus(win, cx);
+            }
+        }),
         cx.observe_window_activation(window, |shell, win, cx| {
             if !win.is_window_active() {
                 shell.cancel_block_quick_edit(Some(win), cx);
@@ -271,8 +278,8 @@ pub(crate) fn attach_shell_subscriptions(
                         this.sync_popup_active_flag(cx);
                         this.editor_ui.active_block_idx = next_idx;
                         this.editor_ui.active_table_cell = table_target_cell;
-                        this.editor_ui.block_list_state.reset(this.editor_total_items());
-                        this.editor_ui.block_list_state.scroll_to_reveal_item(next_idx + 1);
+                        this.sync_block_list();
+                        this.editor_ui.block_list.reveal_block(next_idx);
                         this.sync_block_input_to_active(cx);
                         if table_target_cell.is_some() {
                             this.editor_ui.pending_focus_block_input = true;
@@ -413,8 +420,8 @@ pub(crate) fn attach_shell_subscriptions(
                     this.sync_popup_active_flag(cx);
                     this.editor_ui.active_block_idx = next_idx;
                     this.editor_ui.active_table_cell = None;
-                    this.editor_ui.block_list_state.reset(this.editor_total_items());
-                    this.editor_ui.block_list_state.scroll_to_reveal_item(next_idx + 1);
+                    this.sync_block_list();
+                    this.editor_ui.block_list.reveal_block(next_idx);
                     this.sync_block_input_to_active(cx);
                     ent.update(cx, |inp, cx| inp.set_cursor(next_cursor, cx));
                     this.schedule_autosave(cx);
@@ -537,6 +544,8 @@ pub(crate) fn attach_shell_subscriptions(
                     this.md_preview_debounce_task = None;
                 }
                 this.schedule_autosave(cx);
+                // The status bar, word count, and outline live in the shell-observed cached editor
+                // pane, so they only refresh when the shell is notified.
                 cx.notify();
             }
             TextInputEvent::PasteImage { bytes, ext } => {
@@ -715,7 +724,7 @@ impl DsNoteShell {
             let md = self.state.editor_markdown.clone();
             self.editor_ui.md_input.update(cx, |inp, cx| inp.set_text(md, cx));
         }
-        self.editor_ui.block_list_state.reset(self.editor_total_items());
+        self.sync_block_list();
         if crate::pdf_render::is_pdf_attachment(&att.mime_type, &att.filename) {
             self.request_pdf_inline_preview(&att.file_id, 0, cx);
         }
@@ -739,7 +748,7 @@ impl DsNoteShell {
             }
             let md = self.state.editor_markdown.clone();
             self.editor_ui.md_input.update(cx, |inp, cx| inp.set_text(md, cx));
-            self.editor_ui.block_list_state.reset(self.editor_total_items());
+            self.sync_block_list();
             self.sync_block_input_to_active(cx);
             self.schedule_autosave(cx);
             cx.notify();

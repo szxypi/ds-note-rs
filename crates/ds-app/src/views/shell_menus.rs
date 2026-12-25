@@ -248,7 +248,7 @@ impl DsNoteShell {
                 let has_stack = nb.and_then(|n| n.stack.as_ref()).is_some();
                 let is_arch = nb.is_some_and(|n| n.archive);
                 let is_preset = nb.is_some_and(|n| n.preset);
-                let n_items = 4 + usize::from(has_stack) + usize::from(!is_arch) + usize::from(!is_preset);
+                let n_items = 4 + usize::from(has_stack) + usize::from(!is_arch) * 2 + usize::from(!is_preset);
                 if is_preset {
                     34.0 * n_items as f32 + 12.0
                 } else {
@@ -290,7 +290,8 @@ impl DsNoteShell {
 
         match &ctx.target {
             SidebarContextTarget::Notebook(nb_id) => {
-                let (id1, id2, id3, id4, id5, id6, id7) = (
+                let (id1, id2, id3, id4, id5, id6, id7, id8) = (
+                    nb_id.clone(),
                     nb_id.clone(),
                     nb_id.clone(),
                     nb_id.clone(),
@@ -340,22 +341,40 @@ impl DsNoteShell {
                     })));
                 }
                 if !is_arch {
-                    menu = menu.child(ctx_item(
-                        "sb-ai-batch-nb",
-                        "icons/sparkles.svg",
-                        crate::ai_i18n::ai_t(locale, crate::ai_i18n::AiText::BatchMenuNotebook),
-                        false,
-                        theme,
-                        cx.listener(move |this, _, _, cx| {
-                            this.sidebar_context_menu = None;
-                            this.handle_ai_action(
-                                crate::ai_state::AiAction::OpenBatch(
-                                    crate::ai_state::BatchAiScope::Notebook(id7.clone()),
-                                ),
-                                cx,
-                            );
-                        }),
-                    ));
+                    menu = menu
+                        .child(ctx_item(
+                            "sb-web-clip-nb",
+                            "icons/globe.svg",
+                            locale.pick("Clip Web Page Here...", "整理网页到此记事本..."),
+                            false,
+                            theme,
+                            cx.listener(move |this, _, w, cx| {
+                                this.sidebar_context_menu = None;
+                                this.open_web_clip_modal(
+                                    Some(crate::web_clip_state::WebClipDestination::Notebook(
+                                        id8.clone(),
+                                    )),
+                                    w,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(ctx_item(
+                            "sb-ai-batch-nb",
+                            "icons/sparkles.svg",
+                            crate::ai_i18n::ai_t(locale, crate::ai_i18n::AiText::BatchMenuNotebook),
+                            false,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.sidebar_context_menu = None;
+                                this.handle_ai_action(
+                                    crate::ai_state::AiAction::OpenBatch(
+                                        crate::ai_state::BatchAiScope::Notebook(id7.clone()),
+                                    ),
+                                    cx,
+                                );
+                            }),
+                        ));
                 }
                 menu = menu
                     .child(ctx_item("sb-arch-nb", "icons/archive.svg", if is_arch { locale.pick("Unarchive", "取消归档") } else { locale.pick("Archive", "归档") }, false, theme, cx.listener(move |this, _, _, cx| {

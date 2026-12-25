@@ -15,6 +15,7 @@ pub mod prompts;
 pub mod prompts_i18n;
 pub mod provider;
 pub mod tasks;
+pub mod web_clip;
 
 pub use config::{
     AiExclusionMatcher, GENERIC_AI_API_KEY_ENV, VAULT_API_KEY_PREFIX,
@@ -55,4 +56,12 @@ pub use tasks::{
     suggest_tags_and_notebook, suggest_tags_and_notebook_with_context, summarize_note,
     summarize_note_with_context, synthesize_notes, synthesize_notes_with_context, translate_note,
     translate_text,
+};
+pub use web_clip::{
+    AiOrganizedWebNote, DEFAULT_WEB_FETCH_TIMEOUT_SECS, DEFAULT_WEB_MAX_REDIRECTS,
+    ExtractedWebPage, MAX_WEB_CONTENT_CHARS, MAX_WEB_FETCH_BYTES, ParsedWebUrls, WebFetchConfig,
+    WebOrganizeDestination, WebOrganizeOptions, build_fallback_organized_note,
+    build_web_http_client, build_web_note_markdown, extract_webpage_content, fetch_webpage,
+    fetch_webpage_with_client, filter_ai_candidate_notebooks, organize_webpage_with_context,
+    parse_web_urls, sanitize_url_for_display, validate_web_url,
 };

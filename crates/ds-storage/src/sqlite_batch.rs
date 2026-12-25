@@ -194,6 +194,8 @@ pub(crate) fn delete_note_in_tx(
     })
 }
 
+/// Upserts a pull batch. With `prune_stale` the slices are the full server snapshot, so
+/// `pruned_note_ids` and synced collection rows missing from the slices are deleted as well.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_pull_snapshot_batch_with_tokens_in_tx(
     tx: &Transaction<'_>,
@@ -206,10 +208,11 @@ pub(crate) fn apply_pull_snapshot_batch_with_tokens_in_tx(
     todos: &[Todo],
     pruned_note_ids: &[ObjectId],
     preserve_pending: bool,
+    prune_stale: bool,
     capture_index_fields: bool,
 ) -> Result<BatchBlobEffects, StorageError> {
     let protected = if preserve_pending {
-        sync_queue::pending_source_ids_in_tx(tx)?
+        sync_queue::pending_source_ids(tx)?
     } else {
         HashSet::new()
     };
@@ -222,8 +225,10 @@ pub(crate) fn apply_pull_snapshot_batch_with_tokens_in_tx(
         }
     }
     for tag in tags {
-        upsert_tag_in_tx(tx, tag)?;
-        effects.touched_collections = true;
+        if !protected.contains(tag.tag_id.0.as_str()) {
+            upsert_tag_in_tx(tx, tag)?;
+            effects.touched_collections = true;
+        }
     }
 
     let now = now_unix_secs();
@@ -263,6 +268,10 @@ pub(crate) fn apply_pull_snapshot_batch_with_tokens_in_tx(
             upsert_todo_in_tx(tx, td)?;
             effects.touched_collections = true;
         }
+    }
+
+    if !prune_stale {
+        return Ok(effects);
     }
 
     for note_id in pruned_note_ids {

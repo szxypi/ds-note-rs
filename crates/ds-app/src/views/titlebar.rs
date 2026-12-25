@@ -75,24 +75,13 @@ pub fn render_titlebar(
     on_close_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let fg = if is_active { theme.text } else { theme.muted };
-    let hover_bg = theme.control_hover_bg;
-
     let left_pad = if cfg!(target_os = "macos") {
         px(78.0)
     } else {
         px(16.0)
     };
-
-    let controls_el = if cfg!(target_os = "macos") {
-        div().into_any_element()
-    } else if cfg!(target_os = "windows") {
-        render_windows_caption_controls(is_maximized, fg, hover_bg, theme).into_any_element()
-    } else if matches!(decorations, Decorations::Client { .. }) {
-        render_linux_caption_controls(is_maximized, fg, hover_bg, theme, on_close_click)
-            .into_any_element()
-    } else {
-        div().into_any_element()
-    };
+    let controls_el =
+        render_caption_controls(is_active, is_maximized, decorations, theme, on_close_click);
 
     div()
         .id("ds-window-titlebar")
@@ -129,6 +118,57 @@ pub fn render_titlebar(
         )
         .child(commands)
         .child(controls_el)
+}
+
+/// Title bar of the Zen reading view: a drag area, the exit button and the caption controls.
+pub(crate) fn render_zen_titlebar(
+    is_active: bool,
+    is_maximized: bool,
+    decorations: Decorations,
+    exit_button: impl IntoElement,
+    theme: &DsTheme,
+    on_close_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id("ds-zen-titlebar")
+        .w_full()
+        // The macOS traffic lights are positioned for this height.
+        .h(px(56.0))
+        .bg(theme.editor_bg)
+        .flex()
+        .items_center()
+        .flex_none()
+        .child(drag_region("titlebar-zen-drag").flex_1().min_w_0())
+        .child(div().flex_none().mr_2().child(exit_button))
+        .child(render_caption_controls(
+            is_active,
+            is_maximized,
+            decorations,
+            theme,
+            on_close_click,
+        ))
+}
+
+/// Caption buttons for the current platform; macOS draws its own traffic lights.
+fn render_caption_controls(
+    is_active: bool,
+    is_maximized: bool,
+    decorations: Decorations,
+    theme: &DsTheme,
+    on_close_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    let fg = if is_active { theme.text } else { theme.muted };
+    let hover_bg = theme.control_hover_bg;
+    if cfg!(target_os = "macos") {
+        div().into_any_element()
+    } else if cfg!(target_os = "windows") {
+        render_windows_caption_controls(is_maximized, fg, hover_bg, theme).into_any_element()
+    } else if matches!(decorations, Decorations::Client { .. }) {
+        render_linux_caption_controls(is_maximized, fg, hover_bg, theme, on_close_click)
+            .into_any_element()
+    } else {
+        div().into_any_element()
+    }
 }
 
 fn render_windows_caption_controls(

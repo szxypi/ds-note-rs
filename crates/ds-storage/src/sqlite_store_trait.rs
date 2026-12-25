@@ -479,6 +479,7 @@ impl NoteStore for SqliteNoteStore {
             todos,
             pruned_note_ids,
             false,
+            true,
         )
     }
 
@@ -501,7 +502,38 @@ impl NoteStore for SqliteNoteStore {
             todos,
             pruned_note_ids,
             true,
+            true,
         )
+    }
+
+    fn apply_pull_notes_partial(
+        &self,
+        notebooks: &[Notebook],
+        notes: &[Note],
+        tags: &[Tag],
+    ) -> Result<bool, StorageError> {
+        self.apply_pull_snapshot_batch_inner(
+            notebooks,
+            notes,
+            tags,
+            &[],
+            &[],
+            &[],
+            &[],
+            true,
+            false,
+        )?;
+        Ok(true)
+    }
+
+    fn pending_sync_sources(&self) -> Result<std::collections::HashSet<String>, StorageError> {
+        sync_queue::pending_source_ids(&*self.lock_conn()?)
+    }
+
+    fn pending_notebook_deletions(
+        &self,
+    ) -> Result<std::collections::HashSet<ObjectId>, StorageError> {
+        sync_queue::pending_notebook_deletions(&*self.lock_conn()?)
     }
 
     fn list_note_sync_meta(
@@ -941,6 +973,7 @@ impl SqliteNoteStore {
         todos: &[Todo],
         pruned_note_ids: &[ObjectId],
         preserve_pending: bool,
+        prune_stale: bool,
     ) -> Result<(), StorageError> {
         let precomputed_fts = crate::sqlite_batch::precompute_note_fts_batch(notes);
         let mut conn = self.lock_conn()?;
@@ -959,6 +992,7 @@ impl SqliteNoteStore {
             todos,
             pruned_note_ids,
             preserve_pending,
+            prune_stale,
             capture,
         )?;
         tx.commit().map_err(db_err)?;

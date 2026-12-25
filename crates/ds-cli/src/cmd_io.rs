@@ -595,6 +595,7 @@ fn sync_run_result_json(ctx: &CliCtx, res: &SyncRunResult) -> serde_json::Value 
                 "notebooks_seen": stats.notebooks_seen,
                 "notes_seen": stats.notes_seen,
                 "notes_fetched": stats.notes_fetched,
+                "notes_skipped": stats.notes_skipped,
                 "notes_deleted": stats.notes_deleted,
             }),
         },

@@ -123,7 +123,7 @@ fn push_inline_runs(line: &str, start: usize, end: usize, b: SpanStyle<'_>, them
         {
             push_run(out, plain..i, b);
             let (is, ie) = (i + d.len(), i + d.len() + ce);
-            delim.bg = (d == "==").then_some(theme.warning_soft);
+            delim.bg = (d == "==").then_some(theme.mark_bg());
             let w = if matches!(d, "***" | "**" | "__") { FontWeight::BOLD } else { b.weight };
             push_run(out, i..is, delim);
             push_run(out, is..ie, SpanStyle { weight: w, italic: b.italic || matches!(d, "***" | "*"), strike: b.strike || d == "~~", bg: delim.bg, ..b });
@@ -247,39 +247,55 @@ fn apply_marked_range(
     sanitize_runs_for_line(line, out, base.color, base.weight, base.font_family)
 }
 
-/// Highlights an entire Markdown document line-by-line with optional Focus Mode and IME preedit.
+/// Open code fence carried between lines: `(fence char, fence length)`.
+pub(crate) type FenceState = Option<(char, usize)>;
+
+/// Highlights one Markdown line, advancing `fence` past it.
+///
+/// The result depends only on the arguments, so callers may reuse a line whose arguments are unchanged.
 #[allow(clippy::too_many_arguments)]
-#[must_use]
-pub fn highlight_markdown_document(
-    lines: &[&str], offsets: &[usize], default_color: Hsla, default_weight: FontWeight,
-    default_font_family: Option<&str>, focus_para: Option<(usize, usize)>,
-    marked_range: Option<&Range<usize>>, theme: &DsTheme,
-) -> Vec<Vec<TextRun>> {
-    let (mut in_fence, mut running) = (None, 0usize);
-    lines.iter().enumerate().map(|(idx, line)| {
-        let line_start = offsets.get(idx).copied().unwrap_or(running);
-        running = line_start + line.len() + 1;
-        let dimmed = focus_para.is_some_and(|(s, e)| !(s..=e).contains(&idx));
-        if line.is_empty() {
-            let c = if dimmed { dim_toward(default_color, theme.muted_subtle, 0.65) } else { default_color };
-            return runs_for_space(c, default_weight, default_font_family).to_vec();
-        }
-        let mut spans = highlight_line(line, default_color, default_weight, default_font_family, &mut in_fence, theme);
-        if dimmed { for (_, r) in &mut spans { r.color = dim_toward(r.color, theme.muted_subtle, 0.65); } }
-        apply_marked_range(
-            spans,
-            line,
-            line_start,
-            marked_range,
-            SpanStyle::base(default_color, default_weight, default_font_family),
-            theme,
-        )
-    }).collect()
+pub(crate) fn highlight_markdown_line(
+    line: &str,
+    line_start: usize,
+    default_color: Hsla,
+    default_weight: FontWeight,
+    default_font_family: Option<&str>,
+    fence: &mut FenceState,
+    dimmed: bool,
+    marked_range: Option<&Range<usize>>,
+    theme: &DsTheme,
+) -> Vec<TextRun> {
+    if line.is_empty() {
+        let c = if dimmed { dim_toward(default_color, theme.muted_subtle, 0.65) } else { default_color };
+        return runs_for_space(c, default_weight, default_font_family).to_vec();
+    }
+    let mut spans = highlight_line(line, default_color, default_weight, default_font_family, fence, theme);
+    if dimmed { for (_, r) in &mut spans { r.color = dim_toward(r.color, theme.muted_subtle, 0.65); } }
+    apply_marked_range(
+        spans,
+        line,
+        line_start,
+        marked_range,
+        SpanStyle::base(default_color, default_weight, default_font_family),
+        theme,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn highlight_markdown_document(
+        lines: &[&str], offsets: &[usize], color: Hsla, weight: FontWeight, family: Option<&str>,
+        focus_para: Option<(usize, usize)>, marked: Option<&Range<usize>>, theme: &DsTheme,
+    ) -> Vec<Vec<TextRun>> {
+        let mut fence = None;
+        lines.iter().zip(offsets).enumerate().map(|(idx, (line, start))| {
+            let dimmed = focus_para.is_some_and(|(s, e)| !(s..=e).contains(&idx));
+            highlight_markdown_line(line, *start, color, weight, family, &mut fence, dimmed, marked, theme)
+        }).collect()
+    }
 
     #[test]
     fn active_paragraph_expands_to_blank_lines() {
@@ -301,7 +317,7 @@ mod tests {
             assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), if line.is_empty() { 1 } else { line.len() });
         }
         assert!(out[2].iter().any(|r| r.underline.is_some()));
-        assert!(out[2].iter().any(|r| r.background_color == Some(theme.warning_soft)));
+        assert!(out[2].iter().any(|r| r.background_color == Some(theme.mark_bg())));
 
         // Mid-UTF-8 marked_range (byte 3..7 inside "# 标题 🚀") snaps cleanly without invalid splits.
         let bad_ime = highlight_markdown_document(

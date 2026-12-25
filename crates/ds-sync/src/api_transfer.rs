@@ -1,6 +1,7 @@
 //! Multipart attachment upload and raw binary download helpers for [`crate::api::SynoClient`].
 
 use crate::api::{SynoClient, is_reserved_param_key, read_response_body};
+use crate::retry::TransportFault;
 use ds_types::{ProtocolError, SynoErrorCode};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::multipart::{Form, Part};
@@ -95,10 +96,8 @@ impl SynoClient {
             });
         }
         if !resp.status().is_success() {
-            return Err(ProtocolError::Transport(format!(
-                "download HTTP {}",
-                resp.status()
-            )));
+            return Err(TransportFault::Http(resp.status().as_u16())
+                .into_error(&format!("download HTTP {}", resp.status())));
         }
         let is_json_ct = resp
             .headers()

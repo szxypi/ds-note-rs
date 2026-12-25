@@ -28,6 +28,7 @@ macro_rules! line_icon {
 /// All embedded UI SVG icons indexed by virtual asset path.
 pub const EXTRA_SVG_ASSETS: &[(&str, &[u8])] = &[
     ("icons/more.svg", line_icon!(r#"<path d="M5 12h.1M12 12h.1M19 12h.1" stroke-width="4"/>"#)),
+    ("icons/zen.svg", line_icon!(r#"<path d="M12 4c-2 2.2-3 4.5-3 6.8S10 15 12 17c2-2 3-3.9 3-6.2S14 6.2 12 4z"/><path d="M12 17c-1.6 1.8-4 2.6-6 2-2.2-.7-3.3-3-3-6 2.5-.2 4.6.5 6 1.9M12 17c1.6 1.8 4 2.6 6 2 2.2-.7 3.3-3 3-6-2.5-.2-4.6.5-6 1.9"/>"#)),
     ("icons/filter.svg", line_icon!(r#"<path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/>"#)),
     ("icons/sort.svg", line_icon!(r#"<path d="M3 5h12M3 11h8M3 17h5M17 10v10m-4-4 4 4 4-4"/>"#)),
     ("icons/grid.svg", line_icon!(r#"<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>"#)),
@@ -212,6 +213,7 @@ mod tests {
             "icons/play.svg",
             "icons/layers.svg",
             "icons/file-pdf.svg",
+            "icons/zen.svg",
         ];
 
         let mut seen = HashSet::new();

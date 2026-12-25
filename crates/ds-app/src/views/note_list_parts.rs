@@ -315,7 +315,7 @@ fn selection_checkbox(checked: bool, theme: &DsTheme) -> Div {
         .flex_none()
         .rounded(px(4.0))
         .border_1()
-        .border_color(if checked { theme.primary } else { theme.border })
+        .border_color(if checked { theme.primary } else { theme.control_border })
         .bg(if checked { theme.primary } else { theme.card_bg })
         .flex()
         .items_center()

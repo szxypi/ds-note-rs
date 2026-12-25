@@ -15,17 +15,21 @@ use crate::shortcuts::{
     Heading2, Heading3, InsertHorizontalRule,
 };
 use crate::state::EditorMode;
+use crate::views::editor::is_blank_point;
 use crate::views::editor_blocks::{load_block_input, set_block_font};
 use crate::views::editor_fmt_actions::{apply_formatting_action, apply_markdown_toolbar_edit};
 use crate::views::editor_popups::BlockMenuAction;
 use crate::views::editor_toolbar::{EditorMenu, EditorToolbarAction};
 use crate::views::shell::DsNoteShell;
 use gpui::{
-    Context, Div, InteractiveElement, MouseButton, MouseMoveEvent, Pixels, Stateful, WeakEntity,
-    Window, point, px,
+    Context, Div, InteractiveElement, ListOffset, MouseButton, MouseMoveEvent, Pixels, Point,
+    Stateful, WeakEntity, Window, point, px,
 };
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Horizontal padding inside the Markdown edit and preview scroll panes.
+const PREVIEW_PAD_X: f32 = 24.0;
 
 impl DsNoteShell {
     /// Returns `true` while any active editor field is mid-IME composition.
@@ -39,6 +43,19 @@ impl DsNoteShell {
     pub(crate) fn is_todo_composing(&self, cx: &gpui::App) -> bool {
         self.todo_ui.title_edit_input.read(cx).marked_range.is_some()
             || self.todo_ui.comment_input.read(cx).marked_range.is_some()
+    }
+
+    /// Requests focus on the editable body input at the start of the next render.
+    pub(crate) fn focus_editor_body_on_next_render(&mut self) {
+        match self.state.editor_mode {
+            EditorMode::MarkdownEdit | EditorMode::MarkdownSplit => {
+                self.editor_ui.pending_focus_md_input = true;
+            }
+            EditorMode::RichText => {
+                self.editor_ui.pending_focus_block_input = true;
+            }
+            EditorMode::MarkdownPreview => {}
+        }
     }
 
     pub(crate) fn sync_editor_inputs_to_active_note(&mut self, cx: &mut Context<Self>) {
@@ -75,13 +92,26 @@ impl DsNoteShell {
             inp.clear(cx);
             inp.set_masked(true, cx);
         });
-        self.editor_ui.block_list_state.reset(self.editor_total_items());
+        self.editor_ui.block_list.forget_other_notes(None);
+        self.sync_block_list();
+        let open_id = self
+            .state
+            .active_note
+            .as_ref()
+            .filter(|n| !n.encrypt || self.state.unlocked_notes.contains_key(&n.object_id))
+            .map(|n| &n.object_id);
+        self.editor_ui.md_preview_list.forget_other_notes(open_id);
+        self.editor_ui.md_split_preview_list.forget_other_notes(open_id);
         self.sync_editor_font_settings(cx);
         self.sync_block_input_to_active(cx);
         if self.state.find_in_note_open && !self.state.find_in_note_query.trim().is_empty() {
             self.focus_current_find_match(cx);
         } else {
             self.clear_find_highlights(cx);
+        }
+        // Zen renders no inputs: a note switch must not leave the focus on one.
+        if self.state.is_zen() && !self.state.find_in_note_open && self.state.active_modal.is_none() {
+            self.editor_ui.pending_focus_shell = true;
         }
         let active_id = self.state.active_note.as_ref().map(|n| n.object_id.clone());
         self.pdf_cache.sync_active_note(active_id.as_ref());
@@ -125,10 +155,8 @@ impl DsNoteShell {
         self.editor_ui.block_menu = None;
         self.sync_popup_active_flag(cx);
         self.sync_multi_selection_flag(cx);
-        self.editor_ui.block_list_state.reset(self.editor_total_items());
-        self.editor_ui
-            .block_list_state
-            .scroll_to_reveal_item(target_idx + 1);
+        self.sync_block_list();
+        self.editor_ui.block_list.reveal_block(target_idx);
         self.sync_block_input_to_active(cx);
         self.editor_ui
             .block_input
@@ -157,10 +185,8 @@ impl DsNoteShell {
             self.editor_ui.block_menu = None;
             self.sync_popup_active_flag(cx);
             self.sync_multi_selection_flag(cx);
-            self.editor_ui.block_list_state.reset(self.editor_total_items());
-            self.editor_ui
-                .block_list_state
-                .scroll_to_reveal_item(next_idx + 1);
+            self.sync_block_list();
+            self.editor_ui.block_list.reveal_block(next_idx);
             self.sync_block_input_to_active(cx);
             if let Some(w) = window {
                 self.focus_active_editor_target(w, cx);
@@ -252,6 +278,34 @@ impl DsNoteShell {
         changed
     }
 
+    /// Returns `true` when `x` lies in the blank area beside the rich editor's text.
+    pub(crate) fn is_beside_rich_text(&self, x: Pixels) -> bool {
+        crate::views::editor::is_beside_text(
+            x,
+            self.editor_ui.block_list_state.viewport_bounds(),
+            self.theme.reading_width(self.state.settings.font_size),
+        )
+    }
+
+    /// Ends the edit when the button is released where it went down in a block's gutter.
+    ///
+    /// Pressing there still activates the block, so a drag can select several blocks.
+    pub(crate) fn finish_gutter_press(
+        &mut self,
+        released_at: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        const CLICK_SLOP: f32 = 4.0;
+        if let Some(pressed_at) = self.editor_ui.gutter_press.take()
+            && self.editor_ui.rich_selection.is_none()
+            && (released_at.x - pressed_at.x).abs() <= px(CLICK_SLOP)
+            && (released_at.y - pressed_at.y).abs() <= px(CLICK_SLOP)
+        {
+            self.cancel_block_quick_edit(Some(window), cx);
+        }
+    }
+
     pub(crate) fn cancel_block_quick_edit(
         &mut self,
         window: Option<&mut Window>,
@@ -320,10 +374,8 @@ impl DsNoteShell {
         self.editor_ui.block_menu = None;
         self.sync_popup_active_flag(cx);
         self.sync_multi_selection_flag(cx);
-        self.editor_ui.block_list_state.reset(self.editor_total_items());
-        self.editor_ui
-            .block_list_state
-            .scroll_to_reveal_item(next_idx + 1);
+        self.sync_block_list();
+        self.editor_ui.block_list.reveal_block(next_idx);
         self.sync_block_input_to_active(cx);
         self.editor_ui
             .block_input
@@ -349,7 +401,7 @@ impl DsNoteShell {
                 set_block_font(inp, block, base_sz, ff, cx);
             });
         }
-        self.editor_ui.block_list_state.remeasure();
+        self.editor_ui.remeasure_blocks();
     }
 
     pub(crate) fn set_editor_mode(&mut self, mode: EditorMode, cx: &mut Context<Self>) {
@@ -362,6 +414,9 @@ impl DsNoteShell {
         self.sync_popup_active_flag(cx);
         self.sync_multi_selection_flag(cx);
         self.md_preview_debounce_task = None;
+        if self.state.is_zen() {
+            self.exit_zen(cx);
+        }
         if self.state.editor_mode == mode {
             self.state.flush_markdown_to_doc();
             cx.notify();
@@ -369,13 +424,19 @@ impl DsNoteShell {
         }
         let was_rich = self.state.editor_mode == EditorMode::RichText;
         self.state.set_editor_mode(mode);
+        self.finish_editor_mode_change(was_rich, cx);
+    }
+
+    /// Brings the inputs, block list and find highlights in line with a new editor mode.
+    fn finish_editor_mode_change(&mut self, was_rich: bool, cx: &mut Context<Self>) {
         if was_rich {
             let md = self.state.editor_markdown.clone();
             self.editor_ui.md_input.update(cx, |inp, cx| inp.set_text(md, cx));
-        } else if mode == EditorMode::RichText {
+        } else if self.state.editor_mode == EditorMode::RichText {
             self.editor_ui.active_block_idx = 0;
             self.editor_ui.active_table_cell = None;
-            self.editor_ui.block_list_state.reset(self.editor_total_items());
+            self.editor_ui.block_list.forget_other_notes(None);
+            self.sync_block_list();
             self.sync_block_input_to_active(cx);
         }
         self.sync_editor_font_settings(cx);
@@ -502,7 +563,7 @@ impl DsNoteShell {
         let next = (base as isize + delta).clamp(0, blocks_len.saturating_sub(1) as isize) as usize;
         self.extend_rich_selection_to_block(next, cx);
         if self.state.editor_mode == EditorMode::RichText {
-            self.editor_ui.block_list_state.scroll_to_reveal_item(next + 1);
+            self.editor_ui.block_list.reveal_block(next);
         }
     }
 
@@ -694,8 +755,8 @@ impl DsNoteShell {
         if let Some((next_idx, cur)) = self.state.convert_editor_block(idx, kind, Some(String::new())) {
             self.editor_ui.active_block_idx = next_idx;
             self.editor_ui.active_table_cell = table_cell;
-            self.editor_ui.block_list_state.reset(self.editor_total_items());
-            self.editor_ui.block_list_state.scroll_to_reveal_item(next_idx + 1);
+            self.sync_block_list();
+            self.editor_ui.block_list.reveal_block(next_idx);
             self.sync_block_input_to_active(cx);
             self.editor_ui
                 .block_input
@@ -778,8 +839,8 @@ impl DsNoteShell {
                 if let Some((next_idx, cur)) = self.state.convert_editor_block(idx, kind, None) {
                     self.editor_ui.active_block_idx = next_idx;
                     self.editor_ui.active_table_cell = table_cell;
-                    self.editor_ui.block_list_state.reset(self.editor_total_items());
-                    self.editor_ui.block_list_state.scroll_to_reveal_item(next_idx + 1);
+                    self.sync_block_list();
+                    self.editor_ui.block_list.reveal_block(next_idx);
                     self.sync_block_input_to_active(cx);
                     self.editor_ui
                         .block_input
@@ -796,8 +857,8 @@ impl DsNoteShell {
                 if let Some(next_idx) = self.state.move_editor_block(idx, delta) {
                     self.editor_ui.active_block_idx = next_idx;
                     self.editor_ui.active_table_cell = None;
-                    self.editor_ui.block_list_state.reset(self.editor_total_items());
-                    self.editor_ui.block_list_state.scroll_to_reveal_item(next_idx + 1);
+                    self.sync_block_list();
+                    self.editor_ui.block_list.reveal_block(next_idx);
                     self.sync_block_input_to_active(cx);
                     self.schedule_autosave(cx);
                     cx.notify();
@@ -807,8 +868,8 @@ impl DsNoteShell {
                 if let Some(next_idx) = self.state.duplicate_editor_block(idx) {
                     self.editor_ui.active_block_idx = next_idx;
                     self.editor_ui.active_table_cell = None;
-                    self.editor_ui.block_list_state.reset(self.editor_total_items());
-                    self.editor_ui.block_list_state.scroll_to_reveal_item(next_idx + 1);
+                    self.sync_block_list();
+                    self.editor_ui.block_list.reveal_block(next_idx);
                     self.sync_block_input_to_active(cx);
                     self.schedule_autosave(cx);
                     cx.notify();
@@ -825,8 +886,8 @@ impl DsNoteShell {
                 );
                 self.editor_ui.active_block_idx = next_idx;
                 self.editor_ui.active_table_cell = None;
-                self.editor_ui.block_list_state.reset(self.editor_total_items());
-                self.editor_ui.block_list_state.scroll_to_reveal_item(next_idx + 1);
+                self.sync_block_list();
+                self.editor_ui.block_list.reveal_block(next_idx);
                 self.sync_block_input_to_active(cx);
                 self.schedule_autosave(cx);
                 cx.notify();
@@ -893,10 +954,8 @@ impl DsNoteShell {
         self.editor_ui.active_block_idx = target_idx;
         self.editor_ui.active_table_cell = Some((0, 0));
         self.editor_ui.rich_selection = None;
-        self.editor_ui.block_list_state.reset(self.editor_total_items());
-        self.editor_ui
-            .block_list_state
-            .scroll_to_reveal_item(target_idx + 1);
+        self.sync_block_list();
+        self.editor_ui.block_list.reveal_block(target_idx);
         self.sync_block_input_to_active(cx);
         self.editor_ui.pending_focus_block_input = true;
         self.schedule_autosave(cx);
@@ -955,10 +1014,8 @@ impl DsNoteShell {
                 );
                 self.editor_ui.active_block_idx = next_idx;
                 self.editor_ui.active_table_cell = None;
-                self.editor_ui.block_list_state.reset(self.editor_total_items());
-                self.editor_ui
-                    .block_list_state
-                    .scroll_to_reveal_item(next_idx + 1);
+                self.sync_block_list();
+                self.editor_ui.block_list.reveal_block(next_idx);
                 self.sync_block_input_to_active(cx);
                 self.editor_ui.pending_focus_block_input = true;
                 self.schedule_autosave(cx);
@@ -1128,9 +1185,7 @@ impl DsNoteShell {
             inp.set_cursor(pos, cx);
         });
         if self.state.editor_mode == EditorMode::RichText {
-            self.editor_ui
-                .block_list_state
-                .scroll_to_reveal_item(next_idx + 1);
+            self.editor_ui.block_list.reveal_block(next_idx);
         }
         cx.notify();
     }
@@ -1147,9 +1202,7 @@ impl DsNoteShell {
         self.splice_block_list_item(prev_idx);
         self.splice_block_list_item(idx);
         self.sync_block_input_to_active(cx);
-        self.editor_ui
-            .block_list_state
-            .scroll_to_reveal_item(idx + 1);
+        self.editor_ui.block_list.reveal_block(idx);
         cx.notify();
     }
 
@@ -1367,7 +1420,166 @@ impl DsNoteShell {
         }
     }
 
+    pub(crate) fn toggle_zen_mode(&mut self, cx: &mut Context<Self>) {
+        if self.state.is_zen() {
+            self.exit_zen(cx);
+        } else {
+            self.enter_zen(cx);
+        }
+    }
+
+    fn enter_zen(&mut self, cx: &mut Context<Self>) {
+        let prev = self.state.editor_mode;
+        let top_item = match prev {
+            EditorMode::RichText => {
+                Some(self.editor_ui.block_list_state.logical_scroll_top().item_ix)
+            }
+            EditorMode::MarkdownSplit => Some(
+                self.editor_ui.md_split_preview_list.state.logical_scroll_top().item_ix,
+            ),
+            EditorMode::MarkdownEdit => Some(0),
+            EditorMode::MarkdownPreview => None,
+        };
+        self.dismiss_transient_editor_ui(cx);
+        self.md_preview_debounce_task = None;
+
+        let was_dirty = self.state.editor_dirty;
+        match self.state.enter_zen_mode() {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => {
+                let msg = crate::error_ui::localize_error_with_context(
+                    "Failed to save note",
+                    "保存失败",
+                    &err,
+                    self.state.locale,
+                );
+                self.show_toast_with_detail(msg, true, Some(err), cx);
+                return;
+            }
+        }
+        self.autosave_task = None;
+        if prev == EditorMode::RichText {
+            let md = self.state.editor_markdown.clone();
+            self.editor_ui.md_input.update(cx, |inp, cx| inp.set_text(md, cx));
+        }
+        if let Some(note) = &self.state.active_note {
+            self.editor_ui.md_preview_list.sync(
+                &note.object_id,
+                &self.state.editor_doc.blocks,
+                !note.attachments.is_empty(),
+            );
+        }
+        if let Some(item_ix) = top_item {
+            self.editor_ui
+                .md_preview_list
+                .state
+                .scroll_to(ListOffset { item_ix, offset_in_item: px(0.0) });
+        }
+        self.refresh_input_read_only(cx);
+        self.editor_ui.pending_focus_shell = true;
+        if was_dirty {
+            self.schedule_auto_sync(cx);
+        }
+        cx.notify();
+    }
+
+    /// Leaves Zen mode, keeping the rich editor at the block that was being read.
+    pub(crate) fn exit_zen(&mut self, cx: &mut Context<Self>) {
+        let top_item = self.editor_ui.md_preview_list.state.logical_scroll_top().item_ix;
+        if !self.state.is_zen() {
+            return;
+        }
+        self.dismiss_transient_editor_ui(cx);
+        self.state.leave_zen_mode();
+        self.refresh_input_read_only(cx);
+        self.finish_editor_mode_change(false, cx);
+        // The preview list keeps its own position; the other modes scroll their own panes.
+        if self.state.editor_mode == EditorMode::RichText {
+            self.editor_ui
+                .block_list_state
+                .scroll_to(ListOffset { item_ix: top_item, offset_in_item: px(0.0) });
+            let block_idx = top_item
+                .saturating_sub(crate::views::editor_block_list::LEAD_ITEMS)
+                .min(self.state.editor_doc.blocks.len().saturating_sub(1));
+            self.editor_ui.active_block_idx = block_idx;
+            self.editor_ui.active_table_cell = None;
+            self.sync_block_input_to_active(cx);
+        }
+        self.editor_ui.pending_focus_shell = true;
+    }
+
+    /// Drops selections, popups and menus that belong to the layout being left.
+    fn dismiss_transient_editor_ui(&mut self, cx: &mut Context<Self>) {
+        self.clear_block_quick_edit_state(cx);
+        self.dismiss_editor_popups(cx);
+        self.editor_ui.menu = None;
+        self.editor_context_menu = None;
+        self.context_menu = None;
+        self.sidebar_context_menu = None;
+        self.theme_menu_open = false;
+        self.list_ui.view_menu_open = false;
+        self.list_ui.sort_menu_open = false;
+    }
+
+    fn refresh_input_read_only(&mut self, cx: &mut Context<Self>) {
+        let read_only = !self.state.is_active_note_editable();
+        self.editor_ui.title_input.update(cx, |inp, _| inp.read_only = read_only);
+        self.editor_ui.md_input.update(cx, |inp, _| inp.read_only = read_only);
+        self.sync_block_input_to_active(cx);
+    }
+
+    /// Returns `true` when `pos` is in an area of the editor that holds no content.
+    pub(crate) fn is_blank_editor_point(&self, pos: Point<Pixels>, cx: &gpui::App) -> bool {
+        let reading_width = self.theme.reading_width(self.state.settings.font_size);
+        let has_attachments =
+            self.state.active_note.as_ref().is_some_and(|n| !n.attachments.is_empty());
+        let last_bottom = |list: &gpui::ListState| {
+            let last = list.item_count().checked_sub(1)?;
+            list.bounds_for_item(last).map(|b| b.bottom())
+        };
+        let source = self.editor_ui.md_input.read(cx).last_bounds;
+        match self.state.editor_mode {
+            EditorMode::RichText => {
+                // The block handle gutter counts as blank in the rich editor.
+                self.is_beside_rich_text(pos.x)
+                    || is_blank_point(
+                        pos,
+                        self.editor_ui.block_list_state.viewport_bounds(),
+                        reading_width,
+                        last_bottom(&self.editor_ui.block_list_state),
+                    )
+            }
+            EditorMode::MarkdownPreview => {
+                let list = &self.editor_ui.md_preview_list.state;
+                let viewport = list.viewport_bounds();
+                // The preview list pads its rows inside its own bounds.
+                let inner = f32::from(viewport.size.width) - 2.0 * PREVIEW_PAD_X;
+                is_blank_point(pos, viewport, reading_width.min(inner), last_bottom(list))
+            }
+            EditorMode::MarkdownEdit => {
+                let viewport = self.editor_ui.md_edit_scroll.bounds();
+                let inner = f32::from(viewport.size.width) - 2.0 * PREVIEW_PAD_X;
+                let bottom = source.filter(|_| !has_attachments).map(|b| b.bottom());
+                is_blank_point(pos, viewport, reading_width.min(inner), bottom)
+            }
+            EditorMode::MarkdownSplit => {
+                if self.editor_ui.md_split_edit_scroll.bounds().contains(&pos) {
+                    source.is_some_and(|b| !b.contains(&pos))
+                } else {
+                    let list = &self.editor_ui.md_split_preview_list.state;
+                    list.viewport_bounds().contains(&pos)
+                        && last_bottom(list).is_some_and(|bottom| pos.y > bottom)
+                }
+            }
+        }
+    }
+
     pub(crate) fn cycle_editor_mode(&mut self, cx: &mut Context<Self>) {
+        if self.state.is_zen() {
+            self.exit_zen(cx);
+            return;
+        }
         let next = match self.state.editor_mode {
             EditorMode::RichText => EditorMode::MarkdownEdit,
             EditorMode::MarkdownEdit => EditorMode::MarkdownPreview,
@@ -1383,10 +1595,12 @@ impl DsNoteShell {
             let line_idx = stats.cursor_line.saturating_sub(1);
             let denom = stats.lines.saturating_sub(1).max(1);
             let ratio = (line_idx as f32 / denom as f32).clamp(0.0, 1.0);
-            let max_y = f32::from(self.editor_ui.md_split_preview_scroll.max_offset().y).max(0.0);
+            let blocks = self.state.editor_doc.blocks.len();
+            let (block, within) =
+                preview_block_for_line(self.state.md_parse.block_lines(), blocks, stats.lines, line_idx);
             self.editor_ui
-                .md_split_preview_scroll
-                .set_offset(point(px(0.0), px(-ratio * max_y)));
+                .md_split_preview_list
+                .scroll_to_block(block, within, ratio);
         }
     }
 
@@ -1485,6 +1699,31 @@ impl DsNoteShell {
     }
 }
 
+/// Locates source `line` in the preview as `(block index, fraction through that block)`.
+///
+/// `block_lines` holds each block's first source line. When it does not describe the current
+/// document, the position is estimated from the line's share of the source.
+fn preview_block_for_line(
+    block_lines: &[usize],
+    blocks: usize,
+    total_lines: usize,
+    line: usize,
+) -> (usize, f32) {
+    if blocks == 0 {
+        return (0, 0.0);
+    }
+    if block_lines.len() != blocks {
+        let pos = (line as f32 / total_lines.max(1) as f32).clamp(0.0, 1.0) * blocks as f32;
+        let block = (pos as usize).min(blocks - 1);
+        return (block, (pos - block as f32).clamp(0.0, 1.0));
+    }
+    let block = block_lines.partition_point(|&start| start <= line).saturating_sub(1);
+    let start = block_lines[block];
+    let end = block_lines.get(block + 1).copied().unwrap_or(total_lines).max(start + 1);
+    let within = line.saturating_sub(start) as f32 / (end - start) as f32;
+    (block, within.clamp(0.0, 1.0))
+}
+
 /// Returns whether `#tag` autocomplete may trigger inside `block` (`SH-14`).
 pub(crate) fn should_offer_inline_tag_for_block(block: Option<&RichBlock>) -> bool {
     matches!(
@@ -1521,6 +1760,18 @@ pub(crate) fn replace_inline_tag_in_text(
 mod tests {
     use super::*;
     use crate::state::AppState;
+
+    #[test]
+    fn preview_block_for_line_maps_and_falls_back() {
+        // Blocks start on lines 0, 2, 10; the source has 12 lines.
+        let lines = [0, 2, 10];
+        assert_eq!(super::preview_block_for_line(&lines, 3, 12, 0), (0, 0.0));
+        assert_eq!(super::preview_block_for_line(&lines, 3, 12, 6), (1, 0.5));
+        assert_eq!(super::preview_block_for_line(&lines, 3, 12, 11), (2, 0.5));
+        assert_eq!(super::preview_block_for_line(&[], 4, 8, 4), (2, 0.0));
+        assert_eq!(super::preview_block_for_line(&[], 4, 8, 99), (3, 1.0));
+        assert_eq!(super::preview_block_for_line(&[], 0, 1, 0), (0, 0.0));
+    }
 
     #[test]
     fn characterization_inline_tag_splices_in_paragraph() {

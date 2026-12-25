@@ -244,7 +244,7 @@ where
                 el.bg(theme.primary).child(svg_icon("icons/check.svg", 12.0, theme.primary_fg))
             })
             .when(!pick.selected, |el| {
-                el.border_1().border_color(theme.border).bg(theme.input_bg)
+                el.border_1().border_color(theme.control_border).bg(theme.input_bg)
             });
         let priority = match item.priority {
             TodoPriority::High => Some((ai_t(locale, AiText::PriorityHigh), theme.danger, theme.danger_soft)),

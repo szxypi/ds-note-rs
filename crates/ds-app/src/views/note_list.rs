@@ -344,7 +344,7 @@ pub(crate) fn render_note_list_body<T: 'static>(
                 CARD_SCROLL_LINE_PX,
                 thumb_idle,
                 thumb_active,
-                move |row_idx, _window, cx| match &rows[row_idx] {
+                move |row_idx, gutter, _window, cx| match &rows[row_idx] {
                     CardGridRow::MonthHeader { display, .. } => div()
                         .w_full()
                         .h(px(CARD_MONTH_HEADER_HEIGHT))
@@ -396,7 +396,7 @@ pub(crate) fn render_note_list_body<T: 'static>(
                                 selection_active,
                                 &selected_ids,
                                 list_revision,
-                                list_width,
+                                list_width - gutter,
                                 cols,
                                 &text_cache,
                                 locale,
@@ -431,7 +431,7 @@ pub(crate) fn render_note_list_body<T: 'static>(
                 TITLE_SCROLL_LINE_PX,
                 thumb_idle,
                 thumb_active,
-                move |row_idx, _window, cx| {
+                move |row_idx, gutter, _window, cx| {
                     let item = pool.get(row_idx);
                     let is_selected = is_note_selected(
                         &item.object_id,
@@ -447,7 +447,7 @@ pub(crate) fn render_note_list_body<T: 'static>(
                         selection_active,
                         &selected_ids,
                         list_revision,
-                        list_width,
+                        list_width - gutter,
                         &text_cache,
                         locale,
                         &theme_c,
@@ -475,7 +475,7 @@ pub(crate) fn render_note_list_body<T: 'static>(
                 SNIPPET_SCROLL_LINE_PX,
                 thumb_idle,
                 thumb_active,
-                move |row_idx, _window, cx| {
+                move |row_idx, gutter, _window, cx| {
                     let item = pool.get(row_idx);
                     let is_selected = is_note_selected(
                         &item.object_id,
@@ -491,7 +491,7 @@ pub(crate) fn render_note_list_body<T: 'static>(
                         selection_active,
                         &selected_ids,
                         list_revision,
-                        list_width,
+                        list_width - gutter,
                         &text_cache,
                         locale,
                         &theme_c,

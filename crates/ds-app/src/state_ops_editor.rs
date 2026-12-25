@@ -262,7 +262,7 @@ impl AppState {
 
         match cur.as_ref() {
             RichBlock::BulletItem { runs, .. } | RichBlock::OrderedItem { runs, .. }
-                if runs.iter().all(|r| r.text.is_empty()) =>
+                if is_empty_or_single_newline_runs(runs) =>
             {
                 self.editor_doc.blocks[idx] = Arc::new(RichBlock::Paragraph {
                     runs: vec![InlineRun::plain("")],
@@ -273,7 +273,7 @@ impl AppState {
                 return Some((idx, 0));
             }
             RichBlock::ChecklistItem { text, .. } | RichBlock::Blockquote { text }
-                if text.is_empty() =>
+                if text.is_empty() || text == "\n" =>
             {
                 self.editor_doc.blocks[idx] = Arc::new(RichBlock::Paragraph {
                     runs: vec![InlineRun::plain("")],
@@ -284,7 +284,8 @@ impl AppState {
                 return Some((idx, 0));
             }
             RichBlock::Paragraph { runs, align, indent } => {
-                let (left, right) = split_runs_at_byte(runs, byte_offset);
+                let (left, mut right) = split_runs_at_byte(runs, byte_offset);
+                strip_leading_newline_runs(&mut right);
                 self.editor_doc.blocks[idx] = Arc::new(RichBlock::Paragraph {
                     runs: left,
                     align: *align,
@@ -300,7 +301,8 @@ impl AppState {
                 );
             }
             RichBlock::Heading { level, runs, align } => {
-                let (left, right) = split_runs_at_byte(runs, byte_offset);
+                let (left, mut right) = split_runs_at_byte(runs, byte_offset);
+                strip_leading_newline_runs(&mut right);
                 self.editor_doc.blocks[idx] = Arc::new(RichBlock::Heading {
                     level: *level,
                     runs: left,
@@ -316,7 +318,8 @@ impl AppState {
                 );
             }
             RichBlock::BulletItem { runs, indent } => {
-                let (left, right) = split_runs_at_byte(runs, byte_offset);
+                let (left, mut right) = split_runs_at_byte(runs, byte_offset);
+                strip_leading_newline_runs(&mut right);
                 self.editor_doc.blocks[idx] = Arc::new(RichBlock::BulletItem {
                     runs: left,
                     indent: *indent,
@@ -334,7 +337,8 @@ impl AppState {
                 runs,
                 indent,
             } => {
-                let (left, right) = split_runs_at_byte(runs, byte_offset);
+                let (left, mut right) = split_runs_at_byte(runs, byte_offset);
+                strip_leading_newline_runs(&mut right);
                 self.editor_doc.blocks[idx] = Arc::new(RichBlock::OrderedItem {
                     index: *index,
                     runs: left,
@@ -352,7 +356,10 @@ impl AppState {
             RichBlock::ChecklistItem { checked, text } => {
                 let split = clamp_char_boundary(text, byte_offset);
                 let left = text[..split].to_owned();
-                let right = text[split..].to_owned();
+                let right = text[split..]
+                    .strip_prefix('\n')
+                    .unwrap_or(&text[split..])
+                    .to_owned();
                 self.editor_doc.blocks[idx] = Arc::new(RichBlock::ChecklistItem {
                     checked: *checked,
                     text: left,
@@ -681,6 +688,33 @@ impl AppState {
     }
 }
 
+fn is_empty_or_single_newline_runs(runs: &[InlineRun]) -> bool {
+    let mut saw_nl = false;
+    for r in runs {
+        for b in r.text.bytes() {
+            if b == b'\n' && !saw_nl {
+                saw_nl = true;
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn strip_leading_newline_runs(runs: &mut Vec<InlineRun>) {
+    let remove_first = runs
+        .first()
+        .is_some_and(|first| first.text == "\n" && runs.len() > 1);
+    if remove_first {
+        runs.remove(0);
+    } else if let Some(first) = runs.first_mut()
+        && let Some(rest) = first.text.strip_prefix('\n')
+    {
+        first.text = rest.to_owned();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,6 +819,26 @@ mod tests {
         // Empty BulletItem (now at index 2) unwraps to Paragraph on Enter.
         assert_eq!(state.split_editor_block(2, 0), Some((2, 0)));
         assert!(matches!(state.editor_doc.blocks[2].as_ref(), RichBlock::Paragraph { .. }));
+
+        // Splitting right before a `<br>` newline strips the leading `\n` from the tail block,
+        // and a lone `\n` list item unwraps cleanly to a Paragraph on Enter.
+        state.editor_doc.blocks.push(Arc::new(RichBlock::Paragraph {
+            runs: vec![InlineRun::plain("user\npass")],
+            align: BlockAlign::Left,
+            indent: 0,
+        }));
+        let br_idx = state.editor_doc.blocks.len() - 1;
+        assert_eq!(state.split_editor_block(br_idx, 4), Some((br_idx + 1, 0)));
+        assert_eq!(state.editor_doc.blocks[br_idx].plain_text(), "user");
+        assert_eq!(state.editor_doc.blocks[br_idx + 1].plain_text(), "pass");
+
+        state.editor_doc.blocks.push(Arc::new(RichBlock::BulletItem {
+            runs: vec![InlineRun::plain("\n")],
+            indent: 0,
+        }));
+        let nl_li = state.editor_doc.blocks.len() - 1;
+        assert_eq!(state.split_editor_block(nl_li, 0), Some((nl_li, 0)));
+        assert!(matches!(state.editor_doc.blocks[nl_li].as_ref(), RichBlock::Paragraph { .. }));
 
         // Duplicate, move, apply link, and convert HorizontalRule.
         assert_eq!(state.duplicate_editor_block(1), Some(2));

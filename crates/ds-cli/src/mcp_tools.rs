@@ -1,6 +1,6 @@
 //! MCP tool schemas and execution dispatcher reusing `ds-cli` handlers.
 
-use crate::{Args, CliCtx, CliError, CliOutput, cmd_io, cmd_note, cmd_org, cmd_status};
+use crate::{Args, CliCtx, CliError, CliOutput, cmd_io, cmd_note, cmd_org, cmd_status, cmd_web};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
@@ -326,6 +326,24 @@ pub(crate) fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "clip_web",
+            "description": "Fetch one or more web URLs, extract and optionally AI-organize their content into structured notes, and save to a specified notebook or auto-assign the best matching notebook.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "urls": { "type": "array", "items": { "type": "string" }, "description": "One or more http/https URLs to clip and organize." },
+                    "notebook": { "type": "string", "description": "Optional destination notebook object_id or exact title. Omit to auto-assign with AI." },
+                    "no_ai": { "type": "boolean", "description": "Skip AI organization and save clean extracted Markdown directly." },
+                    "no_summary": { "type": "boolean", "description": "Omit the AI summary callout block." },
+                    "no_tags": { "type": "boolean", "description": "Disable automatic tagging." },
+                    "prompt": { "type": "string", "description": "Optional custom instruction for AI organization." },
+                    "lang": { "type": "string", "description": "Optional output language override (e.g. zh-CN, en, ja)." }
+                },
+                "required": ["urls"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -642,6 +660,45 @@ pub(crate) fn call_tool(
             b.opt_bool(arguments, "force", "force")?;
             b.opt_usize(arguments, "max_push", "max-push")?;
             cmd_io::handle_sync(ctx, &mut b.build())?
+        }
+        "clip_web" => {
+            reject_unknown_keys(
+                arguments,
+                &[
+                    "urls",
+                    "notebook",
+                    "no_ai",
+                    "no_summary",
+                    "no_tags",
+                    "prompt",
+                    "lang",
+                ],
+            )?;
+            let urls = arguments
+                .get("urls")
+                .and_then(Value::as_array)
+                .ok_or_else(|| ToolCallError::InvalidParams("urls must be a non-empty array of strings".to_owned()))?;
+            let mut pos = vec!["web".to_owned(), "clip".to_owned()];
+            for u in urls {
+                let s = u.as_str().ok_or_else(|| {
+                    ToolCallError::InvalidParams("urls entries must be strings".to_owned())
+                })?;
+                pos.push(s.to_owned());
+            }
+            if pos.len() <= 2 {
+                return Err(ToolCallError::InvalidParams(
+                    "urls must contain at least one URL".to_owned(),
+                ));
+            }
+            let pos_refs: Vec<&str> = pos.iter().map(String::as_str).collect();
+            let mut b = ArgsBuilder::new(&pos_refs);
+            b.opt_str(arguments, "notebook", "notebook")?;
+            b.opt_bool(arguments, "no_ai", "no-ai")?;
+            b.opt_bool(arguments, "no_summary", "no-summary")?;
+            b.opt_bool(arguments, "no_tags", "no-tags")?;
+            b.opt_str(arguments, "prompt", "prompt")?;
+            b.opt_str(arguments, "lang", "lang")?;
+            cmd_web::handle_web(ctx, &mut b.build())?
         }
         _ => {
             return Err(ToolCallError::InvalidParams(format!(

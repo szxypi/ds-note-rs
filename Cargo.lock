@@ -1389,6 +1389,7 @@ dependencies = [
  "chrono",
  "ds-core",
  "ds-types",
+ "encoding_rs",
  "reqwest",
  "serde",
  "serde_json",

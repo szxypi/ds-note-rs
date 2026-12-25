@@ -978,3 +978,63 @@ async fn sync_with_recovery_handles_silent_reauth_otp_offline_drop_and_partial_p
     );
     assert_eq!(partial.remaining_pending, 1);
 }
+
+#[tokio::test]
+async fn expired_session_during_pull_with_rejected_push_reauthenticates_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let priv_key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 512).unwrap();
+    let mod_hex = hex::encode(priv_key.n().to_bytes_be());
+    let logins = Arc::new(AtomicUsize::new(0));
+    let logins_h = logins.clone();
+    let base = spawn_http_mock(move |req| {
+        if req.contains("SYNO.API.Info") {
+            json_http(r#"{"success":true,"data":{"SYNO.API.Auth":{"path":"auth.cgi","minVersion":1,"maxVersion":6},"SYNO.API.Encryption":{"path":"encryption.cgi","minVersion":1,"maxVersion":1},"SYNO.NoteStation.Note":{"path":"entry.cgi","minVersion":1,"maxVersion":4}}}"#)
+        } else if req.contains("SYNO.API.Encryption") {
+            json_http(&format!(
+                r#"{{"success":true,"data":{{"cipherkey":"__c","public_key":"{mod_hex}","ciphertoken":"__t","server_time":1700000000}}}}"#
+            ))
+        } else if req.contains("SYNO.API.Auth") {
+            logins_h.fetch_add(1, Ordering::SeqCst);
+            json_http(r#"{"success":true,"data":{"sid":"fresh_sid","did":"fresh_did","synotoken":"t"}}"#)
+        } else if req.contains("method=set") {
+            json_http(r#"{"success":false,"error":{"code":1028}}"#)
+        } else {
+            json_http(r#"{"success":false,"error":{"code":105}}"#)
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(ds_storage::FsBlobStore::new(tmp.path()).unwrap());
+    let store = ds_storage::SqliteNoteStore::open(tmp.path().join("reauth.db"))
+        .unwrap()
+        .with_blob_store(blobs.clone());
+    let note = sample_note("1026_denied", "1026_NB", "1");
+    store.save_note(&note, false).unwrap();
+    store.save_note(&note, true).unwrap();
+    let vault = MemorySyncVaultStore::default();
+    vault.save_secret("scott", "secret_pw").unwrap();
+    let info = sample_server_info(&base, false, None);
+    let verifier = Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None));
+    let client = SynoClient::new(&base, verifier).unwrap();
+
+    let res = sync_with_recovery_and_resolver(
+        &client,
+        &store,
+        blobs.as_ref(),
+        &vault,
+        &info,
+        SyncRunOptions {
+            now_epoch: 1_000,
+            max_push_steps: 16,
+            force_retry: true,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    // The server rejects the fresh session as well, so the run must stop after one login.
+    assert_eq!(res.outcome, SyncRunOutcome::AuthRequired);
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+    assert_eq!(res.remaining_pending, 1);
+}

@@ -47,8 +47,8 @@ fn sanitize_nodes(nodes: &[HtmlNode]) -> Vec<HtmlNode> {
                     continue;
                 }
                 if !is_allowed_tag(el) {
-                    // Unwrap unrecognized benign tags only? Better: allowlist known HTML/NoteStation tags;
-                    // for unknown non-executable container tags (e.g., custom wrapper), drop or unwrap text safely.
+                    // Unwrap benign non-allowlisted containers while still sanitizing their children.
+                    out.extend(sanitize_nodes(&el.children));
                     continue;
                 }
                 let attrs = el
@@ -459,6 +459,27 @@ mod tests {
                 note_id: "n1".into()
             })
         );
+    }
+
+    #[test]
+    fn unwraps_benign_non_allowlisted_containers_and_keeps_dangerous_subtrees_removed() {
+        let raw = concat!(
+            r#"<article><picture><img src="https://example.com/p.png" alt="pic"></picture>"#,
+            r#"<time datetime="2026-12-25">2026-12-25</time>"#,
+            r#"<app-article-body><p onclick="steal()">核心正文段落</p></app-article-body>"#,
+            r#"<script>alert(1)</script><style>body{display:none}</style></article>"#
+        );
+        let clean = sanitize_note_html(raw);
+        assert!(clean.contains("https://example.com/p.png"), "img lost: {clean}");
+        assert!(clean.contains("2026-12-25"), "time text lost: {clean}");
+        assert!(clean.contains("<p>核心正文段落</p>"), "nested p lost: {clean}");
+        assert!(!clean.contains("<picture"), "picture tag should be unwrapped: {clean}");
+        assert!(!clean.contains("<time"), "time tag should be unwrapped: {clean}");
+        assert!(!clean.contains("app-article-body"), "custom tag should be unwrapped: {clean}");
+        assert!(!clean.contains("<script"), "script leaked: {clean}");
+        assert!(!clean.contains("alert(1)"), "script text leaked: {clean}");
+        assert!(!clean.contains("display:none"), "style text leaked: {clean}");
+        assert!(!clean.contains("onclick"), "event handler leaked: {clean}");
     }
 
     #[test]

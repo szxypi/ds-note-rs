@@ -52,6 +52,7 @@ impl DsNoteShell {
                     this.state.select_nav(SidebarNav::AllNotes);
                 }
                 this.sync_editor_inputs_to_active_note(cx);
+                this.focus_editor_body_on_next_render();
                 cx.notify();
             }))
             .child(svg_icon("icons/plus.svg", 18.0, theme.primary_fg))
@@ -71,14 +72,43 @@ impl DsNoteShell {
                 cx.notify();
             }))
             .child(svg_icon("icons/lock.svg", 16.0, theme.text_secondary));
+        let web_clip_label = locale.pick("Web Clip & Organize", "网页自动整理归纳");
+        let web_clip_running = self.web_clip_ui.session.running;
+        let web_clip = tool_button("top-web-clip-btn", web_clip_label, web_clip_running, theme)
+            .size(px(36.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(if web_clip_running {
+                theme.primary_border
+            } else {
+                theme.border
+            })
+            .bg(if web_clip_running {
+                theme.primary_soft
+            } else {
+                theme.card_bg
+            })
+            .on_click(cx.listener(|this, _, w, cx| {
+                this.open_web_clip_modal(None, w, cx);
+            }))
+            .child(svg_icon(
+                "icons/globe.svg",
+                16.0,
+                if web_clip_running {
+                    theme.primary
+                } else {
+                    theme.text_secondary
+                },
+            ));
         div()
             .flex()
             .flex_none()
-            .gap_2()
+            .gap_1p5()
             .items_center()
             .when(compact, |el| el.flex_col().pt_3())
             .when(!compact, |el| el.h(px(60.0)).px_3())
             .child(create)
+            .child(web_clip)
             .child(encrypt)
             .into_any_element()
     }
@@ -725,6 +755,13 @@ impl DsNoteShell {
                 cx,
                 Self::handle_ai_action,
             )),
+            ActiveModal::WebClip => Some(crate::views::web_clip_modal::render_web_clip_modal(
+                &self.state,
+                &self.web_clip_ui,
+                theme,
+                cx,
+                Self::handle_web_clip_action,
+            )),
             other => render_dialog_modal(
                 &other,
                 &self.state,
@@ -757,7 +794,6 @@ impl DsNoteShell {
             .bg(theme.modal_bg)
             .border_1()
             .border_color(if is_err { theme.danger } else { theme.border })
-            .border_l_4()
             .shadow(theme.modal_shadow())
             .px_3p5()
             .py_2p5()

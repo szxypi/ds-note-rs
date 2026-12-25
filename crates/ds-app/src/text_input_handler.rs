@@ -92,11 +92,7 @@ impl TextInput {
         }
         let lh = self.last_line_height.max(px(1.0));
         let cur = self.cursor_offset();
-        let line_idx = self
-            .last_lines
-            .iter()
-            .position(|e| cur >= e.byte_range.start && cur <= e.byte_range.end)
-            .unwrap_or(self.last_lines.len() - 1);
+        let line_idx = self.line_index_for_byte(cur);
         let cur_entry = &self.last_lines[line_idx];
         let cur_rel = cur
             .saturating_sub(cur_entry.byte_range.start)
@@ -153,12 +149,7 @@ impl TextInput {
         }
         let lh = self.last_line_height.max(px(1.0));
         let rel_y = (point.y - bounds.top()).max(px(0.0));
-        let line_idx = self
-            .last_lines
-            .iter()
-            .position(|e| rel_y < e.y_offset + e.height)
-            .unwrap_or(self.last_lines.len() - 1);
-        let entry = &self.last_lines[line_idx];
+        let entry = &self.last_lines[self.line_index_for_y(rel_y)];
         let rel_x = (point.x - bounds.left()).max(px(0.0));
         let local_y = (rel_y - entry.y_offset)
             .max(px(0.0))
@@ -350,27 +341,28 @@ impl EntityInputHandler for TextInput {
             (raw_s, raw_e)
         };
         let lh = self.last_line_height.max(px(1.0));
-        for entry in self.last_lines.iter() {
-            if byte_start >= entry.byte_range.start && byte_start <= entry.byte_range.end {
-                let rel_s = byte_start
-                    .saturating_sub(entry.byte_range.start)
-                    .min(entry.byte_range.len());
-                let rel_e = byte_end
-                    .min(entry.byte_range.end)
-                    .saturating_sub(entry.byte_range.start);
-                let p1 = entry.line.position_for_index(rel_s, lh).unwrap_or_default();
-                let p2 = entry.line.position_for_index(rel_e, lh).unwrap_or(p1);
-                let origin_y = element_bounds.top() + entry.y_offset;
-                let x2 = if (p2.y - p1.y).abs() < px(0.5) {
-                    p2.x.max(p1.x + px(2.0))
-                } else {
-                    p1.x + px(2.0)
-                };
-                return Some(Bounds::from_corners(
-                    Point::new(element_bounds.left() + p1.x, origin_y + p1.y),
-                    Point::new(element_bounds.left() + x2, origin_y + p1.y + lh),
-                ));
-            }
+        let first = self.last_lines.partition_point(|e| e.byte_range.end < byte_start);
+        if let Some(entry) = self.last_lines.get(first)
+            && (entry.byte_range.start..=entry.byte_range.end).contains(&byte_start)
+        {
+            let rel_s = byte_start
+                .saturating_sub(entry.byte_range.start)
+                .min(entry.byte_range.len());
+            let rel_e = byte_end
+                .min(entry.byte_range.end)
+                .saturating_sub(entry.byte_range.start);
+            let p1 = entry.line.position_for_index(rel_s, lh).unwrap_or_default();
+            let p2 = entry.line.position_for_index(rel_e, lh).unwrap_or(p1);
+            let origin_y = element_bounds.top() + entry.y_offset;
+            let x2 = if (p2.y - p1.y).abs() < px(0.5) {
+                p2.x.max(p1.x + px(2.0))
+            } else {
+                p1.x + px(2.0)
+            };
+            return Some(Bounds::from_corners(
+                Point::new(element_bounds.left() + p1.x, origin_y + p1.y),
+                Point::new(element_bounds.left() + x2, origin_y + p1.y + lh),
+            ));
         }
         if let Some(last) = self.last_lines.last() {
             let rel_end = last.byte_range.len();

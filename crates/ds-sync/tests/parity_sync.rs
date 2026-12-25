@@ -228,6 +228,16 @@ impl BlobStore for MemStore {
 }
 
 async fn spawn_mock(handler: impl Fn(&str) -> String + Send + Sync + 'static) -> String {
+    spawn_lossy_mock(move |req| Some(handler(req))).await
+}
+
+/// Handler answer that makes the mock server respond with HTTP 500.
+const HTTP_500: &str = "<http-500>";
+
+/// Mock server that closes the connection without an answer when `handler` returns `None`.
+async fn spawn_lossy_mock(
+    handler: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handler = Arc::new(handler);
@@ -266,7 +276,15 @@ async fn spawn_mock(handler: impl Fn(&str) -> String + Send + Sync + 'static) ->
                     }
                 }
                 let req = String::from_utf8_lossy(&buf).to_string();
-                let body = h(&req);
+                let Some(body) = h(&req) else {
+                    return;
+                };
+                if body == HTTP_500 {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
@@ -2422,4 +2440,673 @@ async fn parallel_push_auth_error_wave_reports_auth_required() {
     let report = engine.sync_cycle(&store, blobs.as_ref(), 100, 32).await.unwrap();
     assert!(matches!(report.pull, PullOutcome::AuthRequired), "report = {report:?}");
     assert_eq!(store.list_pending_sync().unwrap().len(), 4);
+}
+
+type SubReply = Result<serde_json::Value, i32>;
+
+/// Answers every compound sub-call with `special(api, method, call)`; other lists are empty.
+fn compound_reply(
+    calls: &[serde_json::Value],
+    special: impl Fn(&str, &str, &serde_json::Value) -> Option<SubReply>,
+) -> String {
+    let results: Vec<serde_json::Value> = calls
+        .iter()
+        .map(|c| {
+            let api = c["api"].as_str().unwrap_or("");
+            let method = c["method"].as_str().unwrap_or("");
+            let reply = special(api, method, c).unwrap_or_else(|| {
+                Ok(serde_json::json!({
+                    "total": 0, "notebooks": [], "notes": [], "tags": [],
+                    "shortcuts": [], "smarts": [], "todos": []
+                }))
+            });
+            match reply {
+                Ok(data) => serde_json::json!({"api": api, "version": c["version"], "method": method, "success": true, "data": data}),
+                Err(code) => serde_json::json!({"api": api, "version": c["version"], "method": method, "success": false, "error": {"code": code}}),
+            }
+        })
+        .collect();
+    serde_json::json!({"success": true, "data": {"result": results}}).to_string()
+}
+
+fn remote_note(id: &str, parent: &str, ver: &str) -> serde_json::Value {
+    serde_json::json!({
+        "object_id": id, "parent_id": parent, "title": id, "content": format!("<p>{id}</p>"),
+        "ver": ver, "mtime": 10, "ctime": 1
+    })
+}
+
+fn is_v2_note_list(api: &str, method: &str, call: &serde_json::Value) -> bool {
+    api == "SYNO.NoteStation.Note" && method == "list" && call["version"] == 2
+}
+
+fn form_value(req: &str, key: &str) -> Option<String> {
+    let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    let (_, raw) = url::form_urlencoded::parse(body.as_bytes()).find(|(k, _)| k == key)?;
+    Some(serde_json::from_str::<String>(&raw).unwrap_or_else(|_| raw.into_owned()))
+}
+
+fn sync_engine(base: String) -> SyncEngine {
+    let verifier = Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None));
+    SyncEngine::new(SynoClient::new(base, verifier).unwrap())
+}
+
+fn mk_remote_notebook(id: &str) -> Notebook {
+    Notebook {
+        object_id: ObjectId::from(id),
+        remote_object_id: Some(ObjectId::from(id)),
+        title: id.into(),
+        owner: OwnerInfo::default(),
+        acl: None,
+        ver: "1".into(),
+        mtime: 1,
+        ctime: 1,
+        preset: false,
+        stack: None,
+        archive: false,
+        perm: PermissionLevel::Rw,
+        items: 0,
+    }
+}
+
+fn completed(outcome: PullOutcome) -> ds_sync::engine::PullStats {
+    match outcome {
+        PullOutcome::Completed(stats) => stats,
+        other => panic!("expected completed pull, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn incomplete_note_listing_confirms_prunes_with_server() {
+    let base = spawn_mock(|req| {
+        if let Some(calls) = compound_calls_from_req(req) {
+            return compound_reply(&calls, |api, method, c| match c["object_id"].as_str() {
+                Some("1026_gone") => Some(Err(1033)),
+                Some(id) => Some(Ok(remote_note(id, "nb_1", "1"))),
+                None if is_v2_note_list(api, method, c) => {
+                    Some(Ok(serde_json::json!({"total": 3, "notes": [remote_note("1026_a", "nb_1", "1")]})))
+                }
+                None => None,
+            });
+        }
+        r#"{"success":true,"data":{"total":3,"notes":[]}}"#.into()
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+    for id in ["1026_a", "1026_kept", "1026_gone"] {
+        store.save_note(&mk_note(id, "1"), false).unwrap();
+    }
+
+    let stats = completed(sync_engine(base).pull_snapshot(&store, blobs.as_ref()).await.unwrap());
+    assert_eq!(stats.notes_deleted, 1);
+    assert!(store.get_note(&ObjectId::from("1026_kept")).is_ok());
+    assert!(blobs.get_note_content(&ObjectId::from("1026_kept")).is_ok());
+    assert!(store.get_note(&ObjectId::from("1026_gone")).is_err());
+}
+
+#[tokio::test]
+async fn empty_note_listing_does_not_wipe_local_notes() {
+    // Compound `Note.get` is unavailable here, so confirmation uses single `Note.get` calls.
+    let base = spawn_mock(|req| {
+        if let Some(calls) = compound_calls_from_req(req) {
+            if calls.iter().any(|c| c["method"] == "get") {
+                return r#"{"success":true,"data":{}}"#.into();
+            }
+            return compound_reply(&calls, |_, _, _| None);
+        }
+        let id = form_value(req, "object_id").unwrap_or_default();
+        serde_json::json!({"success": true, "data": remote_note(&id, "nb_1", "1")}).to_string()
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+    for i in 0..60 {
+        store.save_note(&mk_note(&format!("1026_n{i}"), "1"), false).unwrap();
+    }
+    store.save_notebook(&mk_remote_notebook("1026_NB"), false).unwrap();
+
+    let stats = completed(sync_engine(base).pull_snapshot(&store, blobs.as_ref()).await.unwrap());
+    assert_eq!(stats.notes_deleted, 0);
+    assert_eq!(store.list_note_sync_meta().unwrap().len(), 60);
+    assert!(store.get_notebook(&ObjectId::from("1026_NB")).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn notebook_listing_without_array_keeps_local_notebooks() {
+    let base = spawn_mock(|req| {
+        let calls = compound_calls_from_req(req).unwrap_or_default();
+        compound_reply(&calls, |api, _, _| {
+            (api == "SYNO.NoteStation.Notebook").then(|| Ok(serde_json::json!({"total": 1})))
+        })
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+    store.save_notebook(&mk_remote_notebook("1026_NB"), false).unwrap();
+
+    completed(sync_engine(base).pull_snapshot(&store, blobs.as_ref()).await.unwrap());
+    assert!(store.get_notebook(&ObjectId::from("1026_NB")).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn dropped_page_request_is_retried_but_dropped_write_is_not() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let pages = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let creates = Arc::new(AtomicUsize::new(0));
+    let (pages_h, writes_h, creates_h) = (pages.clone(), writes.clone(), creates.clone());
+    let base = spawn_lossy_mock(move |req| {
+        if let Some(calls) = compound_calls_from_req(req) {
+            if calls.iter().any(|c| c["method"] == "create") {
+                creates_h.fetch_add(1, Ordering::SeqCst);
+                return None;
+            }
+            return Some(compound_reply(&calls, |api, method, c| match c["object_id"].as_str() {
+                Some(id) => Some(Ok(remote_note(id, "nb_1", "1"))),
+                None => is_v2_note_list(api, method, c).then(|| {
+                    Ok(serde_json::json!({"total": 2, "notes": [remote_note("1026_a", "nb_1", "1")]}))
+                }),
+            }));
+        }
+        if req.contains("method=list") {
+            if pages_h.fetch_add(1, Ordering::SeqCst) == 0 {
+                return None;
+            }
+            return Some(
+                serde_json::json!({"success": true, "data": {"total": 2, "notes": [remote_note("1026_b", "nb_1", "1")]}})
+                    .to_string(),
+            );
+        }
+        if req.contains("method=set") {
+            writes_h.fetch_add(1, Ordering::SeqCst);
+            return None;
+        }
+        if req.contains("method=create") {
+            creates_h.fetch_add(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(r#"{"success":true,"data":{}}"#.into())
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+    let engine = sync_engine(base);
+
+    let stats = completed(engine.pull_snapshot(&store, blobs.as_ref()).await.unwrap());
+    assert_eq!(stats.notes_fetched, 2);
+    assert_eq!(pages.load(Ordering::SeqCst), 2);
+
+    store.save_note(&mk_note("1026_a", "1"), true).unwrap();
+    let step = engine.push_once(&store, 100).await.unwrap();
+    assert!(matches!(step, PushStepOutcome::NetworkError { .. }), "{step:?}");
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+
+    // Neither a single `Note.create` nor a compound batch of creates may be sent twice.
+    let set_id = store.peek_sync_head(100).unwrap().unwrap().id;
+    store.complete_sync_item(set_id).unwrap();
+    for (title, sent) in [("one", 1), ("two", 2)] {
+        let mut note = mk_note(&format!("note_local_{title}"), "");
+        note.remote_object_id = None;
+        store.save_note(&note, true).unwrap();
+        let report = engine.sync_cycle(&store, blobs.as_ref(), 100, 32).await.unwrap();
+        assert!(report.network_error.is_some());
+        assert_eq!(creates.load(Ordering::SeqCst), sent, "after note {title}");
+    }
+}
+
+#[tokio::test]
+async fn single_note_api_error_is_skipped_and_retried_next_pull() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let broken = Arc::new(AtomicBool::new(true));
+    let broken_h = broken.clone();
+    let base = spawn_mock(move |req| {
+        let refuse = broken_h.load(Ordering::SeqCst);
+        if let Some(calls) = compound_calls_from_req(req) {
+            return compound_reply(&calls, |api, method, c| match c["object_id"].as_str() {
+                Some("1026_n1") if refuse => Some(Err(1028)),
+                Some(id) => Some(Ok(remote_note(id, "nb_1", "1"))),
+                None => is_v2_note_list(api, method, c).then(|| {
+                    let notes: Vec<_> = (0..3).map(|i| remote_note(&format!("1026_n{i}"), "nb_1", "1")).collect();
+                    Ok(serde_json::json!({"total": 3, "notes": notes}))
+                }),
+            });
+        }
+        r#"{"success":false,"error":{"code":1028}}"#.into()
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+    let engine = sync_engine(base);
+
+    let stats = completed(engine.pull_snapshot(&store, blobs.as_ref()).await.unwrap());
+    assert_eq!((stats.notes_fetched, stats.notes_skipped), (2, 1));
+    assert!(store.get_note(&ObjectId::from("1026_n2")).is_ok());
+    assert!(store.get_note(&ObjectId::from("1026_n1")).is_err());
+
+    broken.store(false, Ordering::SeqCst);
+    let stats = completed(engine.pull_snapshot(&store, blobs.as_ref()).await.unwrap());
+    assert_eq!((stats.notes_fetched, stats.notes_skipped), (1, 0));
+}
+
+#[tokio::test]
+async fn attachment_missing_business_error_still_saves_note_body() {
+    let detail = serde_json::json!({
+        "object_id": "1026_att_api", "parent_id": "1026_NB1", "title": "AttApi",
+        "content": "<div>Body text</div>", "ver": "5", "mtime": 10, "ctime": 1,
+        "attachment": {"f_att_1": {"md5": "", "name": "pic.png", "size": 4, "type": "image/png", "ctime": 1}}
+    });
+    let base = spawn_mock(move |req| {
+        if let Some(calls) = compound_calls_from_req(req) {
+            return compound_reply(&calls, |api, method, c| match c["object_id"].as_str() {
+                Some("1026_att_api") => Some(Ok(detail.clone())),
+                None if is_v2_note_list(api, method, c) => {
+                    Some(Ok(serde_json::json!({"total": 1, "notes": [detail.clone()]})))
+                }
+                _ => None,
+            });
+        }
+        if req.contains("method=download") {
+            return r#"{"success":false,"error":{"code":1008}}"#.into();
+        }
+        if req.contains("method=get") {
+            return serde_json::json!({"success": true, "data": detail}).to_string();
+        }
+        r#"{"success":true,"data":{}}"#.into()
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+    let stats = completed(sync_engine(base).pull_snapshot(&store, blobs.as_ref()).await.unwrap());
+    assert_eq!((stats.notes_fetched, stats.notes_skipped), (1, 0));
+    let n = store.get_note(&ObjectId::from("1026_att_api")).unwrap();
+    assert_eq!(n.ver, "5");
+    assert!(blobs.get_attachment(&ObjectId::from("f_att_1")).is_err());
+}
+
+#[tokio::test]
+async fn attachment_http_500_skips_note_without_advancing_ver_and_retries_next_pull() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let broken = Arc::new(AtomicBool::new(true));
+    let broken_h = broken.clone();
+    let detail = serde_json::json!({
+        "object_id": "1026_att_500", "parent_id": "1026_NB1", "title": "Att500",
+        "content": "<div>Body with image</div>", "ver": "5", "mtime": 10, "ctime": 1,
+        "attachment": {"f_att_1": {"md5": "", "name": "pic.png", "size": 4, "type": "image/png", "ctime": 1}}
+    });
+    let base = spawn_mock(move |req| {
+        if let Some(calls) = compound_calls_from_req(req) {
+            return compound_reply(&calls, |api, method, c| match c["object_id"].as_str() {
+                Some("1026_att_500") => Some(Ok(detail.clone())),
+                None if is_v2_note_list(api, method, c) => {
+                    Some(Ok(serde_json::json!({"total": 1, "notes": [detail.clone()]})))
+                }
+                _ => None,
+            });
+        }
+        if req.contains("method=download") {
+            let query = req.split_whitespace().nth(1).and_then(|p| p.split_once('?').map(|(_, q)| q)).unwrap_or("");
+            let file_id = url::form_urlencoded::parse(query.as_bytes())
+                .find(|(k, _)| k == "file_id")
+                .map(|(_, v)| serde_json::from_str::<String>(&v).unwrap_or_else(|_| v.into_owned()))
+                .unwrap_or_default();
+            if file_id == "f_att_1" && broken_h.load(Ordering::SeqCst) {
+                return HTTP_500.into();
+            }
+            return "DATA".into();
+        }
+        if req.contains("method=get") {
+            return serde_json::json!({"success": true, "data": detail}).to_string();
+        }
+        r#"{"success":true,"data":{}}"#.into()
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+    let engine = sync_engine(base);
+
+    // First pull: attachment keeps answering HTTP 500 -> note must be skipped, ver not committed.
+    let stats = completed(engine.pull_snapshot(&store, blobs.as_ref()).await.unwrap());
+    assert_eq!((stats.notes_fetched, stats.notes_skipped), (0, 1), "broken attachment pull stats");
+    assert!(
+        store.get_note(&ObjectId::from("1026_att_500")).is_err(),
+        "note with missing attachment blob must not be committed at the new ver"
+    );
+    assert!(blobs.get_attachment(&ObjectId::from("f_att_1")).is_err());
+
+    // Server recovers: next pull must still fetch the note and download its attachment.
+    broken.store(false, Ordering::SeqCst);
+    let stats = completed(engine.pull_snapshot(&store, blobs.as_ref()).await.unwrap());
+    assert_eq!((stats.notes_fetched, stats.notes_skipped), (1, 0), "retry pull stats");
+    assert_eq!(blobs.get_attachment(&ObjectId::from("f_att_1")).unwrap(), b"DATA");
+    let n = store.get_note(&ObjectId::from("1026_att_500")).unwrap();
+    assert_eq!(n.ver, "5");
+    assert_eq!(n.attachments["f_att_1"].progress, 100);
+}
+
+#[tokio::test]
+async fn persistent_http_500_skips_few_notes_but_aborts_on_server_failure() {
+    for (broken, expect_ok) in [(1usize, true), (9, false)] {
+        let base = spawn_mock(move |req| {
+            let is_broken = |id: &str| {
+                id.trim_start_matches("1026_n").parse::<usize>().is_ok_and(|n| n < broken)
+            };
+            if let Some(calls) = compound_calls_from_req(req) {
+                if calls.iter().filter_map(|c| c["object_id"].as_str()).any(is_broken) {
+                    return HTTP_500.into();
+                }
+                return compound_reply(&calls, |api, method, c| {
+                    is_v2_note_list(api, method, c).then(|| {
+                        let notes: Vec<_> = (0..12).map(|i| remote_note(&format!("1026_n{i}"), "nb_1", "1")).collect();
+                        Ok(serde_json::json!({"total": 12, "notes": notes}))
+                    })
+                });
+            }
+            match form_value(req, "object_id") {
+                Some(id) if is_broken(&id) => HTTP_500.into(),
+                Some(id) => serde_json::json!({"success": true, "data": remote_note(&id, "nb_1", "1")}).to_string(),
+                None => r#"{"success":true,"data":{}}"#.into(),
+            }
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+        let res = sync_engine(base).pull_snapshot(&store, blobs.as_ref()).await;
+        if expect_ok {
+            let stats = completed(res.unwrap());
+            assert_eq!((stats.notes_fetched, stats.notes_skipped), (11, 1));
+        } else {
+            let err = res.unwrap_err();
+            assert!(err.is_network_error() && err.to_string().contains("HTTP 500"), "{err}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_pull_checkpoints_new_notes_only_and_resumes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let offline = Arc::new(AtomicBool::new(true));
+    let offline_h = offline.clone();
+    let base = spawn_lossy_mock(move |req| {
+        let dropped = |id: &str| {
+            let n = id.trim_start_matches("1026_n").parse::<usize>().unwrap_or(0);
+            offline_h.load(Ordering::SeqCst) && n >= 560
+        };
+        if let Some(calls) = compound_calls_from_req(req) {
+            if calls.iter().filter_map(|c| c["object_id"].as_str()).any(dropped) {
+                return None;
+            }
+            return Some(compound_reply(&calls, |api, method, c| match c["object_id"].as_str() {
+                Some("1026_open") => Some(Ok(remote_note("1026_open", "1026_NB", "2"))),
+                Some(id) => Some(Ok(remote_note(id, "1026_NB", "1"))),
+                None if api == "SYNO.NoteStation.Notebook" => {
+                    Some(Ok(serde_json::json!({"total": 1, "notebooks": [{"object_id": "1026_NB", "title": "NB", "ver": "1"}]})))
+                }
+                None => is_v2_note_list(api, method, c).then(|| {
+                    let mut notes = vec![remote_note("1026_open", "1026_NB", "2")];
+                    notes.extend((0..600).map(|i| remote_note(&format!("1026_n{i}"), "1026_NB", "1")));
+                    Ok(serde_json::json!({"total": 601, "notes": notes}))
+                }),
+            }));
+        }
+        let id = form_value(req, "object_id").unwrap_or_default();
+        (!dropped(&id)).then(|| {
+            serde_json::json!({"success": true, "data": remote_note(&id, "1026_NB", "1")}).to_string()
+        })
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+    store.save_note(&mk_note("1026_stale", "1"), false).unwrap();
+    store.save_note(&mk_note("1026_open", "1"), false).unwrap();
+    let engine = sync_engine(base);
+
+    let err = engine.pull_snapshot(&store, blobs.as_ref()).await.unwrap_err();
+    assert!(err.is_network_error());
+    let meta = store.list_note_sync_meta().unwrap();
+    // Two size-triggered checkpoints; a slow machine may add time-triggered ones.
+    let committed = meta.len() - 2;
+    assert!((512..=560).contains(&committed), "committed {committed} new notes");
+    assert!(meta.contains_key(&ObjectId::from("1026_stale")));
+    // Advancing `ver` here would let an open editor overwrite the server revision without a 1064.
+    let open = store.get_note(&ObjectId::from("1026_open")).unwrap();
+    assert_eq!((open.ver.as_str(), open.content.as_str()), ("1", "<div>C</div>"));
+    assert!(store.get_notebook(&ObjectId::from("1026_NB")).unwrap().is_some());
+
+    offline.store(false, Ordering::SeqCst);
+    let stats = completed(engine.pull_snapshot(&store, blobs.as_ref()).await.unwrap());
+    assert_eq!((stats.notes_fetched, stats.notes_deleted), (601 - committed, 1));
+    assert_eq!(store.list_note_sync_meta().unwrap().len(), 601);
+    assert_eq!(store.get_note(&ObjectId::from("1026_open")).unwrap().ver, "2");
+}
+
+#[tokio::test]
+async fn rejected_push_items_do_not_defer_pull_or_lose_local_data() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let pushes = Arc::new(AtomicUsize::new(0));
+    let protected_reads = Arc::new(AtomicUsize::new(0));
+    let (pushes_h, reads_h) = (pushes.clone(), protected_reads.clone());
+    let base = spawn_mock(move |req| {
+        if (req.contains("method=get") || req.contains("method=download")) && req.contains("1026_e") {
+            reads_h.fetch_add(1, Ordering::SeqCst);
+        }
+        if let Some(calls) = compound_calls_from_req(req) {
+            return compound_reply(&calls, |api, method, c| match (api, method) {
+                (_, "set") => {
+                    pushes_h.fetch_add(1, Ordering::SeqCst);
+                    Some(Err(1028))
+                }
+                (_, "get") => {
+                    let id = c["object_id"].as_str().unwrap();
+                    if id.starts_with("1026_e") {
+                        reads_h.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Some(Ok(remote_note(id, "nb_1", "9")))
+                }
+                _ => is_v2_note_list(api, method, c).then(|| {
+                    let ids = ["1026_e0", "1026_e1", "1026_e2", "1026_new"];
+                    let notes: Vec<_> = ids.iter().map(|id| remote_note(id, "nb_1", "9")).collect();
+                    Ok(serde_json::json!({"total": 4, "notes": notes}))
+                }),
+            });
+        }
+        r#"{"success":false,"error":{"code":1028}}"#.into()
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+    let file_id = ObjectId::from("f_att");
+    blobs.put_attachment(&file_id, b"LOCAL").unwrap();
+    for i in 0..3 {
+        let mut note = mk_note(&format!("1026_e{i}"), "1");
+        if i == 0 {
+            note.attachments.insert(
+                "f_att".into(),
+                Attachment {
+                    file_id: file_id.clone(),
+                    remote_file_id: Some(file_id.clone()),
+                    parent_id: note.object_id.clone(),
+                    md5: String::new(),
+                    path: "blobs/attachments/f_att.bin".into(),
+                    filename: "a.bin".into(),
+                    size: 5,
+                    width: 0,
+                    height: 0,
+                    mime_type: "application/octet-stream".into(),
+                    ctime: 1,
+                    ref_id: None,
+                    pdf_ref: None,
+                    url: None,
+                    progress: 100,
+                    encrypt: false,
+                    extra: None,
+                },
+            );
+        }
+        store.save_note(&note, false).unwrap();
+        note.content = "<p>my local edit</p>".into();
+        store.save_note(&note, true).unwrap();
+    }
+    let engine = sync_engine(base);
+
+    // One forced round tries all three items and still pulls.
+    let forced = engine
+        .sync_cycle_with_force(&store, blobs.as_ref(), 1_000, 32, true)
+        .await
+        .unwrap();
+    assert!(forced.push_error.is_some());
+    assert_eq!(forced.remaining_pending, 3);
+    assert_eq!(completed(forced.pull).notes_fetched, 1);
+    assert!(store.get_note(&ObjectId::from("1026_new")).is_ok());
+    for i in 0..3 {
+        let kept = store.get_note(&ObjectId::from(format!("1026_e{i}"))).unwrap();
+        assert_eq!((kept.content.as_str(), kept.ver.as_str()), ("<p>my local edit</p>", "1"));
+    }
+    assert_eq!(blobs.get_attachment(&file_id).unwrap(), b"LOCAL");
+    assert_eq!(protected_reads.load(Ordering::SeqCst), 0);
+
+    // While all items wait out their backoff, frequent polling neither pushes nor pulls.
+    let pushed_before = pushes.load(Ordering::SeqCst);
+    let backoff = engine.sync_cycle(&store, blobs.as_ref(), 1_000, 32).await.unwrap();
+    assert_eq!(pushes.load(Ordering::SeqCst), pushed_before);
+    assert_eq!(backoff.pull, PullOutcome::DeferredPendingPush);
+    assert_eq!(backoff.remaining_pending, 3);
+
+    // The next automatic retry round is rejected again and pulls.
+    let retried = engine.sync_cycle(&store, blobs.as_ref(), 1_400, 32).await.unwrap();
+    assert!(pushes.load(Ordering::SeqCst) > pushed_before);
+    assert!(retried.push_error.is_some_and(|e| e.contains("1028")));
+    completed(retried.pull);
+
+    // An item that was never tried still defers the pull.
+    store.save_note(&mk_note("1026_untried", "1"), true).unwrap();
+    let deferred = engine.sync_cycle(&store, blobs.as_ref(), 1_000, 0).await.unwrap();
+    assert_eq!(deferred.pull, PullOutcome::DeferredPendingPush);
+    assert!(deferred.push_error.is_none());
+    assert_eq!(
+        engine.pull_snapshot(&store, blobs.as_ref()).await.unwrap(),
+        PullOutcome::DeferredPendingPush,
+        "public pull still requires an empty queue"
+    );
+}
+
+#[tokio::test]
+async fn pull_with_stuck_notebook_deletion_does_not_revive_its_notes() {
+    let base = spawn_mock(|req| {
+        if let Some(calls) = compound_calls_from_req(req) {
+            return compound_reply(&calls, |api, method, c| match (api, method) {
+                (_, "delete") => Some(Err(1028)),
+                (_, "get") => {
+                    let id = c["object_id"].as_str().unwrap();
+                    let parent = if id == "1026_child" { "1026_DEL" } else { "1026_NB" };
+                    Some(Ok(remote_note(id, parent, "1")))
+                }
+                ("SYNO.NoteStation.Notebook", _) => Some(Ok(serde_json::json!({"total": 2, "notebooks": [
+                    {"object_id": "1026_DEL", "title": "Del", "ver": "1"},
+                    {"object_id": "1026_NB", "title": "NB", "ver": "1"}
+                ]}))),
+                _ => is_v2_note_list(api, method, c).then(|| {
+                    Ok(serde_json::json!({"total": 2, "notes": [
+                        remote_note("1026_child", "1026_DEL", "1"), remote_note("1026_other", "1026_NB", "1")
+                    ]}))
+                }),
+            });
+        }
+        r#"{"success":false,"error":{"code":1028}}"#.into()
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+    store.save_notebook(&mk_remote_notebook("1026_DEL"), false).unwrap();
+    let mut child = mk_note("1026_child", "1");
+    child.parent_id = ObjectId::from("1026_DEL");
+    store.save_note(&child, false).unwrap();
+    store.delete_notebook(&ObjectId::from("1026_DEL"), true).unwrap();
+    let qid = store.peek_sync_head(i64::MAX).unwrap().unwrap().id;
+    store.mark_sync_retry(qid, 0, "denied").unwrap();
+
+    let report = sync_engine(base).sync_cycle(&store, blobs.as_ref(), 1_000, 32).await.unwrap();
+    assert_eq!(completed(report.pull).notes_fetched, 1);
+    assert!(store.get_note(&ObjectId::from("1026_child")).is_err());
+    assert!(store.get_notebook(&ObjectId::from("1026_DEL")).unwrap().is_none());
+    assert!(store.get_note(&ObjectId::from("1026_other")).is_ok());
+}
+
+#[tokio::test]
+async fn mixed_wave_and_failed_pull_still_report_all_remapped_ids() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let reject_second = Arc::new(AtomicBool::new(true));
+    let reject_h = reject_second.clone();
+    let base = spawn_lossy_mock(move |req| {
+        let reject = reject_h.load(Ordering::SeqCst);
+        let Some(calls) = compound_calls_from_req(req) else {
+            return Some(if reject || !req.contains("method=create") {
+                r#"{"success":false,"error":{"code":1050}}"#.into()
+            } else {
+                r#"{"success":true,"data":{"object_id":"1026_second","ver":"1"}}"#.into()
+            });
+        };
+        if calls.iter().any(|c| c["method"] == "list") {
+            return None;
+        }
+        Some(compound_reply(&calls, |_, _, c| {
+            let title = c["title"].as_str().unwrap_or("");
+            if reject && title == "second" {
+                return Some(Err(1050));
+            }
+            Some(Ok(serde_json::json!({"object_id": format!("1026_{title}"), "ver": "1"})))
+        }))
+    })
+    .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+    for title in ["first", "second", "third"] {
+        let mut note = mk_note(&format!("note_local_{title}"), "");
+        note.remote_object_id = None;
+        note.title = title.into();
+        store.save_note(&note, true).unwrap();
+    }
+    let engine = sync_engine(base);
+    let pair = |t: &str| (ObjectId::from(format!("note_local_{t}")), ObjectId::from(format!("1026_{t}")));
+
+    let mixed = engine.sync_cycle(&store, blobs.as_ref(), 1_000, 32).await.unwrap();
+    assert!(mixed.push_error.is_some());
+    assert_eq!(mixed.remapped_ids, vec![pair("first"), pair("third")]);
+
+    reject_second.store(false, Ordering::SeqCst);
+    let pushed = engine.sync_cycle(&store, blobs.as_ref(), 2_000, 32).await.unwrap();
+    assert!(pushed.network_error.is_some(), "pull stage lost the connection");
+    assert_eq!(pushed.pull, PullOutcome::DeferredPendingPush);
+    assert_eq!(pushed.remapped_ids, vec![pair("second")]);
+}
+
+#[tokio::test]
+async fn parallel_pagination_lists_every_note_when_server_caps_page_size() {
+    const TOTAL: usize = 2_150;
+    for cap in [100usize, 500] {
+        let page = move |offset: usize, limit: usize| {
+            let end = (offset + limit.min(cap)).min(TOTAL);
+            let notes: Vec<_> = (offset..end).map(|i| remote_note(&format!("1026_n{i}"), "nb_1", "1")).collect();
+            serde_json::json!({"total": TOTAL, "notes": notes})
+        };
+        let base = spawn_mock(move |req| {
+            if let Some(calls) = compound_calls_from_req(req) {
+                return compound_reply(&calls, |api, method, c| match c["object_id"].as_str() {
+                    Some(id) => Some(Ok(remote_note(id, "nb_1", "1"))),
+                    None => is_v2_note_list(api, method, c).then(|| Ok(page(0, cap))),
+                });
+            }
+            if !req.contains("method=list") {
+                return r#"{"success":true,"data":{}}"#.into();
+            }
+            let num = |key| form_value(req, key).and_then(|v| v.parse::<usize>().ok()).unwrap();
+            serde_json::json!({"success": true, "data": page(num("offset"), num("limit"))}).to_string()
+        })
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+        let stats = completed(sync_engine(base).pull_snapshot(&store, blobs.as_ref()).await.unwrap());
+        assert_eq!((stats.notes_seen, stats.notes_fetched), (TOTAL, TOTAL), "cap={cap}");
+        assert_eq!(store.list_note_sync_meta().unwrap().len(), TOTAL);
+    }
 }

@@ -85,6 +85,37 @@ pub fn mono_font() -> gpui::Font {
     .clone()
 }
 
+/// Families that draw both Chinese and Latin text as serifs: `(name reported by the system, family)`.
+const CJK_SERIFS: &[(&str, &str)] = &[
+    ("Noto Serif SC", "Noto Serif SC"),
+    ("Noto Serif CJK SC", "Noto Serif CJK SC"),
+    ("STSong", "STSong"),
+    ("华文宋体", "STSong"),
+];
+
+static READING_SERIF: OnceLock<&'static str> = OnceLock::new();
+
+/// Picks the reading serif from the installed font families; call once at startup.
+///
+/// DirectWrite layouts skip per-font fallback lists, so on Windows Chinese text is only set in a
+/// serif when the primary family itself covers it. Other platforms honor the Georgia fallbacks.
+pub fn detect_reading_serif(installed: &[String]) {
+    let _ = READING_SERIF.set(pick_reading_serif(installed));
+}
+
+fn pick_reading_serif(installed: &[String]) -> &'static str {
+    CJK_SERIFS
+        .iter()
+        .find(|(name, _)| installed.iter().any(|f| f.eq_ignore_ascii_case(name)))
+        .map_or("Georgia", |&(_, family)| family)
+}
+
+/// Default family of the Folio reading themes.
+#[must_use]
+pub fn reading_serif_family() -> &'static str {
+    READING_SERIF.get().copied().unwrap_or("Georgia")
+}
+
 /// Resolves an optional editor font family name into a `gpui::Font` with CJK/Latin fallbacks.
 #[must_use]
 pub fn resolve_editor_font(family: Option<&str>) -> gpui::Font {
@@ -113,23 +144,24 @@ pub fn resolve_editor_font(family: Option<&str>) -> gpui::Font {
             ..Default::default()
         };
     }
-    if raw.eq_ignore_ascii_case("Georgia") {
-        static SERIF: OnceLock<gpui::Font> = OnceLock::new();
-        return SERIF
-            .get_or_init(|| gpui::Font {
-                family: "Georgia".into(),
-                fallbacks: Some(gpui::FontFallbacks::from_fonts(vec![
-                    "Noto Serif CJK SC".to_owned(),
-                    "Noto Serif SC".to_owned(),
-                    "Source Han Serif SC".to_owned(),
-                    "Songti SC".to_owned(),
-                    "STSong".to_owned(),
-                    "SimSun".to_owned(),
-                    "Microsoft YaHei UI".to_owned(),
-                ])),
-                ..Default::default()
-            })
-            .clone();
+    if raw.eq_ignore_ascii_case("Georgia") || raw == reading_serif_family() {
+        static FALLBACKS: OnceLock<gpui::FontFallbacks> = OnceLock::new();
+        let fallbacks = FALLBACKS.get_or_init(|| {
+            gpui::FontFallbacks::from_fonts(vec![
+                "Noto Serif CJK SC".to_owned(),
+                "Noto Serif SC".to_owned(),
+                "Source Han Serif SC".to_owned(),
+                "Songti SC".to_owned(),
+                "STSong".to_owned(),
+                "SimSun".to_owned(),
+                "Microsoft YaHei UI".to_owned(),
+            ])
+        });
+        return gpui::Font {
+            family: raw.to_owned().into(),
+            fallbacks: Some(fallbacks.clone()),
+            ..Default::default()
+        };
     }
     gpui::Font {
         family: raw.to_owned().into(),
@@ -206,6 +238,10 @@ mod tests {
             "JetBrains Mono"
         );
         assert!(resolve_editor_font(Some("Georgia")).fallbacks.is_some());
+        let installed = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert_eq!(pick_reading_serif(&installed(&["Georgia", "SimSun"])), "Georgia");
+        assert_eq!(pick_reading_serif(&installed(&["华文宋体"])), "STSong");
+        assert_eq!(pick_reading_serif(&installed(&["STSong", "noto serif sc"])), "Noto Serif SC");
 
         assert_eq!(editor_font_label(None, UiLocale::ZhCn), "默认字体");
         assert_eq!(editor_font_label(None, UiLocale::En), "Default");

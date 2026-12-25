@@ -62,6 +62,7 @@ pub enum EditorToolbarAction {
     InsertLinkPrompt,
     AttachFilePicker,
     ToggleFindBar,
+    ToggleZen,
     SetFontFamily(Option<String>),
     OpenCustomFontSettings,
     ToggleMenu(EditorMenu),
@@ -91,6 +92,26 @@ pub(super) struct ToolbarState {
     pub editable: bool,
 }
 
+/// Width of one icon button and the gap beside it.
+const TOOL_BUTTON_SLOT: f32 = 36.0;
+
+/// Whether an editor bar `width` wide has room for the Zen button.
+///
+/// The thresholds are the summed widths of the other bar items in each layout.
+fn zen_fits_in_bar(width: f32, zh: bool, lock_button: bool) -> bool {
+    let lock = if lock_button { TOOL_BUTTON_SLOT } else { 0.0 };
+    let compact = width < if zh { 600.0 } else { 650.0 };
+    let needed = match (compact, zh) {
+        // The save button gains its label at 520px.
+        (true, true) => if width < 520.0 { 448.0 } else { 492.0 },
+        (true, false) => if width < 520.0 { 492.0 } else { 532.0 },
+        (false, true) => 636.0 + lock,
+        // Operation buttons gain their labels at 1080px.
+        (false, false) => lock + if width < 1080.0 { 688.0 } else { 1080.0 },
+    };
+    width >= needed
+}
+
 /// The overlay is painted after the scrollable editor to keep every command reachable.
 pub(super) fn render_editor_toolbar<T: 'static>(
     state: &AppState,
@@ -111,6 +132,13 @@ pub(super) fn render_editor_toolbar<T: 'static>(
     let open_window = loc.pick("Open in new window", "在新窗口打开");
     let compact = ui.width < if loc.is_cjk_zh() { 600.0 } else { 650.0 };
     let wide = ui.width >= 900.0;
+    let zen_label = loc.pick("Zen mode (double-click blank area)", "禅模式（双击空白处）");
+    let lock_button = note.encrypt && can_read && !compact;
+    let all_fit = zen_fits_in_bar(ui.width, loc.is_cjk_zh(), lock_button);
+    // Where the bar is one button short, Share moves to the menu and Zen keeps its place.
+    let zen_in_bar = all_fit
+        || (!compact && zen_fits_in_bar(ui.width + TOOL_BUTTON_SLOT, loc.is_cjk_zh(), lock_button));
+    let share_in_bar = !compact && (all_fit || !zen_in_bar || !can_read);
     let save_label = if dirty { loc.pick("Save", "保存") } else { loc.pick("Saved", "已保存") };
     let click = |action: Action| {
         let cb = on_action.clone();
@@ -195,8 +223,11 @@ pub(super) fn render_editor_toolbar<T: 'static>(
         ("ed-todo-btn", "icons/todo.svg", loc.pick("Linked tasks", "关联待办"), state.note_todo_drawer_open, Action::ToggleNoteTodos),
         ("ed-share-btn", "icons/share.svg", loc.pick("Share", "共享笔记"), false, Action::OpenShare(id.clone())),
     ];
-    bar = bar.child(div().flex_1()).child(modes).child(tool_divider(theme))
-        .child(icon("ed-find-btn", "icons/search.svg", loc.pick("Find  Ctrl+F", "查找  Ctrl+F"),
+    bar = bar.child(div().flex_1()).child(modes).child(tool_divider(theme));
+    if can_read && zen_in_bar {
+        bar = bar.child(icon("ed-zen-btn", "icons/zen.svg", zen_label, false, Action::ToggleZen));
+    }
+    bar = bar.child(icon("ed-find-btn", "icons/search.svg", loc.pick("Find  Ctrl+F", "查找  Ctrl+F"),
             state.find_in_note_open, Action::ToggleFindBar))
         .child(
             menu_trigger_button("ed-ai-btn", loc.pick("AI assistant", "AI 助手"), ui.menu == Some(EditorMenu::Ai), theme)
@@ -209,7 +240,9 @@ pub(super) fn render_editor_toolbar<T: 'static>(
                 )),
         );
     if !compact {
-        for (key, path, label, active, action) in &additional {
+        for (key, path, label, active, action) in
+            additional.iter().filter(|item| share_in_bar || item.0 != "ed-share-btn")
+        {
             bar = bar.child(icon(*key, *path, label, *active, action.clone()));
         }
     }
@@ -261,8 +294,11 @@ pub(super) fn render_editor_toolbar<T: 'static>(
                 menu = menu.child(item(key, path, label, action));
             }
         }
-        if compact {
-            for (key, path, label, _, action) in additional {
+        if can_read && !zen_in_bar {
+            menu = menu.child(item("ed-zen-menu-item", "icons/zen.svg", zen_label, Action::ToggleZen));
+        }
+        for (key, path, label, _, action) in additional {
+            if compact || (!share_in_bar && key == "ed-share-btn") {
                 menu = menu.child(item(key, path, label, action));
             }
         }

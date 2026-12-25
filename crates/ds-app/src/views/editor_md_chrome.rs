@@ -399,7 +399,10 @@ pub(crate) fn parse_gfm_callout(text: &str) -> Option<(&'static str, &str, u8)> 
     for (tag, label, kind) in [("[!NOTE]", "NOTE", 0u8), ("[!TIP]", "TIP", 1), ("[!IMPORTANT]", "IMPORTANT", 2), ("[!WARNING]", "WARNING", 3), ("[!CAUTION]", "CAUTION", 4)] {
         if let Some(after) = trimmed.strip_prefix(tag) {
             let trimmed_after = after.trim_start_matches([' ', '\t']);
-            let body = trimmed_after.strip_prefix('\n').unwrap_or(trimmed_after);
+            let body = trimmed_after
+                .strip_prefix("\r\n")
+                .or_else(|| trimmed_after.strip_prefix('\n'))
+                .unwrap_or(trimmed_after);
             return Some((label, body, kind));
         }
     }
@@ -428,8 +431,8 @@ pub(crate) fn render_gfm_callout(
         .p_3()
         .rounded(px(8.0))
         .bg(soft_bg)
-        .border_l_4()
-        .border_color(accent)
+        .border_1()
+        .border_color(accent.alpha(0.45))
         .flex()
         .flex_col()
         .gap_1()
@@ -470,6 +473,12 @@ mod tests {
     use crate::rich_input_rules::{compute_rich_doc_stats, extract_rich_outline};
     use crate::rich_model::{BlockAlign, InlineRun, RichBlock};
     use crate::state::{AppState, EditorMode};
+
+    #[test]
+    fn parse_gfm_callout_handles_lf_and_crlf() {
+        assert_eq!(super::parse_gfm_callout("[!NOTE]\nHello"), Some(("NOTE", "Hello", 0)));
+        assert_eq!(super::parse_gfm_callout("[!WARNING]\r\nCareful"), Some(("WARNING", "Careful", 3)));
+    }
 
     #[test]
     fn cached_rich_and_markdown_chrome_match_direct_scans_across_edits() {

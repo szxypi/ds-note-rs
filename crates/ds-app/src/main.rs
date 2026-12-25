@@ -465,6 +465,9 @@ fn main() {
 
     let guard_for_quit = instance_guard.clone();
     app.run(move |cx: &mut App| {
+        // Pick the reading serif from the installed fonts before any view is laid out.
+        #[cfg(target_os = "windows")]
+        ds_app::theme::detect_reading_serif(&cx.text_system().all_font_names());
         let initial_state = AppState::open_local(&data_dir).unwrap_or_else(|err| {
             tracing::warn!("Falling back to in-memory demo store: {err}");
             AppState::with_demo_store()

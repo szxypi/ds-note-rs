@@ -21,11 +21,12 @@ pub(crate) fn folio_light() -> DsTheme {
         control_bg: rgba(0x5E392310).into(),
         control_hover_bg: rgb(0xEDE3D4).into(),
         border: rgb(0xDCD1BE).into(),
+        control_border: rgb(0x958A79).into(),
         divider: rgb(0xE7DECE).into(),
         text: rgb(0x332D26).into(),
-        text_secondary: rgb(0x594E43).into(),
-        muted: rgb(0x706454).into(),
-        muted_subtle: rgb(0x736858).into(),
+        text_secondary: rgb(0x51463C).into(),
+        muted: rgb(0x5F5344).into(),
+        muted_subtle: rgb(0x685D4E).into(),
         primary: rgb(0x964031).into(),
         primary_hover: rgb(0x763024).into(),
         primary_soft: rgb(0xF6E3D7).into(),
@@ -36,7 +37,13 @@ pub(crate) fn folio_light() -> DsTheme {
         toast_bg: rgba(0x372B24F5).into(),
         toast_fg: rgb(0xFFFBF3).into(),
     };
-    assemble(ThemeMode::FolioLight, p, SemanticSpec::light_default())
+    let s = SemanticSpec {
+        success: rgb(0x4E6827).into(), success_soft: rgba(0x4E68271A).into(),
+        warning: rgb(0x855603).into(), warning_soft: rgba(0x8556031A).into(),
+        danger: rgb(0xAE2440).into(), danger_soft: rgba(0xAE24401A).into(),
+        highlight: rgb(0xE8A93A).into(),
+    };
+    assemble(ThemeMode::FolioLight, p, s)
 }
 
 pub(crate) fn folio_dark() -> DsTheme {
@@ -56,11 +63,12 @@ pub(crate) fn folio_dark() -> DsTheme {
         control_bg: rgba(0xF5D9B811).into(),
         control_hover_bg: rgb(0x433931).into(),
         border: rgb(0x50443A).into(),
+        control_border: rgb(0x84776C).into(),
         divider: rgb(0x423932).into(),
         text: rgb(0xEEE2CB).into(),
         text_secondary: rgb(0xD7C7AF).into(),
-        muted: rgb(0xBBA892).into(),
-        muted_subtle: rgb(0xAC9A84).into(),
+        muted: rgb(0xC1AE98).into(),
+        muted_subtle: rgb(0xB5A38C).into(),
         primary: rgb(0xEFA883).into(),
         primary_hover: rgb(0xF5C099).into(),
         primary_soft: rgb(0x493226).into(),
@@ -71,7 +79,13 @@ pub(crate) fn folio_dark() -> DsTheme {
         toast_bg: rgba(0xEEE2CBF5).into(),
         toast_fg: rgb(0x2C2623).into(),
     };
-    assemble(ThemeMode::FolioDark, p, SemanticSpec::dark_default())
+    let s = SemanticSpec {
+        success: rgb(0xB0CB8C).into(), success_soft: rgba(0xB0CB8C24).into(),
+        warning: rgb(0xE6B45F).into(), warning_soft: rgba(0xE6B45F24).into(),
+        danger: rgb(0xFF9096).into(), danger_soft: rgba(0xFF909624).into(),
+        highlight: rgb(0xDDA24A).into(),
+    };
+    assemble(ThemeMode::FolioDark, p, s)
 }
 
 pub(crate) fn tide_light() -> DsTheme {
@@ -91,11 +105,12 @@ pub(crate) fn tide_light() -> DsTheme {
         control_bg: rgba(0x233D7C0E).into(),
         control_hover_bg: rgb(0xDFE6F3).into(),
         border: rgb(0xCFD7E6).into(),
+        control_border: rgb(0x848B99).into(),
         divider: rgb(0xDAE1EE).into(),
         text: rgb(0x222F49).into(),
-        text_secondary: rgb(0x40506C).into(),
-        muted: rgb(0x546581).into(),
-        muted_subtle: rgb(0x596A86).into(),
+        text_secondary: rgb(0x394864).into(),
+        muted: rgb(0x455570).into(),
+        muted_subtle: rgb(0x4E5F7B).into(),
         primary: rgb(0x405996).into(),
         primary_hover: rgb(0x2E4478).into(),
         primary_soft: rgb(0xE0E9FB).into(),
@@ -106,7 +121,13 @@ pub(crate) fn tide_light() -> DsTheme {
         toast_bg: rgba(0x202F4AF5).into(),
         toast_fg: rgb(0xF7F9FE).into(),
     };
-    assemble(ThemeMode::TideLight, p, SemanticSpec::light_default())
+    let s = SemanticSpec {
+        success: rgb(0x156C5D).into(), success_soft: rgba(0x156C5D1A).into(),
+        warning: rgb(0x835813).into(), warning_soft: rgba(0x8358131A).into(),
+        danger: rgb(0xAF2E4A).into(), danger_soft: rgba(0xAF2E4A1A).into(),
+        highlight: rgb(0xEDB54A).into(),
+    };
+    assemble(ThemeMode::TideLight, p, s)
 }
 
 pub(crate) fn tide_dark() -> DsTheme {
@@ -126,11 +147,12 @@ pub(crate) fn tide_dark() -> DsTheme {
         control_bg: rgba(0xBAD4FF12).into(),
         control_hover_bg: rgb(0x2D3C58).into(),
         border: rgb(0x374968).into(),
+        control_border: rgb(0x677A9C).into(),
         divider: rgb(0x2E3F5D).into(),
         text: rgb(0xDFE7F6).into(),
         text_secondary: rgb(0xBACAE3).into(),
-        muted: rgb(0x98ACC9).into(),
-        muted_subtle: rgb(0x8DA1BE).into(),
+        muted: rgb(0xA2B6D3).into(),
+        muted_subtle: rgb(0x97ABC8).into(),
         primary: rgb(0x9ABAFE).into(),
         primary_hover: rgb(0xB7CEFF).into(),
         primary_soft: rgb(0x293C60).into(),
@@ -141,5 +163,11 @@ pub(crate) fn tide_dark() -> DsTheme {
         toast_bg: rgba(0xDFE7F6F5).into(),
         toast_fg: rgb(0x162235).into(),
     };
-    assemble(ThemeMode::TideDark, p, SemanticSpec::dark_default())
+    let s = SemanticSpec {
+        success: rgb(0x7ED6B8).into(), success_soft: rgba(0x7ED6B824).into(),
+        warning: rgb(0xEDC272).into(), warning_soft: rgba(0xEDC27224).into(),
+        danger: rgb(0xFF98A6).into(), danger_soft: rgba(0xFF98A624).into(),
+        highlight: rgb(0xE3B45C).into(),
+    };
+    assemble(ThemeMode::TideDark, p, s)
 }

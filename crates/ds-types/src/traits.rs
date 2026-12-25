@@ -10,7 +10,8 @@ use crate::models::{
     SortDirection, Tag, Todo, UserSetting,
 };
 use crate::sync_types::{
-    ConflictMarkResult, NoteSyncBase, ServerInfo, SyncConflictRecord, SyncQueueItem, TlsPinRecord,
+    ConflictMarkResult, NoteSyncBase, ServerInfo, SyncActionKind, SyncConflictRecord,
+    SyncQueueItem, TlsPinRecord,
 };
 
 /// Persistent relational + full-text storage contract implemented by `ds-storage`.
@@ -326,6 +327,54 @@ pub trait NoteStore: Send + Sync {
             todos,
             pruned_note_ids,
         )
+    }
+
+    /// Commits an intermediate pull checkpoint: upserts `notebooks`, `tags`, and `notes` in one
+    /// transaction while protecting entities with pending offline mutations. Never prunes.
+    ///
+    /// `notes` must hold only notes that did not exist locally when the pull started. Advancing the
+    /// `ver` of a note that is open in an editor would hide a conflicting server edit from the next
+    /// push, so updates of existing notes belong to the final guarded commit.
+    ///
+    /// Returns `Ok(false)` when the store does not support checkpoints; the caller must then keep
+    /// the notes and pass them to [`NoteStore::apply_pull_snapshot_batch_guarded`].
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the checkpoint transaction fails.
+    fn apply_pull_notes_partial(
+        &self,
+        _notebooks: &[Notebook],
+        _notes: &[Note],
+        _tags: &[Tag],
+    ) -> Result<bool, StorageError> {
+        Ok(false)
+    }
+
+    /// Lists the source IDs of every row in the sync queue, including quarantined conflicts.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading the queue fails.
+    fn pending_sync_sources(&self) -> Result<std::collections::HashSet<String>, StorageError> {
+        Ok(self
+            .list_eligible_sync_batch(i64::MAX, 4096)?
+            .into_iter()
+            .map(|(item, _)| item.source_id.as_str().to_owned())
+            .collect())
+    }
+
+    /// Lists IDs of notebooks whose deletion is still waiting in the sync queue.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading the queue fails.
+    fn pending_notebook_deletions(
+        &self,
+    ) -> Result<std::collections::HashSet<ObjectId>, StorageError> {
+        Ok(self
+            .list_eligible_sync_batch(i64::MAX, 4096)?
+            .into_iter()
+            .filter(|(item, _)| item.action == SyncActionKind::DeleteNotebook)
+            .map(|(item, _)| item.source_id)
+            .collect())
     }
 
     /// Lists `(ver, thumb)` sync metadata keyed by `object_id` across active and recycled notes.
@@ -905,6 +954,18 @@ pub trait BlobStore: Send + Sync {
         let mut bytes = self.get_attachment(file_id)?;
         bytes.truncate(max_bytes);
         Ok(bytes)
+    }
+
+    /// Returns the stored byte length of an attachment, or `None` when the blob is missing.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if the blob exists but cannot be inspected.
+    fn attachment_len(&self, file_id: &ObjectId) -> Result<Option<u64>, StorageError> {
+        match self.get_attachment(file_id) {
+            Ok(bytes) => Ok(Some(bytes.len() as u64)),
+            Err(StorageError::NotFound(_)) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Stores a note thumbnail PNG and returns its relative path.
