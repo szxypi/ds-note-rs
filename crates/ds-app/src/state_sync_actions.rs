@@ -357,30 +357,17 @@ impl AppState {
         }
     }
 
-    /// Renames a notebook stack and queues `SetStack` for synced notebooks.
+    /// Renames a notebook stack by setting member notebook `stack` fields so each queues `SetNotebook`.
     pub fn rename_stack(&mut self, old_name: &str, new_name: &str) {
         let trimmed = new_name.trim();
         if trimmed.is_empty() || old_name == trimmed {
             return;
         }
-        let uid = self.server_info.as_ref().map(|s| s.uid).unwrap_or(1024);
-        let mut has_synced = false;
         for mut nb in self.notebooks.clone() {
             if nb.stack.as_deref() == Some(old_name) {
                 nb.stack = Some(trimmed.to_owned());
-                let is_synced = nb.remote_object_id.is_some() || !nb.object_id.is_local();
-                if is_synced {
-                    has_synced = true;
-                }
-                let _ = self.note_store.save_notebook(&nb, !is_synced);
+                let _ = self.note_store.save_notebook(&nb, true);
             }
-        }
-        if has_synced {
-            self.enqueue_sync_action(
-                SyncActionKind::SetStack,
-                ObjectId::from(format!("{old_name}#{uid}")),
-                serde_json::json!({ "name": trimmed }),
-            );
         }
         if self.nav == SidebarNav::Stack(old_name.to_owned()) {
             self.nav = SidebarNav::Stack(trimmed.to_owned());
@@ -399,26 +386,13 @@ impl AppState {
         self.refresh_all();
     }
 
-    /// Dissolves a notebook stack and queues `DeleteStack` for synced notebooks.
+    /// Dissolves a notebook stack by clearing member notebook `stack` fields so each queues `SetNotebook`.
     pub fn delete_stack(&mut self, stack_name: &str) {
-        let uid = self.server_info.as_ref().map(|s| s.uid).unwrap_or(1024);
-        let mut has_synced = false;
         for mut nb in self.notebooks.clone() {
             if nb.stack.as_deref() == Some(stack_name) {
                 nb.stack = None;
-                let is_synced = nb.remote_object_id.is_some() || !nb.object_id.is_local();
-                if is_synced {
-                    has_synced = true;
-                }
-                let _ = self.note_store.save_notebook(&nb, !is_synced);
+                let _ = self.note_store.save_notebook(&nb, true);
             }
-        }
-        if has_synced {
-            self.enqueue_sync_action(
-                SyncActionKind::DeleteStack,
-                ObjectId::from(format!("{stack_name}#{uid}")),
-                serde_json::json!({}),
-            );
         }
         if self.nav == SidebarNav::Stack(stack_name.to_owned()) {
             self.nav = SidebarNav::AllNotes;
@@ -580,23 +554,22 @@ mod tests {
         s.rename_tag("old", "new");
         s.delete_tag("new");
 
-        let actions: Vec<SyncActionKind> = db
-            .list_pending_sync()
-            .unwrap()
-            .into_iter()
-            .map(|i| i.action)
-            .collect();
+        let pending = db.list_pending_sync().unwrap();
+        let actions: Vec<SyncActionKind> = pending.iter().map(|i| i.action).collect();
         assert_eq!(
             actions,
             vec![
                 SyncActionKind::SetAsPreset,
                 SyncActionKind::ArchiveNotebook,
-                SyncActionKind::SetStack,
-                SyncActionKind::DeleteStack,
+                SyncActionKind::SetNotebook,
                 SyncActionKind::SetTag,
                 SyncActionKind::DeleteTag,
             ]
         );
+        let set_nb = pending.iter().find(|i| i.action == SyncActionKind::SetNotebook).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&set_nb.payload_json).unwrap();
+        assert!(payload.get("stack").is_some_and(serde_json::Value::is_null));
+        assert!(s.notebooks.iter().all(|n| n.stack.is_none()));
     }
 
     #[test]

@@ -149,7 +149,7 @@ pub enum NsxError {
 }
 
 /// Errors returned by network, QuickConnect, TLS, and sync operations.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum ProtocolError {
     /// Local SQLite or filesystem blob storage failure during sync.
     #[error("local storage error: {0}")]

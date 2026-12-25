@@ -1524,7 +1524,10 @@ version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "ds-core",
+ "ds-storage",
  "ds-types",
+ "flate2",
+ "futures-util",
  "hex",
  "proptest",
  "rand 0.8.8",

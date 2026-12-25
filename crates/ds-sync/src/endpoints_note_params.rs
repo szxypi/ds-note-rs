@@ -60,7 +60,7 @@ pub(crate) fn build_note_set_params(note: &Note, check_conflict: bool) -> BTreeM
     p
 }
 
-fn insert_optional_note_meta(p: &mut BTreeMap<String, Value>, note: &Note) {
+pub(crate) fn insert_optional_note_meta(p: &mut BTreeMap<String, Value>, note: &Note) {
     if let Some(url) = note.source_url.as_ref().filter(|s| !s.is_empty()) {
         p.insert("source_url".into(), Value::String(url.clone()));
     }

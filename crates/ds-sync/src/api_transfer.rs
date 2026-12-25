@@ -1,6 +1,6 @@
 //! Multipart attachment upload and raw binary download helpers for [`crate::api::SynoClient`].
 
-use crate::api::{SynoClient, is_reserved_param_key, read_body_capped};
+use crate::api::{SynoClient, is_reserved_param_key, read_response_body};
 use ds_types::{ProtocolError, SynoErrorCode};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::multipart::{Form, Part};
@@ -105,7 +105,8 @@ impl SynoClient {
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
-        let bytes = read_body_capped(resp, MAX_DOWNLOAD_BYTES, |e| self.map_reqwest_err(e)).await?;
+        let bytes =
+            read_response_body(resp, MAX_DOWNLOAD_BYTES, |e| self.map_reqwest_err(e)).await?;
         if bytes.len() <= MAX_ERROR_JSON_PROBE_BYTES
             && (is_json_ct || bytes.starts_with(b"{"))
             && let Ok(val) = serde_json::from_slice::<Value>(&bytes)

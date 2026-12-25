@@ -1,12 +1,53 @@
 //! Typed wrappers for `SYNO.NoteStation.*` Tag, Shortcut, Smart, Todo, and Share APIs.
 
 use crate::api::SynoClient;
+use crate::endpoints::{object_id_params, ok_ignoring};
 use crate::endpoints_models::{ShortcutListResp, SmartListResp, TagListResp, TodoListResp};
 use ds_types::{ProtocolError, SynoErrorCode, Todo, TodoPriority};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub use crate::endpoints_share::{SettingApi, ShareApi};
+
+pub(crate) fn tag_set_params(tag_id: &str, title: &str) -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        ("tag_id".into(), Value::String(tag_id.to_owned())),
+        ("title".into(), Value::String(title.to_owned())),
+    ])
+}
+
+pub(crate) fn tag_delete_params(tag_id: &str) -> BTreeMap<String, Value> {
+    BTreeMap::from([("tag_id".into(), Value::String(tag_id.to_owned()))])
+}
+
+pub(crate) fn smart_create_params(title: &str, query: &Value) -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        ("title".into(), Value::String(title.to_owned())),
+        ("query".into(), query.clone()),
+    ])
+}
+
+pub(crate) fn smart_set_params(
+    object_id: &str,
+    title: Option<&str>,
+    query: Option<&Value>,
+) -> BTreeMap<String, Value> {
+    let mut p = object_id_params(object_id);
+    if let Some(t) = title {
+        p.insert("title".into(), Value::String(t.to_owned()));
+    }
+    if let Some(q) = query {
+        p.insert("query".into(), q.clone());
+    }
+    p
+}
+
+pub(crate) fn todo_delete_params(object_id: &str) -> BTreeMap<String, Value> {
+    BTreeMap::from([(
+        "object_id".into(),
+        Value::Array(vec![Value::String(object_id.to_owned())]),
+    )])
+}
 
 /// `SYNO.NoteStation.Tag` APIs.
 #[derive(Debug, Default, Clone, Copy)]
@@ -38,7 +79,9 @@ impl TagApi {
         }
         p.insert("smart_id".into(), Value::String("*".into()));
         p.insert("perm_from".into(), Value::String("smart".into()));
-        client.call_entry("SYNO.NoteStation.Tag", 2, "list", &p).await
+        client
+            .call_entry("SYNO.NoteStation.Tag", 2, "list", &p)
+            .await
     }
 
     /// Renames a tag (`SYNO.NoteStation.Tag` v1 `set`).
@@ -51,9 +94,7 @@ impl TagApi {
         tag_id: &str,
         title: &str,
     ) -> Result<Value, ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert("tag_id".into(), Value::String(tag_id.to_owned()));
-        p.insert("title".into(), Value::String(title.to_owned()));
+        let p = tag_set_params(tag_id, title);
         client
             .call_entry("SYNO.NoteStation.Tag", 1, "set", &p)
             .await
@@ -64,8 +105,7 @@ impl TagApi {
     /// # Errors
     /// Returns [`ProtocolError`] on failure.
     pub async fn delete(&self, client: &SynoClient, tag_id: &str) -> Result<Value, ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert("tag_id".into(), Value::String(tag_id.to_owned()));
+        let p = tag_delete_params(tag_id);
         client
             .call_entry("SYNO.NoteStation.Tag", 1, "delete", &p)
             .await
@@ -128,17 +168,12 @@ impl ShortcutApi {
         category: &str,
     ) -> Result<(), ProtocolError> {
         let p = shortcut_target_params(id, category);
-        match client
-            .call_entry::<Value>("SYNO.NoteStation.Shortcut", 1, "delete", &p)
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(ProtocolError::Api {
-                code: SynoErrorCode::ItemMissing | SynoErrorCode::NotFound,
-                ..
-            }) => Ok(()),
-            Err(e) => Err(e),
-        }
+        ok_ignoring(
+            client
+                .call_entry::<Value>("SYNO.NoteStation.Shortcut", 1, "delete", &p)
+                .await,
+            &[SynoErrorCode::ItemMissing, SynoErrorCode::NotFound],
+        )
     }
 }
 
@@ -161,7 +196,7 @@ fn shortcut_param_key(id: &str, category: &str) -> &'static str {
     }
 }
 
-fn shortcut_target_params(id: &str, category: &str) -> BTreeMap<String, Value> {
+pub(crate) fn shortcut_target_params(id: &str, category: &str) -> BTreeMap<String, Value> {
     let mut p = BTreeMap::new();
     let key = shortcut_param_key(id, category);
     p.insert(key.into(), Value::Array(vec![Value::String(id.to_owned())]));
@@ -195,9 +230,7 @@ impl SmartApi {
         title: &str,
         query: &Value,
     ) -> Result<Value, ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert("title".into(), Value::String(title.to_owned()));
-        p.insert("query".into(), query.clone());
+        let p = smart_create_params(title, query);
         client
             .call_entry("SYNO.NoteStation.Smart", 1, "create", &p)
             .await
@@ -214,14 +247,7 @@ impl SmartApi {
         title: Option<&str>,
         query: Option<&Value>,
     ) -> Result<Value, ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert("object_id".into(), Value::String(object_id.to_owned()));
-        if let Some(t) = title {
-            p.insert("title".into(), Value::String(t.to_owned()));
-        }
-        if let Some(q) = query {
-            p.insert("query".into(), q.clone());
-        }
+        let p = smart_set_params(object_id, title, query);
         client
             .call_entry("SYNO.NoteStation.Smart", 1, "set", &p)
             .await
@@ -232,19 +258,13 @@ impl SmartApi {
     /// # Errors
     /// Returns [`ProtocolError`] on non-1003/114 API error.
     pub async fn delete(&self, client: &SynoClient, object_id: &str) -> Result<(), ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert("object_id".into(), Value::String(object_id.to_owned()));
-        match client
-            .call_entry::<Value>("SYNO.NoteStation.Smart", 1, "delete", &p)
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(ProtocolError::Api {
-                code: SynoErrorCode::ItemMissing | SynoErrorCode::NotFound,
-                ..
-            }) => Ok(()),
-            Err(e) => Err(e),
-        }
+        let p = object_id_params(object_id);
+        ok_ignoring(
+            client
+                .call_entry::<Value>("SYNO.NoteStation.Smart", 1, "delete", &p)
+                .await,
+            &[SynoErrorCode::ItemMissing, SynoErrorCode::NotFound],
+        )
     }
 }
 
@@ -301,7 +321,11 @@ impl TodoApi {
     ///
     /// # Errors
     /// Returns [`ProtocolError`] on failure.
-    pub async fn create_todo(&self, client: &SynoClient, todo: &Todo) -> Result<Value, ProtocolError> {
+    pub async fn create_todo(
+        &self,
+        client: &SynoClient,
+        todo: &Todo,
+    ) -> Result<Value, ProtocolError> {
         let p = todo_create_params(todo);
         client
             .call_entry("SYNO.NoteStation.Todo", 2, "create", &p)
@@ -324,22 +348,13 @@ impl TodoApi {
     /// # Errors
     /// Returns [`ProtocolError`] on non-1003/114 API error.
     pub async fn delete(&self, client: &SynoClient, object_id: &str) -> Result<(), ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert(
-            "object_id".into(),
-            Value::Array(vec![Value::String(object_id.to_owned())]),
-        );
-        match client
-            .call_entry::<Value>("SYNO.NoteStation.Todo", 1, "delete", &p)
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(ProtocolError::Api {
-                code: SynoErrorCode::ItemMissing | SynoErrorCode::NotFound,
-                ..
-            }) => Ok(()),
-            Err(e) => Err(e),
-        }
+        let p = todo_delete_params(object_id);
+        ok_ignoring(
+            client
+                .call_entry::<Value>("SYNO.NoteStation.Todo", 1, "delete", &p)
+                .await,
+            &[SynoErrorCode::ItemMissing, SynoErrorCode::NotFound],
+        )
     }
 }
 
@@ -352,7 +367,7 @@ fn todo_priority_to_wire(p: TodoPriority) -> i64 {
     }
 }
 
-fn todo_create_params(todo: &Todo) -> BTreeMap<String, Value> {
+pub(crate) fn todo_create_params(todo: &Todo) -> BTreeMap<String, Value> {
     let mut p = BTreeMap::new();
     let due_wire = todo.due_date.filter(|&d| d > 0).unwrap_or(-1);
     let rem_wire = if due_wire > 0 {
@@ -363,7 +378,10 @@ fn todo_create_params(todo: &Todo) -> BTreeMap<String, Value> {
     p.insert("title".into(), Value::String(todo.title.clone()));
     p.insert("done".into(), Value::Bool(todo.done));
     p.insert("due_date".into(), Value::from(due_wire));
-    p.insert("priority".into(), Value::from(todo_priority_to_wire(todo.priority)));
+    p.insert(
+        "priority".into(),
+        Value::from(todo_priority_to_wire(todo.priority)),
+    );
     p.insert("reminder_offset".into(), Value::from(rem_wire));
     p.insert("star".into(), Value::Bool(todo.star));
     if !todo.comment.is_empty() {
@@ -378,7 +396,7 @@ fn todo_create_params(todo: &Todo) -> BTreeMap<String, Value> {
     p
 }
 
-fn todo_set_params(todo: &Todo) -> BTreeMap<String, Value> {
+pub(crate) fn todo_set_params(todo: &Todo) -> BTreeMap<String, Value> {
     let target_id = todo
         .remote_object_id
         .as_ref()
@@ -392,11 +410,17 @@ fn todo_set_params(todo: &Todo) -> BTreeMap<String, Value> {
         -1
     };
     let mut p = BTreeMap::new();
-    p.insert("object_id".into(), Value::Array(vec![Value::String(target_id)]));
+    p.insert(
+        "object_id".into(),
+        Value::Array(vec![Value::String(target_id)]),
+    );
     p.insert("title".into(), Value::String(todo.title.clone()));
     p.insert("done".into(), Value::Bool(todo.done));
     p.insert("due_date".into(), Value::from(due_wire));
-    p.insert("priority".into(), Value::from(todo_priority_to_wire(todo.priority)));
+    p.insert(
+        "priority".into(),
+        Value::from(todo_priority_to_wire(todo.priority)),
+    );
     p.insert("reminder_offset".into(), Value::from(rem_wire));
     p.insert("star".into(), Value::Bool(todo.star));
     p.insert("comment".into(), Value::String(todo.comment.clone()));
@@ -460,7 +484,10 @@ mod tests {
             }],
         };
         let p = todo_set_params(&todo);
-        assert_eq!(p.get("object_id"), Some(&Value::Array(vec![Value::String("1036_ABC".into())])));
+        assert_eq!(
+            p.get("object_id"),
+            Some(&Value::Array(vec![Value::String("1036_ABC".into())]))
+        );
         assert_eq!(p.get("due_date"), Some(&Value::from(-1)));
         assert_eq!(p.get("reminder_offset"), Some(&Value::from(-1)));
         assert_eq!(p.get("priority"), Some(&Value::from(-1)));
@@ -476,7 +503,10 @@ mod tests {
         assert_eq!(pc.get("priority"), Some(&Value::from(300)));
         assert_eq!(pc.get("due_date"), Some(&Value::from(1_765_000_000)));
         assert_eq!(pc.get("reminder_offset"), Some(&Value::from(300)));
-        assert_eq!(pc.get("parent_id"), Some(&Value::String("1036_PARENT".into())));
+        assert_eq!(
+            pc.get("parent_id"),
+            Some(&Value::String("1036_PARENT".into()))
+        );
         assert!(!pc.contains_key("object_id"));
     }
 }

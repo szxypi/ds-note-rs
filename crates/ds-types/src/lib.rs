@@ -29,7 +29,7 @@ pub use models::{
 };
 pub use sync_types::{
     ApiEndpointInfo, ConflictInfo, ConflictMarkResult, ConflictResolution, LoginState,
-    NoteSyncBase, ServerInfo, SyncActionKind, SyncConflictRecord, SyncQueueItem, SyncStatus,
-    TlsPinRecord,
+    NoteSyncBase, ServerInfo, SyncActionKind, SyncBatchWrite, SyncConflictRecord,
+    SyncQueueItem, SyncStatus, TlsPinRecord,
 };
 pub use traits::{BlobStore, NoteStore, VaultStore};

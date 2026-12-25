@@ -20,6 +20,7 @@ mod sqlite_entity_ops;
 mod sqlite_mappers;
 mod sqlite_mutations;
 mod sqlite_note_ops;
+mod sqlite_push_batch;
 mod sqlite_remap;
 mod sqlite_search;
 pub mod sqlite_sidebar;

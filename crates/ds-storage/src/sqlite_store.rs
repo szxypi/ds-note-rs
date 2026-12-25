@@ -193,8 +193,10 @@ impl SqliteNoteStore {
         if needs_rebuild {
             let search_att = load_search_attachment_flag(conn)?;
             let has_files = has_any_files_fts(conn)?;
-            self.search_attachment.store(search_att, AtomicOrdering::Release);
-            self.files_fts_non_empty.store(has_files, AtomicOrdering::Release);
+            self.search_attachment
+                .store(search_att, AtomicOrdering::Release);
+            self.files_fts_non_empty
+                .store(has_files, AtomicOrdering::Release);
             self.cached_data_version.store(dv, AtomicOrdering::Release);
             *wguard = Some(NoteSearchIndex::build_from_conn(conn, dv)?);
         }
@@ -263,7 +265,8 @@ impl SqliteNoteStore {
                 }
             });
             if let Some(flag) = files_non_empty_after {
-                self.files_fts_non_empty.store(flag, AtomicOrdering::Release);
+                self.files_fts_non_empty
+                    .store(flag, AtomicOrdering::Release);
             } else if !outcome.removed_files.is_empty()
                 && let Ok(has) = has_any_files_fts(conn)
             {
@@ -341,8 +344,10 @@ impl SqliteNoteStore {
             if dv != self.cached_data_version.load(AtomicOrdering::Acquire) {
                 let search_att = load_search_attachment_flag(conn)?;
                 let has_files = has_any_files_fts(conn)?;
-                self.search_attachment.store(search_att, AtomicOrdering::Release);
-                self.files_fts_non_empty.store(has_files, AtomicOrdering::Release);
+                self.search_attachment
+                    .store(search_att, AtomicOrdering::Release);
+                self.files_fts_non_empty
+                    .store(has_files, AtomicOrdering::Release);
                 self.cached_data_version.store(dv, AtomicOrdering::Release);
             }
         }
@@ -414,23 +419,24 @@ impl SqliteNoteStore {
                        )"
                 );
                 let has_blobs = self.blobs.is_some();
-                let mut collect_chunk = |stmt: &mut rusqlite::Statement<'_>| -> Result<(), StorageError> {
-                    let mut rows = stmt
-                        .query(params_from_iter(chunk.iter().copied()))
-                        .map_err(db_err)?;
-                    while let Some(row) = rows.next().map_err(db_err)? {
-                        let oid_str: String = row.get(0).map_err(db_err)?;
-                        let is_enc: bool = row.get::<_, i64>(1).map_err(db_err)? != 0;
-                        let needs_blob: bool = row.get::<_, i64>(2).map_err(db_err)? != 0;
-                        let oid = ObjectId::from(oid_str);
-                        if is_enc {
-                            out.insert(oid);
-                        } else if needs_blob && has_blobs {
-                            blob_candidates.push(oid);
+                let mut collect_chunk =
+                    |stmt: &mut rusqlite::Statement<'_>| -> Result<(), StorageError> {
+                        let mut rows = stmt
+                            .query(params_from_iter(chunk.iter().copied()))
+                            .map_err(db_err)?;
+                        while let Some(row) = rows.next().map_err(db_err)? {
+                            let oid_str: String = row.get(0).map_err(db_err)?;
+                            let is_enc: bool = row.get::<_, i64>(1).map_err(db_err)? != 0;
+                            let needs_blob: bool = row.get::<_, i64>(2).map_err(db_err)? != 0;
+                            let oid = ObjectId::from(oid_str);
+                            if is_enc {
+                                out.insert(oid);
+                            } else if needs_blob && has_blobs {
+                                blob_candidates.push(oid);
+                            }
                         }
-                    }
-                    Ok(())
-                };
+                        Ok(())
+                    };
                 if chunk.len() <= 32 {
                     let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
                     collect_chunk(&mut stmt)?;
@@ -511,9 +517,8 @@ impl SqliteNoteStore {
         apply_blob_cleanup(
             self.blobs.as_ref(),
             &BatchBlobEffects {
-                deleted_note_ids: Vec::new(),
                 deleted_file_ids: outcome.removed_files,
-                skipped_note_ids: Default::default(),
+                ..BatchBlobEffects::default()
             },
         )?;
         Ok(SavedNoteMeta {
@@ -564,7 +569,10 @@ impl SqliteNoteStore {
     ///
     /// # Errors
     /// Returns [`StorageError`] if persistence or queue insertion fails.
-    pub fn save_note_revision_forcing_ver(&self, note: &Note) -> Result<SavedNoteMeta, StorageError> {
+    pub fn save_note_revision_forcing_ver(
+        &self,
+        note: &Note,
+    ) -> Result<SavedNoteMeta, StorageError> {
         let expected = (!note.ver.is_empty()).then_some(note.ver.as_str());
         self.save_note_inner(note, true, Some(expected), true, false, &[])
     }
@@ -599,9 +607,7 @@ impl SqliteNoteStore {
                 (None, Some(false))
             }
             NoteListScope::AllNonRecycled => {
-                let sql = format!(
-                    "SELECT {SUMMARY_COLS} FROM note n WHERE n.recycle = 0 {order}"
-                );
+                let sql = format!("SELECT {SUMMARY_COLS} FROM note n WHERE n.recycle = 0 {order}");
                 let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
                 let mut rows = stmt.query([]).map_err(db_err)?;
                 while let Some(row) = rows.next().map_err(db_err)? {
@@ -610,9 +616,7 @@ impl SqliteNoteStore {
                 (None, Some(false))
             }
             NoteListScope::RecycleBin => {
-                let sql = format!(
-                    "SELECT {SUMMARY_COLS} FROM note n WHERE n.recycle = 1 {order}"
-                );
+                let sql = format!("SELECT {SUMMARY_COLS} FROM note n WHERE n.recycle = 1 {order}");
                 let mut stmt = conn.prepare_cached(&sql).map_err(db_err)?;
                 let mut rows = stmt.query([]).map_err(db_err)?;
                 while let Some(row) = rows.next().map_err(db_err)? {
@@ -759,7 +763,11 @@ impl SqliteNoteStore {
     ) -> Result<Vec<NoteSummary>, StorageError> {
         let conn = self.lock_conn()?;
         let order = order_clause(sort_by, direction);
-        let archive_clause = if include_archive { "" } else { " AND n.archive = 0" };
+        let archive_clause = if include_archive {
+            ""
+        } else {
+            " AND n.archive = 0"
+        };
         let sql = format!(
             "SELECT n.object_id, n.parent_id, n.title, n.brief, n.thumb_path,
                     n.mtime, n.ctime, n.recycle, n.encrypt, n.archive
@@ -850,7 +858,11 @@ impl SqliteNoteStore {
     ///
     /// # Errors
     /// Returns [`StorageError`] if persistence fails.
-    pub fn save_shortcut(&self, shortcut: &Shortcut, enqueue_sync: bool) -> Result<(), StorageError> {
+    pub fn save_shortcut(
+        &self,
+        shortcut: &Shortcut,
+        enqueue_sync: bool,
+    ) -> Result<(), StorageError> {
         <Self as NoteStore>::save_shortcut(self, shortcut, enqueue_sync)
     }
 
@@ -946,7 +958,12 @@ impl SqliteNoteStore {
                     "INSERT INTO files_fts (file_id, parent_id, md5, text) VALUES (?1, ?2, ?3, ?4)",
                 )
                 .map_err(db_err)?
-                .execute(params![file_id.as_str(), parent_id.as_str(), md5, tokenized])
+                .execute(params![
+                    file_id.as_str(),
+                    parent_id.as_str(),
+                    md5,
+                    tokenized
+                ])
                 .map_err(db_err)?;
                 Some(tx.last_insert_rowid())
             }
@@ -955,7 +972,8 @@ impl SqliteNoteStore {
         };
         tx.commit().map_err(db_err)?;
         if let Some(fts_row_id) = inserted_row_id {
-            self.files_fts_non_empty.store(true, AtomicOrdering::Release);
+            self.files_fts_non_empty
+                .store(true, AtomicOrdering::Release);
             self.apply_index_after_write(&conn, |idx| {
                 idx.upsert_file_fts(fts_row_id, file_id, parent_id, &tokenized);
             });
@@ -966,7 +984,8 @@ impl SqliteNoteStore {
                 has_after = Some(idx.has_files_fts_entries());
             });
             if let Some(flag) = has_after {
-                self.files_fts_non_empty.store(flag, AtomicOrdering::Release);
+                self.files_fts_non_empty
+                    .store(flag, AtomicOrdering::Release);
             } else if let Ok(has) = has_any_files_fts(&conn) {
                 self.files_fts_non_empty.store(has, AtomicOrdering::Release);
             }
@@ -1006,8 +1025,8 @@ impl SqliteNoteStore {
         let (changed, effects) = {
             let mut conn = self.lock_conn()?;
             let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_err)?;
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
             let res = crate::sqlite_batch::purge_demo_seed_data_in_tx(
                 &tx, nb_ids, note_ids, smart_ids, todo_ids,
             )?;
@@ -1029,8 +1048,8 @@ impl SqliteNoteStore {
         let effects = {
             let mut conn = self.lock_conn()?;
             let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_err)?;
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
             let eff = crate::sqlite_batch::clear_account_data_in_tx(&tx)?;
             tx.commit().map_err(db_err)?;
             let dv = if self.file_backed {
@@ -1038,7 +1057,8 @@ impl SqliteNoteStore {
             } else {
                 0
             };
-            self.files_fts_non_empty.store(false, AtomicOrdering::Release);
+            self.files_fts_non_empty
+                .store(false, AtomicOrdering::Release);
             self.apply_index_after_write(&conn, |idx| idx.clear_to_empty(dv));
             eff
         };
@@ -1054,10 +1074,12 @@ impl SqliteNoteStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
-        tx.prepare_cached("UPDATE todo SET due_date = NULL WHERE due_date IS NOT NULL AND due_date <= 0")
-            .map_err(db_err)?
-            .execute([])
-            .map_err(db_err)?;
+        tx.prepare_cached(
+            "UPDATE todo SET due_date = NULL WHERE due_date IS NOT NULL AND due_date <= 0",
+        )
+        .map_err(db_err)?
+        .execute([])
+        .map_err(db_err)?;
         tx.prepare_cached("UPDATE todo SET reminder_offset = NULL WHERE reminder_offset IS NOT NULL AND reminder_offset < 0")
             .map_err(db_err)?
             .execute([])
@@ -1086,21 +1108,20 @@ impl SqliteNoteStore {
     pub fn is_note_encrypted(&self, note_id: &ObjectId) -> Result<bool, StorageError> {
         let row: Option<(i64, String, String, i64)> = {
             let conn = self.lock_conn()?;
-            conn.prepare_cached("SELECT encrypt, content, brief, empty FROM note WHERE object_id = ?1")
-                .map_err(db_err)?
-                .query_row(params![note_id.as_str()], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })
-                .optional()
-                .map_err(db_err)?
+            conn.prepare_cached(
+                "SELECT encrypt, content, brief, empty FROM note WHERE object_id = ?1",
+            )
+            .map_err(db_err)?
+            .query_row(params![note_id.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()
+            .map_err(db_err)?
         };
         let Some((enc, content, brief, empty)) = row else {
             return Ok(false);
         };
-        if enc != 0
-            || is_salted_ciphertext_str(&content)
-            || is_salted_ciphertext_str(&brief)
-        {
+        if enc != 0 || is_salted_ciphertext_str(&content) || is_salted_ciphertext_str(&brief) {
             return Ok(true);
         }
         if content.is_empty()
@@ -1260,7 +1281,12 @@ impl SqliteNoteStore {
                     )
                     .map_err(db_err)?;
                 let crows = cstmt
-                    .query_map([], |row| Ok((ObjectId::from(row.get::<_, String>(0)?), row.get::<_, i64>(1)? != 0)))
+                    .query_map([], |row| {
+                        Ok((
+                            ObjectId::from(row.get::<_, String>(0)?),
+                            row.get::<_, i64>(1)? != 0,
+                        ))
+                    })
                     .map_err(db_err)?;
                 crows.collect::<Result<Vec<_>, _>>().map_err(db_err)?
             } else {
@@ -1360,11 +1386,21 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = SqliteNoteStore::open(tmp.path().join("perf.db")).unwrap();
         let conn = store.lock_conn().unwrap();
-        let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
-        let sync: i64 = conn.pragma_query_value(None, "synchronous", |r| r.get(0)).unwrap();
-        let cache: i64 = conn.pragma_query_value(None, "cache_size", |r| r.get(0)).unwrap();
-        let temp: i64 = conn.pragma_query_value(None, "temp_store", |r| r.get(0)).unwrap();
-        let mmap: i64 = conn.pragma_query_value(None, "mmap_size", |r| r.get(0)).unwrap();
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        let sync: i64 = conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        let cache: i64 = conn
+            .pragma_query_value(None, "cache_size", |r| r.get(0))
+            .unwrap();
+        let temp: i64 = conn
+            .pragma_query_value(None, "temp_store", |r| r.get(0))
+            .unwrap();
+        let mmap: i64 = conn
+            .pragma_query_value(None, "mmap_size", |r| r.get(0))
+            .unwrap();
         assert_eq!(mode.to_lowercase(), "wal");
         assert_eq!(sync, 1);
         assert_eq!(cache, -16_000);

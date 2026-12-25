@@ -141,11 +141,7 @@ impl ShareApi {
         object_id: &str,
         username: Option<&str>,
     ) -> Result<Value, ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert("object_id".into(), Value::String(object_id.to_owned()));
-        if let Some(u) = username {
-            p.insert("username".into(), Value::String(u.to_owned()));
-        }
+        let p = delete_user_perm_params(object_id, username);
         client
             .call_entry("SYNO.NoteStation.Permission.User", 1, "delete", &p)
             .await
@@ -208,6 +204,17 @@ impl SettingApi {
             .call_entry("SYNO.NoteStation.Setting", 2, "set", params)
             .await
     }
+}
+
+pub(crate) fn delete_user_perm_params(
+    object_id: &str,
+    username: Option<&str>,
+) -> BTreeMap<String, Value> {
+    let mut p = crate::endpoints::object_id_params(object_id);
+    if let Some(u) = username {
+        p.insert("username".into(), Value::String(u.to_owned()));
+    }
+    p
 }
 
 const fn perm_str(perm: PermissionLevel) -> &'static str {

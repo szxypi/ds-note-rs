@@ -6,7 +6,7 @@ use crate::sqlite_mutations::{
     upsert_smart_notebook_in_tx,
 };
 use crate::sqlite_note_ops::{
-    UpsertNoteOutcome, snapshot_previous_note_in_tx, upsert_note_and_fts_in_tx,
+    UpsertNoteOutcome, snapshot_previous_note_in_tx, upsert_note_and_fts_with_tokens_in_tx,
 };
 use crate::sqlite_sync_meta::{
     get_note_sync_base_ver_in_tx, resolve_remapped_id_in_conn, update_note_sync_base_ver_in_tx,
@@ -59,9 +59,7 @@ pub(crate) fn save_note_in_tx(
         .map_err(db_err)?
         .query_row(params![effective.object_id.as_str()], |row| row.get(0))
         .map_err(db_err)?;
-    if !note_exists
-        && let Some(remapped) = resolve_remapped_id_in_conn(tx, &effective.object_id)?
-    {
+    if !note_exists && let Some(remapped) = resolve_remapped_id_in_conn(tx, &effective.object_id)? {
         let target_exists: bool = tx
             .prepare_cached("SELECT EXISTS(SELECT 1 FROM note WHERE object_id = ?1)")
             .map_err(db_err)?
@@ -92,7 +90,6 @@ pub(crate) fn save_note_in_tx(
     }
 
     if opts.sync_ver.is_some() {
-
         let existing_meta: Option<(String, Option<String>)> = tx
             .prepare_cached("SELECT ver, remote_object_id FROM note WHERE object_id = ?1")
             .map_err(db_err)?
@@ -151,7 +148,12 @@ pub(crate) fn save_note_in_tx(
     if opts.record_snapshot {
         snapshot_previous_note_in_tx(tx, &effective)?;
     }
-    let outcome = upsert_note_and_fts_in_tx(tx, &effective, opts.capture_index_fields)?;
+    let outcome = upsert_note_and_fts_with_tokens_in_tx(
+        tx,
+        &effective,
+        None,
+        opts.capture_index_fields,
+    )?;
 
     if opts.update_sync_base && !effective.object_id.is_local() {
         // The baseline must always describe a server-confirmed revision. If the note still has a
@@ -206,7 +208,10 @@ pub(crate) fn save_note_in_tx(
         if !deleted_atts.is_empty()
             && let Some(obj) = payload.as_object_mut()
         {
-            obj.insert("deleted_attachments".into(), serde_json::json!(deleted_atts));
+            obj.insert(
+                "deleted_attachments".into(),
+                serde_json::json!(deleted_atts),
+            );
         }
         Some(enqueue_in_tx(
             tx,
@@ -231,11 +236,19 @@ pub(crate) fn restore_note_in_tx(
         .execute(params![note_id.as_str()])
         .map_err(db_err)?;
     if affected == 0 {
-        return Err(StorageError::NotFound(format!("note '{}'", note_id.as_str())));
+        return Err(StorageError::NotFound(format!(
+            "note '{}'",
+            note_id.as_str()
+        )));
     }
     if enqueue_sync {
         let payload = serde_json::json!({ "object_id": note_id.as_str() });
-        enqueue_in_tx(tx, SyncActionKind::RestoreNote, note_id, &payload.to_string())?;
+        enqueue_in_tx(
+            tx,
+            SyncActionKind::RestoreNote,
+            note_id,
+            &payload.to_string(),
+        )?;
     }
     Ok(())
 }
@@ -409,11 +422,19 @@ pub(crate) fn delete_todo_in_tx(
         .execute(params![todo_id.as_str()])
         .map_err(db_err)?;
     if affected == 0 {
-        return Err(StorageError::NotFound(format!("todo '{}'", todo_id.as_str())));
+        return Err(StorageError::NotFound(format!(
+            "todo '{}'",
+            todo_id.as_str()
+        )));
     }
     if enqueue_sync {
         let payload = serde_json::json!({ "object_id": todo_id.as_str() });
-        enqueue_in_tx(tx, SyncActionKind::DeleteTodo, todo_id, &payload.to_string())?;
+        enqueue_in_tx(
+            tx,
+            SyncActionKind::DeleteTodo,
+            todo_id,
+            &payload.to_string(),
+        )?;
     }
     Ok(())
 }

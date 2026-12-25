@@ -247,10 +247,15 @@ impl DsNoteShell {
                 let nb = self.state.notebooks.iter().find(|n| n.object_id == *nb_id);
                 let has_stack = nb.and_then(|n| n.stack.as_ref()).is_some();
                 let is_arch = nb.is_some_and(|n| n.archive);
-                let base = if has_stack { 196.0 } else { 162.0 };
-                if is_arch { base } else { base + 34.0 }
+                let is_preset = nb.is_some_and(|n| n.preset);
+                let n_items = 4 + usize::from(has_stack) + usize::from(!is_arch) + usize::from(!is_preset);
+                if is_preset {
+                    34.0 * n_items as f32 + 12.0
+                } else {
+                    34.0 * n_items as f32 + 23.0
+                }
             }
-            SidebarContextTarget::Stack(_) => 128.0,
+            SidebarContextTarget::Stack(_) => 125.0,
             SidebarContextTarget::Tag(_) => 94.0,
             SidebarContextTarget::SmartNotebook(_) => 50.0,
         };
@@ -297,6 +302,7 @@ impl DsNoteShell {
                 let nb = self.state.notebooks.iter().find(|n| n.object_id == *nb_id);
                 let cur_title = nb.map(|n| n.title.clone()).unwrap_or_default();
                 let is_arch = nb.is_some_and(|n| n.archive);
+                let is_preset = nb.is_some_and(|n| n.preset);
                 let cur_stack = nb.and_then(|n| n.stack.clone());
                 menu = menu
                     .child(ctx_item("sb-rn-nb", "icons/note.svg", locale.pick("Rename", "重命名"), false, theme, cx.listener(move |this, _, _, cx| {
@@ -357,44 +363,20 @@ impl DsNoteShell {
                         this.schedule_auto_sync(cx);
                         this.sidebar_context_menu = None;
                         cx.notify();
-                    })))
-                    .child(ctx_divider(theme))
-                    .child(ctx_item("sb-del-nb", "icons/trash.svg", tr(locale, "delete"), true, theme, cx.listener(move |this, _, _, cx| {
-                        let mut nb_note_ids: Vec<ds_types::id::ObjectId> = this
-                            .state
-                            .note_store
-                            .list_notes(
-                                Some(&id4),
-                                false,
-                                ds_types::models::NoteSortBy::Mtime,
-                                ds_types::models::SortDirection::Desc,
-                            )
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|n| n.object_id)
-                            .collect();
-                        nb_note_ids.extend(
-                            this.state
-                                .note_store
-                                .list_notes(
-                                    Some(&id4),
-                                    true,
-                                    ds_types::models::NoteSortBy::Mtime,
-                                    ds_types::models::SortDirection::Desc,
-                                )
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|n| n.object_id),
-                        );
-                        this.state.delete_notebook(&id4);
-                        for nid in nb_note_ids {
-                            crate::views::note_popout::close_popouts_for_note(nid.as_str(), cx);
-                        }
-                        this.sync_editor_inputs_to_active_note(cx);
-                        this.schedule_auto_sync(cx);
-                        this.sidebar_context_menu = None;
-                        cx.notify();
                     })));
+                if !is_preset {
+                    menu = menu
+                        .child(ctx_divider(theme))
+                        .child(ctx_item("sb-del-nb", "icons/trash.svg", tr(locale, "delete"), true, theme, cx.listener(move |this, _, _, cx| {
+                            for nid in this.state.delete_notebook(&id4) {
+                                crate::views::note_popout::close_popouts_for_note(nid.as_str(), cx);
+                            }
+                            this.sync_editor_inputs_to_active_note(cx);
+                            this.schedule_auto_sync(cx);
+                            this.sidebar_context_menu = None;
+                            cx.notify();
+                        })));
+                }
             }
             SidebarContextTarget::Stack(name) => {
                 let (s1, s2, s3) = (name.clone(), name.clone(), name.clone());

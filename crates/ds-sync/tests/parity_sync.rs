@@ -115,7 +115,13 @@ impl NoteStore for MemStore {
         Ok(())
     }
     fn peek_sync_head(&self, now: i64) -> Result<Option<SyncQueueItem>, StorageError> {
-        Ok(self.queue.lock().unwrap().iter().find(|i| i.next_retry_at <= now).cloned())
+        Ok(self
+            .queue
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|i| i.next_retry_at <= now)
+            .cloned())
     }
     fn enqueue_sync(&self, item: &SyncQueueItem) -> Result<i64, StorageError> {
         self.queue.lock().unwrap().push(item.clone());
@@ -173,6 +179,9 @@ impl NoteStore for MemStore {
         }
         Ok(())
     }
+    fn sync_queue_len(&self) -> Result<usize, StorageError> {
+        Ok(self.queue.lock().unwrap().len())
+    }
     fn load_settings(&self) -> Result<UserSetting, StorageError> {
         Ok(UserSetting::default())
     }
@@ -182,14 +191,24 @@ impl NoteStore for MemStore {
 }
 
 impl BlobStore for MemStore {
-    fn put_note_content(&self, _: &ObjectId, _: &[u8]) -> Result<String, StorageError> { Ok(String::new()) }
-    fn get_note_content(&self, _: &ObjectId) -> Result<Vec<u8>, StorageError> { Ok(vec![]) }
+    fn put_note_content(&self, _: &ObjectId, _: &[u8]) -> Result<String, StorageError> {
+        Ok(String::new())
+    }
+    fn get_note_content(&self, _: &ObjectId) -> Result<Vec<u8>, StorageError> {
+        Ok(vec![])
+    }
     fn delete_note_blobs(&self, id: &ObjectId) -> Result<(), StorageError> {
-        self.deleted_blobs.lock().unwrap().push(id.as_str().to_owned());
+        self.deleted_blobs
+            .lock()
+            .unwrap()
+            .push(id.as_str().to_owned());
         Ok(())
     }
     fn put_attachment(&self, f: &ObjectId, b: &[u8]) -> Result<String, StorageError> {
-        self.attachments.lock().unwrap().insert(f.as_str().to_owned(), b.to_vec());
+        self.attachments
+            .lock()
+            .unwrap()
+            .insert(f.as_str().to_owned(), b.to_vec());
         Ok(format!("att/{}.bin", f.as_str()))
     }
     fn get_attachment(&self, f: &ObjectId) -> Result<Vec<u8>, StorageError> {
@@ -200,8 +219,12 @@ impl BlobStore for MemStore {
             .cloned()
             .ok_or_else(|| StorageError::NotFound(f.to_string()))
     }
-    fn put_thumb(&self, _: &ObjectId, _: &[u8]) -> Result<String, StorageError> { Ok(String::new()) }
-    fn get_thumb(&self, _: &ObjectId) -> Result<Vec<u8>, StorageError> { Ok(vec![]) }
+    fn put_thumb(&self, _: &ObjectId, _: &[u8]) -> Result<String, StorageError> {
+        Ok(String::new())
+    }
+    fn get_thumb(&self, _: &ObjectId) -> Result<Vec<u8>, StorageError> {
+        Ok(vec![])
+    }
 }
 
 async fn spawn_mock(handler: impl Fn(&str) -> String + Send + Sync + 'static) -> String {
@@ -264,14 +287,29 @@ fn mk_note(id: &str, ver: &str) -> Note {
         title: "Note".into(),
         brief: "B".into(),
         content: "<div>C</div>".into(),
-        thumb: None, thumb_path: None, thumb_url: None,
+        thumb: None,
+        thumb_path: None,
+        thumb_url: None,
         source_url: Some("https://example.com".into()),
-        latitude: Some(30.2), longitude: Some(120.1), location: Some("Hangzhou".into()),
-        owner: OwnerInfo::default(), commit_msg: Some(r#"{"device":"rs"}"#.into()),
-        acl: None, perm: PermissionLevel::Rw, ver: ver.into(), mtime: 100, ctime: 100,
-        recycle: false, encrypt: false, token: Some("tok1".into()),
-        individual_joined: false, individual_shared: false, archive: false, empty: false,
-        tags: vec![], attachments: BTreeMap::new(),
+        latitude: Some(30.2),
+        longitude: Some(120.1),
+        location: Some("Hangzhou".into()),
+        owner: OwnerInfo::default(),
+        commit_msg: Some(r#"{"device":"rs"}"#.into()),
+        acl: None,
+        perm: PermissionLevel::Rw,
+        ver: ver.into(),
+        mtime: 100,
+        ctime: 100,
+        recycle: false,
+        encrypt: false,
+        token: Some("tok1".into()),
+        individual_joined: false,
+        individual_shared: false,
+        archive: false,
+        empty: false,
+        tags: vec![],
+        attachments: BTreeMap::new(),
     }
 }
 
@@ -322,16 +360,23 @@ async fn pr04_full_pull_syncs_all_entities_and_attachments() {
     let verifier = Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None));
     let engine = SyncEngine::new(SynoClient::new(base, verifier).unwrap());
     let store = MemStore::default();
-    store.save_note(&mk_note("stale_remote", "1"), false).unwrap();
+    store
+        .save_note(&mk_note("stale_remote", "1"), false)
+        .unwrap();
 
     let res = engine.pull_snapshot(&store, &store).await.unwrap();
-    assert!(matches!(res, PullOutcome::Completed(ref s) if s.notebooks_seen == 1 && s.notes_fetched == 1 && s.notes_deleted == 1));
+    assert!(
+        matches!(res, PullOutcome::Completed(ref s) if s.notebooks_seen == 1 && s.notes_fetched == 1 && s.notes_deleted == 1)
+    );
     assert_eq!(store.list_notebooks().unwrap().len(), 1);
     assert_eq!(store.list_tags().unwrap().len(), 1);
     assert_eq!(store.list_shortcuts().unwrap().len(), 1);
     assert_eq!(store.list_smart_notebooks().unwrap().len(), 1);
     assert_eq!(store.list_todos().unwrap().len(), 1);
-    assert_eq!(store.get_attachment(&ObjectId::from("f_1")).unwrap(), b"DATA");
+    assert_eq!(
+        store.get_attachment(&ObjectId::from("f_1")).unwrap(),
+        b"DATA"
+    );
     assert!(store.get_note(&ObjectId::from("stale_remote")).is_err());
 }
 
@@ -363,50 +408,118 @@ async fn pr05_pr09_multipart_ver_persistence_26_actions_and_conflict_consume() {
     local_note.attachments.insert(
         "f_local".into(),
         Attachment {
-            file_id: ObjectId::from("f_local"), remote_file_id: None,
-            parent_id: local_note.object_id.clone(), md5: String::new(), path: String::new(),
-            filename: "pic.png".into(), size: 3, width: 1, height: 1, mime_type: "image/png".into(),
-            ctime: 1, ref_id: Some("r1".into()), pdf_ref: None, url: None, progress: 0,
-            encrypt: false, extra: None,
+            file_id: ObjectId::from("f_local"),
+            remote_file_id: None,
+            parent_id: local_note.object_id.clone(),
+            md5: String::new(),
+            path: String::new(),
+            filename: "pic.png".into(),
+            size: 3,
+            width: 1,
+            height: 1,
+            mime_type: "image/png".into(),
+            ctime: 1,
+            ref_id: Some("r1".into()),
+            pdf_ref: None,
+            url: None,
+            progress: 0,
+            encrypt: false,
+            extra: None,
         },
     );
-    store.put_attachment(&ObjectId::from("f_local"), b"PNG").unwrap();
+    store
+        .put_attachment(&ObjectId::from("f_local"), b"PNG")
+        .unwrap();
     store.save_note(&local_note, false).unwrap();
-    store.enqueue_sync(&SyncQueueItem {
-        id: 1, action: SyncActionKind::CreateNoteWithFile, source_id: ObjectId::from("note_local_1"),
-        payload_json: "{}".into(), ctime: 1, retry_count: 0, next_retry_at: 0, last_error: None,
-    }).unwrap();
-    store.enqueue_sync(&SyncQueueItem {
-        id: 2, action: SyncActionKind::SetPresentationSetting, source_id: ObjectId::from("settings"),
-        payload_json: r#"{"theme":"dark"}"#.into(), ctime: 2, retry_count: 0, next_retry_at: 0, last_error: None,
-    }).unwrap();
+    store
+        .enqueue_sync(&SyncQueueItem {
+            id: 1,
+            action: SyncActionKind::CreateNoteWithFile,
+            source_id: ObjectId::from("note_local_1"),
+            payload_json: "{}".into(),
+            ctime: 1,
+            retry_count: 0,
+            next_retry_at: 0,
+            last_error: None,
+        })
+        .unwrap();
+    store
+        .enqueue_sync(&SyncQueueItem {
+            id: 2,
+            action: SyncActionKind::SetPresentationSetting,
+            source_id: ObjectId::from("settings"),
+            payload_json: r#"{"theme":"dark"}"#.into(),
+            ctime: 2,
+            retry_count: 0,
+            next_retry_at: 0,
+            last_error: None,
+        })
+        .unwrap();
 
-    let p1 = engine.push_once_with_blobs(&store, &store, 10).await.unwrap();
-    assert!(matches!(p1, PushStepOutcome::Pushed { remapped_id: Some((_, ref r)), .. } if r.as_str() == "remote_new"));
-    let updated = store.get_note(&ObjectId::from("remote_new")).unwrap();
-    assert_eq!(updated.ver, "2");
-    assert_eq!(updated.attachments["f_local"].remote_file_id.as_ref().map(|o| o.as_str()), Some("rf_9"));
-    assert_eq!(updated.attachments["f_local"].md5, "deadbeef");
-
-    let p2 = engine.push_once_with_blobs(&store, &store, 10).await.unwrap();
-    assert!(matches!(p2, PushStepOutcome::Pushed { action: SyncActionKind::SetPresentationSetting, .. }));
-
-    // PR-09 conflict resolution consumes conflicted queue item and transmits full metadata.
-    store.enqueue_sync(&SyncQueueItem {
-        id: 3, action: SyncActionKind::SetNote, source_id: ObjectId::from("remote_new"),
-        payload_json: "{}".into(), ctime: 3, retry_count: 0, next_retry_at: 0, last_error: None,
-    }).unwrap();
-    let server_note = mk_note("remote_new", "9");
-    let resolved = resolve_note_conflict(&client, &store, &updated, &server_note, ConflictResolution::KeepMine)
+    let p1 = engine
+        .push_once_with_blobs(&store, &store, 10)
         .await
         .unwrap();
+    assert!(
+        matches!(p1, PushStepOutcome::Pushed { remapped_id: Some((_, ref r)), .. } if r.as_str() == "remote_new")
+    );
+    let updated = store.get_note(&ObjectId::from("remote_new")).unwrap();
+    assert_eq!(updated.ver, "2");
+    assert_eq!(
+        updated.attachments["f_local"]
+            .remote_file_id
+            .as_ref()
+            .map(|o| o.as_str()),
+        Some("rf_9")
+    );
+    assert_eq!(updated.attachments["f_local"].md5, "deadbeef");
+
+    let p2 = engine
+        .push_once_with_blobs(&store, &store, 10)
+        .await
+        .unwrap();
+    assert!(matches!(
+        p2,
+        PushStepOutcome::Pushed {
+            action: SyncActionKind::SetPresentationSetting,
+            ..
+        }
+    ));
+
+    // PR-09 conflict resolution consumes conflicted queue item and transmits full metadata.
+    store
+        .enqueue_sync(&SyncQueueItem {
+            id: 3,
+            action: SyncActionKind::SetNote,
+            source_id: ObjectId::from("remote_new"),
+            payload_json: "{}".into(),
+            ctime: 3,
+            retry_count: 0,
+            next_retry_at: 0,
+            last_error: None,
+        })
+        .unwrap();
+    let server_note = mk_note("remote_new", "9");
+    let resolved = resolve_note_conflict(
+        &client,
+        &store,
+        &updated,
+        &server_note,
+        ConflictResolution::KeepMine,
+    )
+    .await
+    .unwrap();
     assert_eq!(resolved.ver, "3");
     assert!(store.peek_sync_head(i64::MAX).unwrap().is_none());
 
     let log = seen.lock().unwrap();
     assert!(log.iter().any(|r| r.contains("multipart/form-data")));
     assert!(log.iter().any(|r| r.contains("SYNO.NoteStation.Setting")));
-    assert!(log.iter().any(|r| r.contains("source_url") && r.contains("location") && r.contains("commit_msg")));
+    assert!(
+        log.iter().any(|r| r.contains("source_url")
+            && r.contains("location")
+            && r.contains("commit_msg"))
+    );
 }
 
 #[tokio::test]
@@ -532,14 +645,20 @@ async fn sy6_pull_sets_blobs_prefix_path_when_preserving_decrypted_attachment() 
     }).await;
     let verifier = Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None));
     let store6 = MemStore::default();
-    store6.put_attachment(&ObjectId::from("att_enc"), b"\x89PNG\r\n\x1a\n").unwrap();
+    store6
+        .put_attachment(&ObjectId::from("att_enc"), b"\x89PNG\r\n\x1a\n")
+        .unwrap();
     let out6 = SyncEngine::new(SynoClient::new(base_sy6, verifier).unwrap())
         .pull_snapshot(&store6, &store6)
         .await
         .unwrap();
     assert!(matches!(out6, PullOutcome::Completed(_)));
     assert_eq!(
-        store6.get_note(&ObjectId::from("enc_1")).unwrap().attachments["att_enc"].path,
+        store6
+            .get_note(&ObjectId::from("enc_1"))
+            .unwrap()
+            .attachments["att_enc"]
+            .path,
         "blobs/attachments/att_enc.bin"
     );
 }
@@ -580,13 +699,22 @@ async fn sy2_pull_and_conflict_return_auth_required_on_session_expired() {
         } else {
             r#"{"success":true,"data":{}}"#.into()
         }
-    }).await;
+    })
+    .await;
     let c_store = MemStore::default();
     c_store.save_note(&mk_note("r1", "1"), false).unwrap();
-    c_store.enqueue_sync(&SyncQueueItem {
-        id: 1, action: SyncActionKind::SetNote, source_id: ObjectId::from("r1"),
-        payload_json: "{}".into(), ctime: 1, retry_count: 0, next_retry_at: 0, last_error: None,
-    }).unwrap();
+    c_store
+        .enqueue_sync(&SyncQueueItem {
+            id: 1,
+            action: SyncActionKind::SetNote,
+            source_id: ObjectId::from("r1"),
+            payload_json: "{}".into(),
+            ctime: 1,
+            retry_count: 0,
+            next_retry_at: 0,
+            last_error: None,
+        })
+        .unwrap();
     let push_res = SyncEngine::new(SynoClient::new(base_conflict, verifier).unwrap())
         .push_once(&c_store, 10)
         .await
@@ -635,8 +763,15 @@ async fn sy9_lazy_api_info_enables_v4_att_text_on_restored_client() {
     let verifier = Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None));
     let restored_client = SynoClient::new(base_sy9, verifier).unwrap();
     let store9 = MemStore::default();
-    SyncEngine::new(restored_client).pull_snapshot(&store9, &store9).await.unwrap();
-    assert_eq!(att_text_calls.load(Ordering::SeqCst), 1, "expected lazy API info to enable v4 get_attachment_text");
+    SyncEngine::new(restored_client)
+        .pull_snapshot(&store9, &store9)
+        .await
+        .unwrap();
+    assert_eq!(
+        att_text_calls.load(Ordering::SeqCst),
+        1,
+        "expected lazy API info to enable v4 get_attachment_text"
+    );
 }
 
 #[tokio::test]
@@ -684,14 +819,30 @@ async fn sy10_owner_shared_acl_not_marked_individual_joined() {
 
     let verifier = Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None));
     let authed_client = SynoClient::new(base_sy10, verifier).unwrap();
-    AuthService.login(&authed_client, &LoginRequest {
-        account: "alice".into(), password: "pw".into(), otp_code: None, trust_device: false, device_id: None,
-    }).await.unwrap();
+    AuthService
+        .login(
+            &authed_client,
+            &LoginRequest {
+                account: "alice".into(),
+                password: "pw".into(),
+                otp_code: None,
+                trust_device: false,
+                device_id: None,
+            },
+        )
+        .await
+        .unwrap();
     let store10 = MemStore::default();
-    SyncEngine::new(authed_client).pull_snapshot(&store10, &store10).await.unwrap();
+    SyncEngine::new(authed_client)
+        .pull_snapshot(&store10, &store10)
+        .await
+        .unwrap();
     let pulled = store10.get_note(&ObjectId::from("n_owned_shared")).unwrap();
     assert!(pulled.individual_shared);
-    assert!(!pulled.individual_joined, "owner's own shared note must not be marked individual_joined");
+    assert!(
+        !pulled.individual_joined,
+        "owner's own shared note must not be marked individual_joined"
+    );
 }
 
 #[tokio::test]
@@ -727,9 +878,15 @@ async fn sy7_duplicate_both_remints_attachment_ids_without_stealing_server_note(
     let server_note = local_note.clone();
     store.save_note(&local_note, false).unwrap();
 
-    resolve_note_conflict(&client, &store, &local_note, &server_note, ConflictResolution::DuplicateBoth)
-        .await
-        .unwrap();
+    resolve_note_conflict(
+        &client,
+        &store,
+        &local_note,
+        &server_note,
+        ConflictResolution::DuplicateBoth,
+    )
+    .await
+    .unwrap();
 
     let notes_map = store.notes.lock().unwrap();
     let dup = notes_map
@@ -795,7 +952,10 @@ async fn sy8_missing_blob_prevents_silent_create_drop_and_dangling_set_meta() {
             last_error: None,
         })
         .unwrap();
-    let res = engine.push_once_with_blobs(&store, &store, 10).await.unwrap();
+    let res = engine
+        .push_once_with_blobs(&store, &store, 10)
+        .await
+        .unwrap();
     assert!(
         matches!(res, PushStepOutcome::RetryScheduled { .. }),
         "expected RetryScheduled when CreateNoteWithFile blob is missing, got {res:?}"
@@ -858,7 +1018,9 @@ async fn sy7_resolve_conflict_with_blobs_handles_keep_mine_uploads_and_duplicate
             extra: None,
         },
     );
-    store.put_attachment(&ObjectId::from("att_local_new"), b"ABC").unwrap();
+    store
+        .put_attachment(&ObjectId::from("att_local_new"), b"ABC")
+        .unwrap();
     store.save_note(&local_note, false).unwrap();
     store
         .enqueue_sync(&SyncQueueItem {
@@ -915,7 +1077,9 @@ async fn sy7_resolve_conflict_with_blobs_handles_keep_mine_uploads_and_duplicate
             extra: None,
         },
     );
-    store_dup.put_attachment(&ObjectId::from("rf_orig"), b"ORIG").unwrap();
+    store_dup
+        .put_attachment(&ObjectId::from("rf_orig"), b"ORIG")
+        .unwrap();
     store_dup.save_note(&local_dup, false).unwrap();
 
     resolve_note_conflict_with_blobs(
@@ -1030,7 +1194,11 @@ async fn wave2_concurrent_pull_single_query_meta_deterministic_order_and_bounded
         fn complete_sync_item(&self, qid: i64) -> Result<(), StorageError> {
             self.inner.complete_sync_item(qid)
         }
-        fn remap_local_id(&self, local: &ObjectId, remote: &ObjectId) -> Result<usize, StorageError> {
+        fn remap_local_id(
+            &self,
+            local: &ObjectId,
+            remote: &ObjectId,
+        ) -> Result<usize, StorageError> {
             self.inner.remap_local_id(local, remote)
         }
         fn apply_pull_snapshot_batch(
@@ -1043,13 +1211,17 @@ async fn wave2_concurrent_pull_single_query_meta_deterministic_order_and_bounded
             todos: &[Todo],
             pruned_ids: &[ObjectId],
         ) -> Result<(), StorageError> {
-            *self.applied_note_order.lock().unwrap() =
-                notes.iter().map(|n| n.object_id.as_str().to_owned()).collect();
+            *self.applied_note_order.lock().unwrap() = notes
+                .iter()
+                .map(|n| n.object_id.as_str().to_owned())
+                .collect();
             self.inner.apply_pull_snapshot_batch(
                 notebooks, notes, tags, shortcuts, smarts, todos, pruned_ids,
             )
         }
-        fn list_note_sync_meta(&self) -> Result<HashMap<ObjectId, (String, Option<String>)>, StorageError> {
+        fn list_note_sync_meta(
+            &self,
+        ) -> Result<HashMap<ObjectId, (String, Option<String>)>, StorageError> {
             self.sync_meta_calls.fetch_add(1, Ordering::SeqCst);
             let notes = self.inner.notes.lock().unwrap();
             Ok(notes
@@ -1269,11 +1441,15 @@ async fn wave2_concurrent_pull_single_query_meta_deterministic_order_and_bounded
     let mut n_thumb = mk_note("n_thumb_change", "1");
     n_thumb.thumb = Some("th_old".into());
     store.save_note(&n_thumb, false).unwrap();
-    store.save_note(&mk_note("stale_active", "1"), false).unwrap();
+    store
+        .save_note(&mk_note("stale_active", "1"), false)
+        .unwrap();
     let mut stale_recycled = mk_note("stale_recycled", "1");
     stale_recycled.recycle = true;
     store.save_note(&stale_recycled, false).unwrap();
-    store.save_note(&mk_note("note_local_1", "0"), false).unwrap();
+    store
+        .save_note(&mk_note("note_local_1", "0"), false)
+        .unwrap();
 
     let verifier = Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None));
     let client = SynoClient::new(format!("http://{addr}"), verifier).unwrap();
@@ -1317,19 +1493,52 @@ async fn wave2_concurrent_pull_single_query_meta_deterministic_order_and_bounded
 
     // Deterministic attachment write order & extracted text preserved.
     let put_order = store.put_attachment_order.lock().unwrap().clone();
+    assert_eq!(&put_order[..6], &["f_a", "f_b", "f_c", "f_d", "f_e", "f_f"]);
     assert_eq!(
-        &put_order[..6],
-        &["f_a", "f_b", "f_c", "f_d", "f_e", "f_f"]
+        store.get_attachment(&ObjectId::from("f_a")).unwrap(),
+        b"AAA"
     );
-    assert_eq!(store.get_attachment(&ObjectId::from("f_a")).unwrap(), b"AAA");
-    assert_eq!(store.get_attachment(&ObjectId::from("f_f")).unwrap(), b"FFF");
+    assert_eq!(
+        store.get_attachment(&ObjectId::from("f_f")).unwrap(),
+        b"FFF"
+    );
     let n1 = store.get_note(&ObjectId::from("n_01")).unwrap();
-    assert!(n1.attachments["f_a"].extra.as_deref().unwrap().contains("extracted"));
+    assert!(
+        n1.attachments["f_a"]
+            .extra
+            .as_deref()
+            .unwrap()
+            .contains("extracted")
+    );
 
     // Pruned remote notes removed and blobs cleaned; local-only note preserved.
-    assert!(store.inner.notes.lock().unwrap().get("stale_active").is_none());
-    assert!(store.inner.notes.lock().unwrap().get("stale_recycled").is_none());
-    assert!(store.inner.notes.lock().unwrap().get("note_local_1").is_some());
+    assert!(
+        store
+            .inner
+            .notes
+            .lock()
+            .unwrap()
+            .get("stale_active")
+            .is_none()
+    );
+    assert!(
+        store
+            .inner
+            .notes
+            .lock()
+            .unwrap()
+            .get("stale_recycled")
+            .is_none()
+    );
+    assert!(
+        store
+            .inner
+            .notes
+            .lock()
+            .unwrap()
+            .get("note_local_1")
+            .is_some()
+    );
     let mut deleted = store.inner.deleted_blobs.lock().unwrap().clone();
     deleted.sort();
     assert_eq!(deleted, vec!["stale_active", "stale_recycled"]);
@@ -1394,7 +1603,8 @@ async fn wave2_concurrent_pull_aborts_immediately_on_attachment_or_pagination_au
     });
 
     let verifier = Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None));
-    let engine = SyncEngine::new(SynoClient::new(format!("http://{addr}"), verifier.clone()).unwrap());
+    let engine =
+        SyncEngine::new(SynoClient::new(format!("http://{addr}"), verifier.clone()).unwrap());
     let store = MemStore::default();
     store.save_note(&mk_note("keep_local", "1"), false).unwrap();
 
@@ -1433,4 +1643,783 @@ async fn wave2_concurrent_pull_aborts_immediately_on_attachment_or_pagination_au
         .await
         .unwrap();
     assert_eq!(page_res, PullOutcome::AuthRequired);
+}
+
+#[tokio::test]
+async fn parallel_compound_push_creates_and_sets_deduplicated_with_conflict_quarantine() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let notes_map = Arc::new(std::sync::Mutex::new(
+        HashMap::<String, serde_json::Value>::new(),
+    ));
+    let create_count = Arc::new(AtomicUsize::new(0));
+    let set_count = Arc::new(AtomicUsize::new(0));
+    let conflict_targets: HashSet<&'static str> = HashSet::from(["1026_BAD1", "1026_BAD2"]);
+    let compound_calls = Arc::new(AtomicUsize::new(0));
+    let individual_mutations = Arc::new(AtomicUsize::new(0));
+
+    let base = spawn_mock({
+        let notes_map = notes_map.clone();
+        let create_count = create_count.clone();
+        let set_count = set_count.clone();
+        let compound_calls = compound_calls.clone();
+        let individual_mutations = individual_mutations.clone();
+        move |req| {
+            if req.contains("SYNO.API.Info") {
+                return r#"{"success":true,"data":{"SYNO.NoteStation.Note":{"path":"entry.cgi","minVersion":1,"maxVersion":4},"SYNO.Entry.Request":{"path":"entry.cgi","minVersion":1,"maxVersion":1}}}"#.into();
+            }
+            let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+            let form: HashMap<String, String> = body
+                .split('&')
+                .filter_map(|p| p.split_once('='))
+                .map(|(k, v)| {
+                    let dec = |s: &str| -> String {
+                        let bytes = s.as_bytes();
+                        let mut out = Vec::with_capacity(bytes.len());
+                        let mut i = 0;
+                        while i < bytes.len() {
+                            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                                let h = u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap_or(32);
+                                out.push(h);
+                                i += 3;
+                            } else {
+                                out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+                                i += 1;
+                            }
+                        }
+                        String::from_utf8_lossy(&out).into_owned()
+                    };
+                    let val = dec(v);
+                    let unq = serde_json::from_str::<String>(&val).unwrap_or(val);
+                    (dec(k), unq)
+                })
+                .collect();
+
+            if let Some(compound) = form.get("compound") {
+                compound_calls.fetch_add(1, Ordering::SeqCst);
+                let calls: Vec<serde_json::Value> = serde_json::from_str(compound).unwrap();
+                let mut results = Vec::new();
+                let mut map = notes_map.lock().unwrap();
+                for c in calls {
+                    let api = c["api"].as_str().unwrap_or("").to_owned();
+                    let ver = c["version"].as_u64().unwrap_or(1);
+                    let method = c["method"].as_str().unwrap_or("").to_owned();
+                    match (api.as_str(), method.as_str()) {
+                        ("SYNO.NoteStation.Notebook", "list") => {
+                            results.push(serde_json::json!({"api":api,"version":ver,"method":method,"success":true,"data":{"total":1,"notebooks":[{"object_id":"nb_1","title":"NB","ver":"1"}]}}));
+                        }
+                        ("SYNO.NoteStation.Note", "list") if ver < 3 => {
+                            let arr: Vec<_> = map.values().cloned().collect();
+                            results.push(serde_json::json!({"api":api,"version":ver,"method":method,"success":true,"data":{"total":arr.len(),"notes":arr}}));
+                        }
+                        ("SYNO.NoteStation.Note", "list") => {
+                            results.push(serde_json::json!({"api":api,"version":ver,"method":method,"success":true,"data":{"total":0,"notes":[]}}));
+                        }
+                        ("SYNO.NoteStation.Note", "get") => {
+                            let oid = c["object_id"].as_str().unwrap_or("");
+                            if let Some(n) = map.get(oid) {
+                                results.push(serde_json::json!({"api":api,"version":ver,"method":method,"success":true,"data":n}));
+                            } else {
+                                results.push(serde_json::json!({"api":api,"version":ver,"method":method,"success":false,"error":{"code":1008}}));
+                            }
+                        }
+                        ("SYNO.NoteStation.Note", "create") => {
+                            create_count.fetch_add(1, Ordering::SeqCst);
+                            let oid = format!("1026_NEW_{}", create_count.load(Ordering::SeqCst));
+                            let mut n = c.clone();
+                            n["object_id"] = serde_json::json!(oid);
+                            n["ver"] = serde_json::json!("1");
+                            map.insert(oid.clone(), n);
+                            results.push(serde_json::json!({"api":api,"version":ver,"method":method,"success":true,"data":{"object_id":oid,"ver":"1"}}));
+                        }
+                        ("SYNO.NoteStation.Note", "set") => {
+                            set_count.fetch_add(1, Ordering::SeqCst);
+                            let oid = c["object_id"].as_str().unwrap_or("").to_owned();
+                            if conflict_targets.contains(oid.as_str()) {
+                                results.push(serde_json::json!({"api":api,"version":ver,"method":method,"success":false,"error":{"code":1064}}));
+                                continue;
+                            }
+                            let mut n = map.get(&oid).cloned().unwrap_or_else(|| serde_json::json!({"object_id":oid}));
+                            for k in ["title", "content", "brief", "parent_id", "mtime", "tag"] {
+                                if let Some(v) = c.get(k) {
+                                    n[k] = v.clone();
+                                }
+                            }
+                            let next_ver = n.get("ver").and_then(|v| v.as_str()).unwrap_or("1").parse::<u64>().unwrap_or(1) + 1;
+                            n["ver"] = serde_json::json!(next_ver.to_string());
+                            map.insert(oid.clone(), n);
+                            results.push(serde_json::json!({"api":api,"version":ver,"method":method,"success":true,"data":{"object_id":oid,"ver":next_ver.to_string()}}));
+                        }
+                        _ => {
+                            results.push(serde_json::json!({"api":api,"version":ver,"method":method,"success":true,"data":{}}));
+                        }
+                    }
+                }
+                return serde_json::json!({"success":true,"data":{"result":results}}).to_string();
+            }
+
+            // Individual fallback calls
+            if req.contains("method=set") {
+                individual_mutations.fetch_add(1, Ordering::SeqCst);
+                let oid = form.get("object_id").cloned().unwrap_or_default();
+                let mut map = notes_map.lock().unwrap();
+                let cur_ver = map.get(&oid).and_then(|n| n.get("ver")).and_then(|v| v.as_str()).unwrap_or("1").to_owned();
+                let is_conflict = if conflict_targets.contains(oid.as_str()) && cur_ver == "1" {
+                    // Bump map to ver 9 once to represent server-side concurrent edit.
+                    if let Some(existing) = map.get_mut(&oid) {
+                        existing["ver"] = serde_json::json!("9");
+                        existing["content"] = serde_json::json!("<p>conflicting remote body</p>");
+                    }
+                    true
+                } else {
+                    false
+                };
+                if is_conflict && cur_ver == "1" {
+                    return r#"{"success":false,"error":{"code":1064}}"#.into();
+                }
+                let next_v = cur_ver.parse::<u64>().unwrap_or(1) + 1;
+                let entry = map.entry(oid.clone()).or_insert_with(|| serde_json::json!({"object_id": oid}));
+                entry["ver"] = serde_json::json!(next_v.to_string());
+                return serde_json::json!({"success":true,"data":{"object_id":oid,"ver":next_v.to_string()}}).to_string();
+            }
+            if req.contains("method=get") {
+                let oid = form.get("object_id").cloned().unwrap_or_default();
+                if oid == "1026_BAD1" || oid == "1026_BAD2" {
+                    return serde_json::json!({"success":true,"data":{
+                        "object_id": oid, "parent_id": "nb_1", "title": "Server Edit",
+                        "content": "<p>conflicting remote body</p>", "ver": "9", "mtime": 999
+                    }}).to_string();
+                }
+                if let Some(n) = notes_map.lock().unwrap().get(&oid) {
+                    return serde_json::json!({"success":true,"data":n}).to_string();
+                }
+            }
+            r#"{"success":true,"data":{}}"#.into()
+        }
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(ds_storage::FsBlobStore::new(tmp.path()).unwrap());
+    let store = ds_storage::SqliteNoteStore::open(tmp.path().join("p.db"))
+        .unwrap()
+        .with_blob_store(blobs.clone());
+
+    let nb = Notebook {
+        object_id: ObjectId::from("nb_1"),
+        remote_object_id: Some(ObjectId::from("nb_1")),
+        title: "NB".into(),
+        owner: OwnerInfo::default(),
+        acl: None,
+        ver: "1".into(),
+        mtime: 1,
+        ctime: 1,
+        preset: false,
+        stack: None,
+        archive: false,
+        perm: PermissionLevel::Rw,
+        items: 0,
+    };
+    store.save_notebook(&nb, false).unwrap();
+
+    // Seed 30 synced remote notes, 2 of which will hit 1064.
+    for i in 0..30 {
+        let oid = if i < 2 {
+            format!("1026_BAD{}", i + 1)
+        } else {
+            format!("1026_R{i}")
+        };
+        let mut n = mk_note(&oid, "1");
+        n.remote_object_id = Some(ObjectId::from(oid.as_str()));
+        notes_map.lock().unwrap().insert(oid.clone(), serde_json::json!({
+            "object_id": oid, "parent_id": "nb_1", "title": n.title, "content": n.content, "ver": "1", "mtime": 100
+        }));
+        store.save_note(&n, false).unwrap();
+        store
+            .save_note_sync_base(&ds_types::NoteSyncBase::from_note(&n, 100))
+            .unwrap();
+    }
+    for i in 0..40 {
+        let local_id = ObjectId::mint_local(ds_types::LocalPrefix::Note);
+        let mut n = mk_note(local_id.as_str(), "");
+        n.object_id = local_id.clone();
+        n.remote_object_id = None;
+        n.title = format!("Offline {i}");
+        store.save_note(&n, true).unwrap();
+    }
+    // Edit 30 remote notes (28 clean, 2 conflicting -> overlap with non-overlapping body so 3-way merges or quarantines).
+    for i in 0..30 {
+        let oid = if i < 2 {
+            format!("1026_BAD{}", i + 1)
+        } else {
+            format!("1026_R{i}")
+        };
+        let mut n = store.get_note(&ObjectId::from(oid.as_str())).unwrap();
+        n.title = format!("Local Edit {i}");
+        store.save_note(&n, true).unwrap();
+    }
+
+    let engine = SyncEngine::new(
+        SynoClient::new(
+            base,
+            Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None)),
+        )
+        .unwrap(),
+    );
+    let _report = engine
+        .sync_cycle(&store, blobs.as_ref(), 1_000, 500)
+        .await
+        .unwrap();
+
+    // All 40 offline creates must succeed exactly once on server.
+    assert_eq!(
+        create_count.load(Ordering::SeqCst),
+        40,
+        "no duplicate CreateNote allowed"
+    );
+    // Every newly created note must have its local ID remapped to a server ID.
+    let remaining_notes: Vec<_> = store
+        .list_notes(None, false, NoteSortBy::Mtime, SortDirection::Desc)
+        .unwrap();
+    assert_eq!(remaining_notes.len(), 70);
+    for n in &remaining_notes {
+        assert!(
+            !n.object_id.is_local(),
+            "unsynced local ID remained after push: {}",
+            n.object_id
+        );
+    }
+    // Server notes map must hold all 30 original + 40 new = 70 notes.
+    assert_eq!(notes_map.lock().unwrap().len(), 70);
+    // The 2 conflicting notes either auto-merged (with local title preserved) or quarantined; neither was lost.
+    for bad in ["1026_BAD1", "1026_BAD2"] {
+        let local = store.get_note(&ObjectId::from(bad)).unwrap();
+        assert!(local.title.starts_with("Local Edit") || store.sync_conflict_count().unwrap() > 0);
+    }
+    assert!(
+        compound_calls.load(Ordering::SeqCst) < 20,
+        "expected compound batching, got {} compound calls",
+        compound_calls.load(Ordering::SeqCst)
+    );
+    let _ = individual_mutations;
+}
+
+#[tokio::test]
+async fn parallel_push_falls_back_to_individual_calls_when_compound_not_supported() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let set_ok = Arc::new(AtomicUsize::new(0));
+    let sok = set_ok.clone();
+    let base = spawn_mock(move |req| {
+        if req.contains("SYNO.Entry.Request") {
+            if req.contains("Notebook") || req.contains("SYNO%2E") || req.contains("SYNO.NoteStation.Notebook") || req.contains("Notebook%22") {
+                return json_pull_envelope_empty();
+            }
+            // Push compound gateway returns generic success without `data.result` -> triggers fallback.
+            return r#"{"success":true,"data":{}}"#.into();
+        }
+        if req.contains("method=set") {
+            sok.fetch_add(1, Ordering::SeqCst);
+            return r#"{"success":true,"data":{"ver":"2"}}"#.into();
+        }
+        if req.contains("method=list") {
+            return r#"{"success":true,"data":{"total":0,"notes":[],"notebooks":[],"tags":[],"shortcuts":[],"smarts":[],"todos":[]}}"#.into();
+        }
+        r#"{"success":true,"data":{}}"#.into()
+    })
+    .await;
+
+    let store = MemStore::default();
+    for i in 0..10 {
+        let oid = format!("n_remote_{i}");
+        store.save_note(&mk_note(&oid, "1"), false).unwrap();
+        let mut edited = mk_note(&oid, "1");
+        edited.title = format!("Edit {i}");
+        store.save_note(&edited, false).unwrap();
+        store
+            .enqueue_sync(&SyncQueueItem {
+                id: i64::from(i) + 1,
+                action: SyncActionKind::SetNote,
+                source_id: ObjectId::from(oid.as_str()),
+                payload_json:
+                    serde_json::json!({"object_id": oid, "title": format!("Edit {i}"), "ver": "1"})
+                        .to_string(),
+                ctime: 10,
+                retry_count: 0,
+                next_retry_at: 0,
+                last_error: None,
+            })
+            .unwrap();
+    }
+    assert_eq!(store.sync_queue_len().unwrap(), 10);
+
+    let verifier = Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None));
+    let engine = SyncEngine::new(SynoClient::new(base, verifier).unwrap());
+    let report = engine.sync_cycle(&store, &store, 100, 32).await.unwrap();
+    assert_eq!(report.pushed_count, 10, "report = {report:?}");
+    assert_eq!(
+        set_ok.load(Ordering::SeqCst),
+        10,
+        "each SetNote must be sent individually once compound is unsupported, report = {report:?}"
+    );
+    assert_eq!(report.remaining_pending, 0);
+}
+
+fn json_pull_envelope_empty() -> String {
+    r#"{"success":true,"data":{"result":[
+        {"api":"SYNO.NoteStation.Notebook","version":2,"method":"list","success":true,"data":{"total":0,"notebooks":[]}},
+        {"api":"SYNO.NoteStation.Note","version":2,"method":"list","success":true,"data":{"total":0,"notes":[]}},
+        {"api":"SYNO.NoteStation.Tag","version":1,"method":"list","success":true,"data":{"tags":[]}},
+        {"api":"SYNO.NoteStation.Shortcut","version":1,"method":"list","success":true,"data":{"shortcuts":[]}},
+        {"api":"SYNO.NoteStation.Todo","version":2,"method":"list","success":true,"data":{"total":0,"todos":[]}}
+    ]}}"#.into()
+}
+
+#[tokio::test]
+async fn create_notebook_applies_stack_via_set_and_setstack_ignores_114() {
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_h = seen.clone();
+    let base = spawn_mock(move |req| {
+        seen_h.lock().unwrap().push(req.to_owned());
+        if req.contains("method=create") && req.contains("Notebook") {
+            return r#"{"success":true,"data":{"object_id":"1036_RemoteNbStack1","version":"v1"}}"#.into();
+        }
+        if req.contains("method=set") && req.contains("SYNO.NoteStation.Stack") {
+            return r#"{"success":false,"error":{"code":114,"message":{"synodrive":0}}}"#.into();
+        }
+        r#"{"success":true,"data":{"version":"v2"}}"#.into()
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(ds_storage::FsBlobStore::new(tmp.path()).unwrap());
+    let store = ds_storage::SqliteNoteStore::open(tmp.path().join("nb_stack.db"))
+        .unwrap()
+        .with_blob_store(blobs.clone());
+
+    let local_id = ObjectId::from("nb_local_stack_probe");
+    let nb = Notebook {
+        object_id: local_id.clone(),
+        remote_object_id: None,
+        title: "StackedNB".into(),
+        owner: OwnerInfo::default(),
+        acl: None,
+        ver: "1".into(),
+        mtime: 1,
+        ctime: 1,
+        preset: false,
+        stack: Some("ProjA".into()),
+        archive: false,
+        perm: PermissionLevel::Rw,
+        items: 0,
+    };
+    store.save_notebook(&nb, true).unwrap();
+
+    let verifier = Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None));
+    let engine = SyncEngine::new(SynoClient::new(base, verifier).unwrap());
+    let out1 = engine.push_once_with_blobs(&store, blobs.as_ref(), 100).await.unwrap();
+    assert!(matches!(out1, PushStepOutcome::Pushed { .. }), "expected CreateNotebook pushed, got {out1:?}");
+
+    {
+        let reqs = seen.lock().unwrap();
+        let create_idx = reqs.iter().position(|r| r.contains("method=create") && r.contains("Notebook")).expect("create request");
+        let set_idx = reqs.iter().position(|r| r.contains("method=set") && r.contains("Stack") && r.contains("ProjA")).expect("post-create stack set request");
+        assert!(set_idx > create_idx, "stack set must follow notebook create");
+        assert!(reqs[set_idx].contains("1036_RemoteNbStack1"), "stack set must target remapped remote id: {}", reqs[set_idx]);
+    }
+
+    let remapped = store.get_notebook(&ObjectId::from("1036_RemoteNbStack1")).unwrap();
+    assert!(remapped.is_some(), "local notebook should be remapped to remote id");
+    assert!(store.list_pending_sync().unwrap().is_empty(), "queue empty after CreateNotebook and stack set");
+
+    store
+        .enqueue_sync(&SyncQueueItem {
+            id: 0,
+            action: SyncActionKind::SetStack,
+            source_id: ObjectId::from("ProjA#1036"),
+            payload_json: serde_json::json!({ "name": "ProjB" }).to_string(),
+            ctime: 10,
+            retry_count: 0,
+            next_retry_at: 0,
+            last_error: None,
+        })
+        .unwrap();
+    let out2 = engine.push_once_with_blobs(&store, blobs.as_ref(), 100).await.unwrap();
+    assert!(matches!(out2, PushStepOutcome::Pushed { .. }), "SetStack 114 must be treated as non-fatal, got {out2:?}");
+    assert!(store.list_pending_sync().unwrap().is_empty(), "SetStack 114 item must complete, not retry");
+}
+
+#[tokio::test]
+async fn parallel_wave_create_notebook_stack_set_failure_keeps_setnotebook_pending() {
+    let base = spawn_mock(|req| {
+        if req.contains("api=SYNO.Entry.Request") || req.contains("api=%22SYNO.Entry.Request%22") {
+            let calls = compound_calls_from_req(req).unwrap_or_default();
+            let results: Vec<serde_json::Value> = calls
+                .iter()
+                .map(|c| {
+                    let api = c.get("api").cloned().unwrap_or(serde_json::json!(""));
+                    let method = c.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                    let version = c.get("version").cloned().unwrap_or(serde_json::json!(1));
+                    if method == "create" {
+                        serde_json::json!({
+                            "api": api, "version": version, "method": method,
+                            "success": true, "data": { "object_id": "1036_RemoteNbWave1", "version": "v1" }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "api": api, "version": version, "method": method,
+                            "success": true, "data": { "total": 0, "notebooks": [], "notes": [], "tags": [], "shortcuts": [], "smarts": [], "todos": [] }
+                        })
+                    }
+                })
+                .collect();
+            return serde_json::json!({ "success": true, "data": { "result": results } }).to_string();
+        }
+        if req.contains("method=set") && req.contains("Notebook") {
+            return r#"{"success":false,"error":{"code":1055,"message":"simulated stack attach failure"}}"#.into();
+        }
+        r#"{"success":true,"data":{"total":0,"notebooks":[],"notes":[],"tags":[],"shortcuts":[],"smarts":[],"todos":[]}}"#.into()
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let blobs = Arc::new(ds_storage::FsBlobStore::new(tmp.path()).unwrap());
+    let store = ds_storage::SqliteNoteStore::open(tmp.path().join("nb_wave.db"))
+        .unwrap()
+        .with_blob_store(blobs.clone());
+
+    let local_id = ObjectId::from("nb_local_wave_probe");
+    let nb = Notebook {
+        object_id: local_id.clone(),
+        remote_object_id: None,
+        title: "WaveNB".into(),
+        owner: OwnerInfo::default(),
+        acl: None,
+        ver: "1".into(),
+        mtime: 1,
+        ctime: 1,
+        preset: false,
+        stack: Some("WaveProj".into()),
+        archive: false,
+        perm: PermissionLevel::Rw,
+        items: 0,
+    };
+    store.save_notebook(&nb, true).unwrap();
+    store
+        .enqueue_sync(&SyncQueueItem {
+            id: 0,
+            action: SyncActionKind::SetTag,
+            source_id: ObjectId::from("tagwave@1036"),
+            payload_json: serde_json::json!({ "title": "wave-tag" }).to_string(),
+            ctime: 11,
+            retry_count: 0,
+            next_retry_at: 0,
+            last_error: None,
+        })
+        .unwrap();
+
+    let verifier = Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None));
+    let engine = SyncEngine::new(SynoClient::new(base, verifier).unwrap());
+    let report = engine.sync_cycle(&store, blobs.as_ref(), 100, 32).await.unwrap();
+    assert!(report.pushed_count >= 1, "report = {report:?}");
+
+    let remote_id = ObjectId::from("1036_RemoteNbWave1");
+    let pending = store.list_pending_sync().unwrap();
+    assert!(
+        pending.iter().any(|i| i.action == SyncActionKind::SetNotebook && i.source_id == remote_id),
+        "parallel wave fallback must leave SetNotebook pending for remapped remote id: {pending:?}"
+    );
+    let kept = store.get_notebook(&remote_id).unwrap();
+    assert!(kept.is_some(), "newly created remote notebook must survive pull prune while SetNotebook pending");
+}
+
+fn compound_calls_from_req(req: &str) -> Option<Vec<serde_json::Value>> {
+    let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    let (_, raw) = url::form_urlencoded::parse(body.as_bytes()).find(|(k, _)| k == "compound")?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn open_sqlite_store_with_blobs(tmp: &std::path::Path) -> (ds_storage::SqliteNoteStore, Arc<ds_storage::FsBlobStore>) {
+    let blobs = Arc::new(ds_storage::FsBlobStore::new(tmp).unwrap());
+    let store = ds_storage::SqliteNoteStore::open(tmp.join("test.db"))
+        .unwrap()
+        .with_blob_store(blobs.clone());
+    (store, blobs)
+}
+
+#[tokio::test]
+async fn pull_compound_prefetched_notes_download_blobs_and_thumbnails() {
+    let detail = serde_json::json!({
+        "object_id": "1026_att_note", "parent_id": "1026_NB1", "title": "AttNote",
+        "content": "<div>Body with image</div>", "ver": "5", "thumb": "t1", "mtime": 10, "ctime": 1,
+        "attachment": {"f_att_1": {"md5": "", "name": "pic.png", "size": 4, "type": "image/png", "ctime": 1}}
+    });
+    let base = spawn_mock(move |req| {
+        if let Some(calls) = compound_calls_from_req(req) {
+            let results: Vec<serde_json::Value> = calls
+                .iter()
+                .map(|c| {
+                    let api = c["api"].as_str().unwrap_or("");
+                    let version = c["version"].as_u64().unwrap_or(1);
+                    let method = c["method"].as_str().unwrap_or("");
+                    let data = match (api, method) {
+                        ("SYNO.NoteStation.Notebook", "list") => serde_json::json!({"total": 1, "notebooks": [{"object_id": "1026_NB1", "title": "NB", "ver": "1"}]}),
+                        ("SYNO.NoteStation.Note", "list") => serde_json::json!({"total": 1, "notes": [{"object_id": "1026_att_note", "parent_id": "1026_NB1", "title": "AttNote", "ver": "5"}]}),
+                        ("SYNO.NoteStation.Note", "get") => detail.clone(),
+                        ("SYNO.NoteStation.Tag", _) => serde_json::json!({"tags": []}),
+                        ("SYNO.NoteStation.Shortcut", _) => serde_json::json!({"shortcuts": []}),
+                        ("SYNO.NoteStation.Todo", _) => serde_json::json!({"todos": []}),
+                        ("SYNO.NoteStation.Smart", _) => serde_json::json!({"smarts": []}),
+                        _ => serde_json::json!({}),
+                    };
+                    serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": data})
+                })
+                .collect();
+            return serde_json::json!({"success": true, "data": {"result": results}}).to_string();
+        }
+        if req.contains("method=download") {
+            return "DATA".into();
+        }
+        if req.contains("method=get") {
+            return serde_json::json!({"success": true, "data": detail}).to_string();
+        }
+        r#"{"success":true,"data":{}}"#.into()
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+    let verifier = Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None));
+    let engine = SyncEngine::new(SynoClient::new(base, verifier).unwrap());
+
+    let res = engine.pull_snapshot(&store, blobs.as_ref()).await.unwrap();
+    assert!(matches!(res, PullOutcome::Completed(ref s) if s.notes_fetched == 1), "pull = {res:?}");
+    assert_eq!(blobs.get_attachment(&ObjectId::from("f_att_1")).unwrap(), b"DATA");
+    assert_eq!(blobs.get_thumb(&ObjectId::from("1026_att_note")).unwrap(), b"DATA");
+    let n = store.get_note(&ObjectId::from("1026_att_note")).unwrap();
+    assert_eq!(n.attachments["f_att_1"].progress, 100);
+    assert!(!n.attachments["f_att_1"].path.is_empty());
+    assert!(n.thumb_path.is_some());
+}
+
+#[tokio::test]
+async fn pull_prefetch_partial_miss_still_fetches_all_notes() {
+    let base = spawn_mock(|req| {
+        let detail = |id: &str| {
+            serde_json::json!({
+                "object_id": id, "parent_id": "1026_NB1", "title": format!("T {id}"),
+                "content": format!("<p>body of {id}</p>"), "ver": "1", "mtime": 10, "ctime": 1
+            })
+        };
+        if let Some(calls) = compound_calls_from_req(req) {
+            let results: Vec<serde_json::Value> = calls
+                .iter()
+                .map(|c| {
+                    let api = c["api"].as_str().unwrap_or("");
+                    let version = c["version"].as_u64().unwrap_or(1);
+                    let method = c["method"].as_str().unwrap_or("");
+                    match (api, method) {
+                        ("SYNO.NoteStation.Notebook", "list") => serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": {"total": 1, "notebooks": [{"object_id": "1026_NB1", "title": "NB", "ver": "1"}]}}),
+                        ("SYNO.NoteStation.Note", "list") => {
+                            let notes: Vec<_> = (0..70).map(|i| serde_json::json!({"object_id": format!("1026_n{i}"), "parent_id": "1026_NB1", "title": format!("T {i}"), "ver": "1"})).collect();
+                            serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": {"total": 70, "notes": notes}})
+                        }
+                        ("SYNO.NoteStation.Note", "get") => {
+                            let oid = c["object_id"].as_str().unwrap_or("");
+                            if oid == "1026_n0" {
+                                serde_json::json!({"api": api, "version": version, "method": method, "success": false, "error": {"code": 114}})
+                            } else {
+                                serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": detail(oid)})
+                            }
+                        }
+                        ("SYNO.NoteStation.Tag", _) => serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": {"tags": []}}),
+                        ("SYNO.NoteStation.Shortcut", _) => serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": {"shortcuts": []}}),
+                        ("SYNO.NoteStation.Todo", _) => serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": {"todos": []}}),
+                        ("SYNO.NoteStation.Smart", _) => serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": {"smarts": []}}),
+                        _ => serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": {}}),
+                    }
+                })
+                .collect();
+            return serde_json::json!({"success": true, "data": {"result": results}}).to_string();
+        }
+        if req.contains("method=get") {
+            return serde_json::json!({"success": true, "data": detail("1026_n0")}).to_string();
+        }
+        r#"{"success":true,"data":{}}"#.into()
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+    let verifier = Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None));
+    let engine = SyncEngine::new(SynoClient::new(base, verifier).unwrap());
+
+    let res = engine.pull_snapshot(&store, blobs.as_ref()).await.unwrap();
+    assert!(matches!(res, PullOutcome::Completed(ref s) if s.notes_fetched == 70), "pull = {res:?}");
+    assert_eq!(store.list_notes(None, false, NoteSortBy::Mtime, SortDirection::Desc).unwrap().len(), 70);
+    assert!(store.get_note(&ObjectId::from("1026_n0")).unwrap().content.contains("1026_n0"));
+}
+
+#[tokio::test]
+async fn parallel_create_note_with_linked_attachment_creates_once_on_nas() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let create_calls = Arc::new(AtomicUsize::new(0));
+    let server_notes = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let cc = create_calls.clone();
+    let sn = server_notes.clone();
+    let base = spawn_mock(move |req| {
+        let next_create = |parent: &str, title: &str, content: &str| -> String {
+        let n = cc.fetch_add(1, Ordering::SeqCst) + 1;
+        let oid = format!("1026_CREATED_{n}");
+        sn.lock().unwrap().push(serde_json::json!({
+            "object_id": oid, "parent_id": parent, "title": title, "content": content, "ver": "1", "mtime": 10, "ctime": 1
+        }));
+        oid
+    };
+        if let Some(calls) = compound_calls_from_req(req) {
+            let results: Vec<serde_json::Value> = calls
+                .iter()
+                .map(|c| {
+                    let api = c["api"].as_str().unwrap_or("");
+                    let version = c["version"].as_u64().unwrap_or(1);
+                    let method = c["method"].as_str().unwrap_or("");
+                    match (api, method) {
+                        ("SYNO.NoteStation.Note", "create") => {
+                            let oid = next_create(
+                                c["parent_id"].as_str().unwrap_or("1026_NB1"),
+                                c["title"].as_str().unwrap_or(""),
+                                c["content"].as_str().unwrap_or(""),
+                            );
+                            serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": {"object_id": oid, "ver": "1"}})
+                        }
+                        ("SYNO.NoteStation.Notebook", "list") => serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": {"total": 0, "notebooks": []}}),
+                        ("SYNO.NoteStation.Note", "list") => {
+                            let notes = sn.lock().unwrap().clone();
+                            serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": {"total": notes.len(), "notes": notes}})
+                        }
+                        ("SYNO.NoteStation.Tag", _) => serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": {"tags": []}}),
+                        ("SYNO.NoteStation.Shortcut", _) => serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": {"shortcuts": []}}),
+                        ("SYNO.NoteStation.Todo", _) => serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": {"todos": []}}),
+                        ("SYNO.NoteStation.Smart", _) => serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": {"smarts": []}}),
+                        _ => serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": {}}),
+                    }
+                })
+                .collect();
+            return serde_json::json!({"success": true, "data": {"result": results}}).to_string();
+        }
+        if req.contains("method=create") || req.contains("name=\"method\"\r\n\r\ncreate") {
+            let oid = next_create("1026_NB1", "LinkedAttNote", "<p>linked</p>");
+            return serde_json::json!({"success": true, "data": {"object_id": oid, "ver": "1"}}).to_string();
+        }
+        r#"{"success":true,"data":{"total":0,"notes":[],"notebooks":[]}}"#.into()
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+    let mut linked_note = mk_note("note_local_linked", "");
+    linked_note.remote_object_id = None;
+    linked_note.parent_id = ObjectId::from("1026_NB1");
+    linked_note.attachments.insert(
+        "file_att_local_1".to_owned(),
+        Attachment {
+            file_id: ObjectId::from("file_att_local_1"),
+            remote_file_id: Some(ObjectId::from("1026_RF1")),
+            parent_id: ObjectId::from("note_local_linked"),
+            md5: String::new(),
+            path: String::new(),
+            filename: "pic.png".into(),
+            size: 4,
+            width: 1,
+            height: 1,
+            mime_type: "image/png".into(),
+            ctime: 1,
+            ref_id: None,
+            pdf_ref: None,
+            url: None,
+            progress: 0,
+            encrypt: false,
+            extra: None,
+        },
+    );
+    blobs.put_attachment(&ObjectId::from("file_att_local_1"), b"DATA").unwrap();
+    store.save_note(&linked_note, true).unwrap();
+
+    let mut plain_note = mk_note("note_local_plain", "");
+    plain_note.remote_object_id = None;
+    plain_note.parent_id = ObjectId::from("1026_NB1");
+    store.save_note(&plain_note, true).unwrap();
+
+    let verifier = Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None));
+    let engine = SyncEngine::new(SynoClient::new(base, verifier).unwrap());
+    let report = engine.sync_cycle(&store, blobs.as_ref(), 100, 32).await.unwrap();
+    assert_eq!(create_calls.load(Ordering::SeqCst), 2, "each local note must be created on NAS exactly once; report = {report:?}");
+    assert_eq!(report.pushed_count, 2, "report = {report:?}");
+    assert_eq!(report.remaining_pending, 0, "report = {report:?}");
+}
+
+#[tokio::test]
+async fn parallel_push_auth_error_wave_reports_auth_required() {
+    let base = spawn_mock(|req| {
+        if let Some(calls) = compound_calls_from_req(req) {
+            if calls.iter().any(|c| c["method"].as_str() == Some("set")) {
+                let results: Vec<serde_json::Value> = calls
+                    .iter()
+                    .map(|c| serde_json::json!({
+                        "api": c["api"], "version": c["version"], "method": c["method"],
+                        "success": false, "error": {"code": 119}
+                    }))
+                    .collect();
+                return serde_json::json!({"success": true, "data": {"result": results}}).to_string();
+            }
+            let results: Vec<serde_json::Value> = calls
+                .iter()
+                .map(|c| {
+                    let api = c["api"].as_str().unwrap_or("");
+                    let version = c["version"].as_u64().unwrap_or(1);
+                    let method = c["method"].as_str().unwrap_or("");
+                    let data = match api {
+                        "SYNO.NoteStation.Notebook" => serde_json::json!({"total": 0, "notebooks": []}),
+                        "SYNO.NoteStation.Note" => serde_json::json!({"total": 0, "notes": []}),
+                        "SYNO.NoteStation.Tag" => serde_json::json!({"tags": []}),
+                        "SYNO.NoteStation.Shortcut" => serde_json::json!({"shortcuts": []}),
+                        "SYNO.NoteStation.Todo" => serde_json::json!({"todos": []}),
+                        "SYNO.NoteStation.Smart" => serde_json::json!({"smarts": []}),
+                        _ => serde_json::json!({}),
+                    };
+                    serde_json::json!({"api": api, "version": version, "method": method, "success": true, "data": data})
+                })
+                .collect();
+            return serde_json::json!({"success": true, "data": {"result": results}}).to_string();
+        }
+        if req.contains("method=set") {
+            return r#"{"success":false,"error":{"code":119}}"#.into();
+        }
+        r#"{"success":true,"data":{"total":0,"notes":[],"notebooks":[]}}"#.into()
+    })
+    .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, blobs) = open_sqlite_store_with_blobs(tmp.path());
+    for i in 0..4 {
+        let oid = format!("1026_AUTH_{i}");
+        store.save_note(&mk_note(&oid, "1"), false).unwrap();
+        store
+            .enqueue_sync(&SyncQueueItem {
+                id: 0,
+                action: SyncActionKind::SetNote,
+                source_id: ObjectId::from(oid.clone()),
+                payload_json: serde_json::json!({"object_id": oid, "ver": "1"}).to_string(),
+                ctime: 10,
+                retry_count: 0,
+                next_retry_at: 0,
+                last_error: None,
+            })
+            .unwrap();
+    }
+
+    let verifier = Arc::new(TofuCertVerifier::new(Arc::new(MemoryPinStore::new()), None));
+    let engine = SyncEngine::new(SynoClient::new(base, verifier).unwrap());
+    let report = engine.sync_cycle(&store, blobs.as_ref(), 100, 32).await.unwrap();
+    assert!(matches!(report.pull, PullOutcome::AuthRequired), "report = {report:?}");
+    assert_eq!(store.list_pending_sync().unwrap().len(), 4);
 }

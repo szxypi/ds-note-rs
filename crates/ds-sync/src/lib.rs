@@ -13,6 +13,7 @@ pub mod endpoints_models;
 mod endpoints_note_params;
 pub mod endpoints_share;
 pub mod engine;
+mod engine_batch;
 mod engine_pull;
 pub mod engine_push;
 pub mod quickconnect;

@@ -72,9 +72,19 @@ impl std::fmt::Debug for ServerInfo {
             .field("host", &self.host)
             .field("server_input", &self.server_input)
             .field("username", &self.username)
-            .field("sid", &if self.sid.is_empty() { "" } else { "[REDACTED]" })
+            .field(
+                "sid",
+                &if self.sid.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
             .field("did", &self.did.as_ref().map(|_| "[REDACTED]"))
-            .field("syno_token", &self.syno_token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "syno_token",
+                &self.syno_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("quickconnect", &self.quickconnect)
             .field("quick_id", &self.quick_id)
             .field("uid", &self.uid)
@@ -300,6 +310,57 @@ pub struct TlsPinRecord {
     pub subject: String,
     /// Unix epoch seconds when trusted by user.
     pub trusted_at: i64,
+}
+
+/// Local storage mutation produced during a push step, applied inside one batch transaction.
+#[derive(Debug, Clone)]
+pub enum SyncBatchWrite {
+    /// Remap a local entity ID to its server-assigned ID across tables and queue payloads.
+    RemapId {
+        local_id: ObjectId,
+        remote_id: ObjectId,
+    },
+    /// Update `note.ver` and the corresponding `note_sync_base.ver`.
+    UpdateNoteVer { note_id: ObjectId, ver: String },
+    /// Upsert a 3-way merge baseline snapshot.
+    SaveNoteSyncBase(NoteSyncBase),
+    /// Save a note locally without enqueueing (e.g. 1048 fallback notebook move).
+    SaveNote {
+        note: Box<crate::models::Note>,
+        enqueue_sync: bool,
+    },
+    /// Save a notebook (e.g. updating `ver` after CreateNotebook).
+    SaveNotebook {
+        notebook: Box<crate::models::Notebook>,
+        enqueue_sync: bool,
+    },
+    /// Save a smart notebook (e.g. persisting `link_id` after CreateSmart).
+    SaveSmart {
+        smart: Box<crate::models::SmartNotebook>,
+        enqueue_sync: bool,
+    },
+    /// Update remote attachment metadata after a successful upload.
+    UpdateAttachmentMeta {
+        note_id: ObjectId,
+        file_id: ObjectId,
+        remote_file_id: ObjectId,
+        md5: Option<String>,
+    },
+    /// Complete a queue row if its revision matches `expected_revision`.
+    CompleteChecked {
+        queue_id: i64,
+        expected_revision: i64,
+        sent_deleted_attachments: Vec<String>,
+        remapped_from_create: bool,
+    },
+    /// Unconditionally complete a queue row.
+    Complete { queue_id: i64 },
+    /// Reschedule a failed queue row with backoff.
+    MarkRetry {
+        queue_id: i64,
+        next_retry_at: i64,
+        error: String,
+    },
 }
 
 #[cfg(test)]

@@ -289,18 +289,27 @@ impl AppState {
         }
     }
 
-    pub fn delete_notebook(&mut self, notebook_id: &ObjectId) {
+    /// Deletes a non-preset notebook and returns its removed note IDs (empty if refused or failed).
+    pub fn delete_notebook(&mut self, notebook_id: &ObjectId) -> Vec<ObjectId> {
+        if self.notebooks.iter().any(|n| &n.object_id == notebook_id && n.preset) {
+            return Vec::new();
+        }
+        let mut note_ids = Vec::new();
         for recycle in [false, true] {
             if let Ok(notes) =
                 self.note_store
                     .list_notes(Some(notebook_id), recycle, self.sort_by, self.sort_dir)
             {
-                for s in notes {
-                    self.purge_unlocked_note_state(&s.object_id);
-                }
+                note_ids.extend(notes.into_iter().map(|s| s.object_id));
             }
         }
-        let _ = self.note_store.delete_notebook(notebook_id, true);
+        if let Err(err) = self.note_store.delete_notebook(notebook_id, true) {
+            tracing::warn!(notebook_id = notebook_id.as_str(), error = %err, "failed to delete notebook");
+            return Vec::new();
+        }
+        for id in &note_ids {
+            self.purge_unlocked_note_state(id);
+        }
         if self
             .active_note
             .as_ref()
@@ -319,6 +328,7 @@ impl AppState {
             self.persist_ui_geometry();
         }
         self.refresh_all();
+        note_ids
     }
 
     pub fn delete_smart_notebook(&mut self, smart_id: &ObjectId) {
@@ -1012,11 +1022,32 @@ mod tests {
         let enc_id = s.create_encrypted_note("pw123").unwrap();
         assert!(s.unlocked_passphrases.contains_key(&enc_id));
 
-        s.delete_notebook(&nb_id);
+        let _ = s.delete_notebook(&nb_id);
         assert!(s.active_note.is_none());
         assert!(s.editor_doc.plain_text().is_empty());
         assert!(!s.unlocked_notes.contains_key(&enc_id));
         assert!(!s.unlocked_passphrases.contains_key(&enc_id));
+    }
+
+    #[test]
+    fn preset_notebook_is_not_deleted_by_delete_notebook() {
+        let mut s = super::AppState::with_demo_store();
+        s.create_notebook("PresetGuard", None);
+        let nb_id = s
+            .notebooks
+            .iter()
+            .find(|n| n.title == "PresetGuard")
+            .unwrap()
+            .object_id
+            .clone();
+        let mut nb = s.note_store.get_notebook(&nb_id).unwrap().unwrap();
+        nb.preset = true;
+        s.note_store.save_notebook(&nb, false).unwrap();
+        s.refresh_all();
+        let before = s.note_store.list_notebooks().unwrap().len();
+        let _ = s.delete_notebook(&nb_id);
+        assert_eq!(s.note_store.list_notebooks().unwrap().len(), before);
+        assert!(s.note_store.get_notebook(&nb_id).unwrap().is_some_and(|n| n.preset));
     }
 
     #[test]
@@ -1129,7 +1160,7 @@ mod tests {
         assert_eq!(unstacked_ids[1], &un1);
         assert!(!unstacked.iter().any(|n| n.object_id == ro_nb.object_id));
 
-        s.delete_notebook(&un2);
+        let _ = s.delete_notebook(&un2);
         assert!(!s.notebook_order.contains(&un2));
         assert_eq!(
             s.note_store.load_settings().unwrap().notebook_order,

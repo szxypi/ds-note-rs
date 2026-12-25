@@ -337,7 +337,8 @@ pub trait NoteStore: Send + Sync {
     ) -> Result<std::collections::HashMap<ObjectId, (String, Option<String>)>, StorageError> {
         let mut meta = std::collections::HashMap::new();
         for recycle in [false, true] {
-            let summaries = self.list_notes(None, recycle, NoteSortBy::Mtime, SortDirection::Desc)?;
+            let summaries =
+                self.list_notes(None, recycle, NoteSortBy::Mtime, SortDirection::Desc)?;
             meta.reserve(summaries.len());
             for summary in summaries {
                 let note = self.get_note(&summary.object_id)?;
@@ -604,7 +605,10 @@ pub trait NoteStore: Send + Sync {
     ///
     /// # Errors
     /// Returns [`StorageError`] if reading fails.
-    fn get_note_sync_base(&self, _note_id: &ObjectId) -> Result<Option<NoteSyncBase>, StorageError> {
+    fn get_note_sync_base(
+        &self,
+        _note_id: &ObjectId,
+    ) -> Result<Option<NoteSyncBase>, StorageError> {
         Ok(None)
     }
 
@@ -743,6 +747,118 @@ pub trait NoteStore: Send + Sync {
     fn release_sync_lease(&self, _owner: &str) -> Result<(), StorageError> {
         Ok(())
     }
+
+    /// Lists up to `limit` causally independent, backoff-eligible queue items along with their
+    /// monotonic `revision` values in FIFO order.
+    ///
+    /// Items that share a `source` with an earlier selected item, reference a `local_*` ID
+    /// remapped or blocked within the batch, or are blocked by an earlier retry/conflict row are
+    /// left for a later batch. Default implementation returns at most one head item so non-SQLite
+    /// stores keep sequential behavior.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if reading the queue fails.
+    fn list_eligible_sync_batch(
+        &self,
+        now_epoch: i64,
+        limit: usize,
+    ) -> Result<Vec<(SyncQueueItem, i64)>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .peek_sync_head_with_revision(now_epoch)?
+            .into_iter()
+            .collect())
+    }
+
+    /// Returns `true` when this store commits `SyncBatchWrite` lists inside one atomic transaction.
+    #[doc(hidden)]
+    fn supports_batch_push_commit(&self) -> bool {
+        false
+    }
+
+    /// Applies `writes` sequentially via individual `NoteStore` methods by default.
+    ///
+    /// Stores supporting atomic batch commits (`supports_batch_push_commit`) override this with
+    /// a single SQLite transaction (`SqliteNoteStore`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] if any write fails.
+    #[doc(hidden)]
+    fn apply_sync_batch_writes(
+        &self,
+        writes: &[crate::sync_types::SyncBatchWrite],
+    ) -> Result<(), StorageError> {
+        for write in writes {
+            match write {
+                crate::sync_types::SyncBatchWrite::RemapId {
+                    local_id,
+                    remote_id,
+                } => {
+                    self.remap_local_id(local_id, remote_id)?;
+                }
+                crate::sync_types::SyncBatchWrite::UpdateNoteVer { note_id, ver } => {
+                    self.update_note_remote_ver(note_id, ver)?;
+                }
+                crate::sync_types::SyncBatchWrite::SaveNoteSyncBase(base) => {
+                    self.save_note_sync_base(base)?;
+                }
+                crate::sync_types::SyncBatchWrite::SaveNote { note, enqueue_sync } => {
+                    self.save_note(note, *enqueue_sync)?;
+                }
+                crate::sync_types::SyncBatchWrite::SaveNotebook {
+                    notebook,
+                    enqueue_sync,
+                } => {
+                    self.save_notebook(notebook, *enqueue_sync)?;
+                }
+                crate::sync_types::SyncBatchWrite::SaveSmart {
+                    smart,
+                    enqueue_sync,
+                } => {
+                    self.save_smart_notebook(smart, *enqueue_sync)?;
+                }
+                crate::sync_types::SyncBatchWrite::UpdateAttachmentMeta {
+                    note_id,
+                    file_id,
+                    remote_file_id,
+                    md5,
+                } => {
+                    self.update_attachment_remote_meta(
+                        note_id,
+                        file_id,
+                        remote_file_id,
+                        md5.as_deref(),
+                    )?;
+                }
+                crate::sync_types::SyncBatchWrite::CompleteChecked {
+                    queue_id,
+                    expected_revision,
+                    sent_deleted_attachments,
+                    remapped_from_create,
+                } => {
+                    self.complete_sync_item_checked(
+                        *queue_id,
+                        *expected_revision,
+                        sent_deleted_attachments,
+                        *remapped_from_create,
+                    )?;
+                }
+                crate::sync_types::SyncBatchWrite::Complete { queue_id } => {
+                    self.complete_sync_item(*queue_id)?;
+                }
+                crate::sync_types::SyncBatchWrite::MarkRetry {
+                    queue_id,
+                    next_retry_at,
+                    error,
+                } => {
+                    self.mark_sync_retry(*queue_id, *next_retry_at, error)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Atomic local filesystem storage for note HTML, thumbnails, and attachments.
@@ -815,7 +931,11 @@ pub trait BlobStore: Send + Sync {
     ///
     /// # Errors
     /// Returns [`StorageError::Io`] on I/O failure.
-    fn rename_note_blobs(&self, _old_id: &ObjectId, _new_id: &ObjectId) -> Result<(), StorageError> {
+    fn rename_note_blobs(
+        &self,
+        _old_id: &ObjectId,
+        _new_id: &ObjectId,
+    ) -> Result<(), StorageError> {
         Err(StorageError::Io(std::io::Error::other("unimplemented")))
     }
 
@@ -970,7 +1090,11 @@ mod tests {
             Ok(())
         }
 
-        fn restore_note(&self, _note_id: &ObjectId, _enqueue_sync: bool) -> Result<(), StorageError> {
+        fn restore_note(
+            &self,
+            _note_id: &ObjectId,
+            _enqueue_sync: bool,
+        ) -> Result<(), StorageError> {
             Ok(())
         }
 

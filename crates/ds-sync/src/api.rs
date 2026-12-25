@@ -58,6 +58,35 @@ struct SynoEnvelope<T> {
     error: Option<SynoApiErrorBody>,
 }
 
+impl<T> SynoEnvelope<T> {
+    fn into_result(self, api: &str) -> Result<T, ProtocolError>
+    where
+        T: DeserializeOwned,
+    {
+        if self.success {
+            match self.data {
+                Some(d) => Ok(d),
+                None => serde_json::from_value::<T>(Value::Null).map_err(|_| {
+                    ProtocolError::Transport(format!("{api} returned success=true without data"))
+                }),
+            }
+        } else {
+            let err_body = self.error.unwrap_or(SynoApiErrorBody {
+                code: 100,
+                errors: None,
+            });
+            Err(ProtocolError::Api {
+                api: api.to_owned(),
+                raw_code: err_body.code,
+                code: SynoErrorCode::from_code(err_body.code),
+                message: err_body
+                    .errors
+                    .map_or_else(|| format!("code {}", err_body.code), |v| v.to_string()),
+            })
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ApiInfoEntryRaw {
     path: String,
@@ -70,7 +99,7 @@ struct ApiInfoEntryRaw {
 #[derive(Debug, Deserialize)]
 struct CompoundData {
     #[serde(default)]
-    result: Vec<CompoundCallResult>,
+    result: Option<Vec<CompoundCallResult>>,
 }
 
 /// Default TCP/TLS connection timeout for DSM API requests so offline hosts fail fast.
@@ -118,7 +147,7 @@ impl SynoClient {
             .cookie_store(true)
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(8)
+            .pool_max_idle_per_host(64)
             .tcp_nodelay(true)
             .build()
             .map_err(|e| ProtocolError::Transport(format!("build reqwest client: {e}")))?;
@@ -258,9 +287,8 @@ impl SynoClient {
             .send()
             .await
             .map_err(|e| self.map_reqwest_err(e))?;
-        let _: HashMap<String, ApiInfoEntryRaw> = self
-            .decode_envelope(resp, "SYNO.API.Info")
-            .await?;
+        let _: HashMap<String, ApiInfoEntryRaw> =
+            self.decode_envelope(resp, "SYNO.API.Info").await?;
         Ok(())
     }
 
@@ -287,9 +315,8 @@ impl SynoClient {
             .await
             .map_err(|e| self.map_reqwest_err(e))?;
 
-        let raw: HashMap<String, ApiInfoEntryRaw> = self
-            .decode_envelope(resp, "SYNO.API.Info")
-            .await?;
+        let raw: HashMap<String, ApiInfoEntryRaw> =
+            self.decode_envelope(resp, "SYNO.API.Info").await?;
         let mut dir = self.api_directory.write().expect("api_dir lock");
         let mut out = HashMap::with_capacity(raw.len());
         for (k, v) in raw {
@@ -336,7 +363,12 @@ impl SynoClient {
             .filter(|i| is_valid_api_path(&i.path))
             .map_or_else(|| "entry.cgi".to_owned(), |i| i.path);
         let url = format!("{}/webapi/{path}", self.base_url());
-        let req = self.apply_syno_token(self.http.post(&url).form(&form));
+        let req = self.apply_syno_token(
+            self.http
+                .post(&url)
+                .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+                .form(&form),
+        );
         let resp = req.send().await.map_err(|e| self.map_reqwest_err(e))?;
         self.decode_envelope(resp, api).await
     }
@@ -372,7 +404,12 @@ impl SynoClient {
             }
         }
         let url = format!("{}/webapi/{rel}", self.base_url());
-        let req = self.apply_syno_token(self.http.post(&url).form(&form));
+        let req = self.apply_syno_token(
+            self.http
+                .post(&url)
+                .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+                .form(&form),
+        );
         let resp = req.send().await.map_err(|e| self.map_reqwest_err(e))?;
         self.decode_envelope(resp, api).await
     }
@@ -387,6 +424,20 @@ impl SynoClient {
         sequential: bool,
         stop_when_error: bool,
     ) -> Result<Vec<CompoundCallResult>, ProtocolError> {
+        Ok(self
+            .call_compound_optional(calls, sequential, stop_when_error)
+            .await?
+            .unwrap_or_default())
+    }
+
+    /// Executes a compound request and returns `None` when the response lacks `data.result`
+    /// (indicating the endpoint or intermediary did not execute a compound batch).
+    pub async fn call_compound_optional(
+        &self,
+        calls: &[CompoundCall],
+        sequential: bool,
+        stop_when_error: bool,
+    ) -> Result<Option<Vec<CompoundCallResult>>, ProtocolError> {
         let compound_json: Vec<Value> = calls
             .iter()
             .map(|c| {
@@ -402,10 +453,7 @@ impl SynoClient {
             .collect();
 
         let mut params = BTreeMap::new();
-        params.insert(
-            "stop_when_error".into(),
-            Value::Bool(stop_when_error),
-        );
+        params.insert("stop_when_error".into(), Value::Bool(stop_when_error));
         params.insert(
             "mode".into(),
             Value::String(if sequential { "sequential" } else { "parallel" }.into()),
@@ -423,8 +471,18 @@ impl SynoClient {
         resp: reqwest::Response,
         api: &str,
     ) -> Result<T, ProtocolError> {
+        let env: SynoEnvelope<T> = self.decode_envelope_raw(resp, api).await?;
+        env.into_result(api)
+    }
+
+    async fn decode_envelope_raw<T: DeserializeOwned>(
+        &self,
+        resp: reqwest::Response,
+        api: &str,
+    ) -> Result<SynoEnvelope<T>, ProtocolError> {
         let status = resp.status();
-        let bytes = read_body_capped(resp, MAX_API_RESPONSE_BYTES, |e| self.map_reqwest_err(e)).await?;
+        let bytes =
+            read_response_body(resp, MAX_API_RESPONSE_BYTES, |e| self.map_reqwest_err(e)).await?;
         let text = String::from_utf8(bytes)
             .map_err(|e| ProtocolError::Transport(format!("{api} invalid UTF-8 response: {e}")))?;
         if !status.is_success() {
@@ -433,29 +491,12 @@ impl SynoClient {
                 truncate_preview(&text)
             )));
         }
-        let env: SynoEnvelope<T> = serde_json::from_str(&text)
-            .map_err(|e| ProtocolError::Transport(format!("{api} invalid json ({e}): {}", truncate_preview(&text))))?;
-        if env.success {
-            match env.data {
-                Some(d) => Ok(d),
-                None => serde_json::from_value::<T>(Value::Null).map_err(|_| {
-                    ProtocolError::Transport(format!("{api} returned success=true without data"))
-                }),
-            }
-        } else {
-            let err_body = env.error.unwrap_or(SynoApiErrorBody {
-                code: 100,
-                errors: None,
-            });
-            Err(ProtocolError::Api {
-                api: api.to_owned(),
-                raw_code: err_body.code,
-                code: SynoErrorCode::from_code(err_body.code),
-                message: err_body
-                    .errors
-                    .map_or_else(|| format!("code {}", err_body.code), |v| v.to_string()),
-            })
-        }
+        serde_json::from_str(&text).map_err(|e| {
+            ProtocolError::Transport(format!(
+                "{api} invalid json ({e}): {}",
+                truncate_preview(&text)
+            ))
+        })
     }
 
     pub(crate) fn map_reqwest_err(&self, err: reqwest::Error) -> ProtocolError {
@@ -522,6 +563,54 @@ pub(crate) async fn read_body_capped(
     Ok(out)
 }
 
+/// Reads an HTTP response body, transparently decompressing `Content-Encoding: gzip` when present
+/// while enforcing `max_bytes` against both the wire body and the decompressed output.
+pub(crate) async fn read_response_body(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    map_err: impl Fn(reqwest::Error) -> ProtocolError,
+) -> Result<Vec<u8>, ProtocolError> {
+    let is_gzip = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.to_ascii_lowercase()
+                .split(',')
+                .any(|part| part.trim() == "gzip")
+        });
+    if !is_gzip {
+        return read_body_capped(resp, max_bytes, map_err).await;
+    }
+
+    // Collect the compressed stream first (capped by max_bytes), then decompress on a blocking
+    // worker thread in bounded chunks so CPU work neither starves async IO nor allocates unbounded
+    // memory. MultiGzDecoder handles multi-member gzip streams.
+    let compressed = read_body_capped(resp, max_bytes, map_err).await?;
+    tokio::task::spawn_blocking(move || {
+        let mut decoder = flate2::read::MultiGzDecoder::new(std::io::Cursor::new(compressed));
+        let mut out = Vec::with_capacity(64 * 1024);
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            let n = std::io::Read::read(&mut decoder, &mut buf).map_err(|e| {
+                ProtocolError::Transport(format!("gzip response decompression failed: {e}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            if out.len().saturating_add(n) > max_bytes {
+                return Err(ProtocolError::Transport(format!(
+                    "decompressed HTTP response body exceeded {max_bytes}-byte limit"
+                )));
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| ProtocolError::Transport(format!("gzip decompression task failed: {e}")))?
+}
+
 fn sanitize_reqwest_error(err: &reqwest::Error) -> String {
     match err.url() {
         Some(url) => {
@@ -579,6 +668,9 @@ mod tests {
             .await
             .unwrap_err();
         let msg = err.to_string();
-        assert!(!msg.contains("SUPER_SECRET_SID_VALUE"), "unexpected SID leak in {msg}");
+        assert!(
+            !msg.contains("SUPER_SECRET_SID_VALUE"),
+            "unexpected SID leak in {msg}"
+        );
     }
 }

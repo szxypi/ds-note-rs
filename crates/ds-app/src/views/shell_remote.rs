@@ -44,7 +44,7 @@ async fn run_batched_recovery_sync<S: NoteStore, B: BlobStore>(
     trigger: SyncTrigger,
 ) -> Result<SyncRunResult, ProtocolError> {
     const MAX_BATCHES: usize = 16;
-    const BATCH_SIZE: usize = 32;
+    const BATCH_SIZE: usize = 1_000;
 
     if matches!(trigger, SyncTrigger::Manual | SyncTrigger::Recovery) {
         let _ = store.reset_sync_backoff();
@@ -405,9 +405,10 @@ impl DsNoteShell {
                         self.sync_editor_inputs_to_active_note(cx);
                         self.schedule_auto_sync(cx);
                         self.show_toast(
-                            self.state
-                                .locale
-                                .pick("Copied local snapshot to new note", "已将本地快照存为新笔记"),
+                            self.state.locale.pick(
+                                "Copied local snapshot to new note",
+                                "已将本地快照存为新笔记",
+                            ),
                             false,
                             cx,
                         );
@@ -559,7 +560,10 @@ impl DsNoteShell {
                     shell.state.active_modal = None;
                     shell.sync_editor_inputs_to_active_note(cx);
                     shell.show_toast(
-                        shell.state.locale.pick("Restored historical version", "已恢复历史版本"),
+                        shell
+                            .state
+                            .locale
+                            .pick("Restored historical version", "已恢复历史版本"),
                         false,
                         cx,
                     );
@@ -631,7 +635,10 @@ impl DsNoteShell {
                         .public_link(&client, remote_id.as_str())
                         .await
                         .map_err(|e| e.to_string())?;
-                    let perm = ShareApi.get_permission(&client, remote_id.as_str()).await.ok();
+                    let perm = ShareApi
+                        .get_permission(&client, remote_id.as_str())
+                        .await
+                        .ok();
                     Ok((link, perm))
                 }
             })
@@ -795,18 +802,14 @@ impl DsNoteShell {
         }
         if !self.is_editor_composing(cx) {
             self.md_preview_debounce_task = None;
-            let active_has_conflict = self
-                .state
-                .active_note
-                .as_ref()
-                .is_some_and(|n| {
-                    self.state
-                        .note_store
-                        .get_sync_conflict_for_note(&n.object_id)
-                        .ok()
-                        .flatten()
-                        .is_some()
-                });
+            let active_has_conflict = self.state.active_note.as_ref().is_some_and(|n| {
+                self.state
+                    .note_store
+                    .get_sync_conflict_for_note(&n.object_id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            });
             if !active_has_conflict
                 && self.state.editor_dirty
                 && self.state.is_active_note_editable()
@@ -820,9 +823,10 @@ impl DsNoteShell {
             };
             if trigger == SyncTrigger::Manual {
                 self.show_toast(
-                    self.state
-                        .locale
-                        .pick("Local store synced (offline mode)", "本地存储已保存 (离线模式)"),
+                    self.state.locale.pick(
+                        "Local store synced (offline mode)",
+                        "本地存储已保存 (离线模式)",
+                    ),
                     false,
                     cx,
                 );
@@ -848,7 +852,10 @@ impl DsNoteShell {
             message: self
                 .state
                 .locale
-                .pick("Syncing with Synology NAS...", "正在与 Synology NAS 同步...")
+                .pick(
+                    "Syncing with Synology NAS...",
+                    "正在与 Synology NAS 同步...",
+                )
                 .to_owned(),
         };
         cx.notify();
@@ -1259,9 +1266,11 @@ impl DsNoteShell {
                 .notebooks
                 .iter()
                 .any(|n| n.stack.as_deref() == Some(st.as_str())),
-            crate::state::SidebarNav::SmartNotebook(id) => {
-                self.state.smart_notebooks.iter().any(|s| &s.object_id == id)
-            }
+            crate::state::SidebarNav::SmartNotebook(id) => self
+                .state
+                .smart_notebooks
+                .iter()
+                .any(|s| &s.object_id == id),
             crate::state::SidebarNav::Tag(tag) => self.state.tags.iter().any(|t| &t.title == tag),
             _ => true,
         };
@@ -1337,11 +1346,7 @@ impl DsNoteShell {
         }
     }
 
-    fn reload_active_if_auto_merged(
-        &mut self,
-        auto_merged: &[ObjectId],
-        cx: &mut Context<Self>,
-    ) {
+    fn reload_active_if_auto_merged(&mut self, auto_merged: &[ObjectId], cx: &mut Context<Self>) {
         if auto_merged.is_empty() || self.state.editor_dirty || self.is_editor_composing(cx) {
             return;
         }
@@ -1503,31 +1508,30 @@ impl DsNoteShell {
                                 );
                                 continue;
                             }
-                            let encrypted_bytes = if ds_core::crypto::is_encrypted_attachment_blob(
-                                &bytes,
-                            ) {
-                                match ds_core::crypto::decrypt_openssl_salted_bytes(
-                                    &bytes,
-                                    &passphrase,
-                                ) {
-                                    Ok(_) => bytes,
-                                    Err(e) => {
-                                        last_error = Some(e.to_string());
-                                        continue;
+                            let encrypted_bytes =
+                                if ds_core::crypto::is_encrypted_attachment_blob(&bytes) {
+                                    match ds_core::crypto::decrypt_openssl_salted_bytes(
+                                        &bytes,
+                                        &passphrase,
+                                    ) {
+                                        Ok(_) => bytes,
+                                        Err(e) => {
+                                            last_error = Some(e.to_string());
+                                            continue;
+                                        }
                                     }
-                                }
-                            } else {
-                                match ds_core::crypto::encrypt_openssl_salted_bytes(
-                                    &bytes,
-                                    &passphrase,
-                                ) {
-                                    Ok(ct) => ct,
-                                    Err(e) => {
-                                        last_error = Some(e.to_string());
-                                        continue;
+                                } else {
+                                    match ds_core::crypto::encrypt_openssl_salted_bytes(
+                                        &bytes,
+                                        &passphrase,
+                                    ) {
+                                        Ok(ct) => ct,
+                                        Err(e) => {
+                                            last_error = Some(e.to_string());
+                                            continue;
+                                        }
                                     }
-                                }
-                            };
+                                };
                             if let Err(e) = blobs.put_attachment(&local_fid, &encrypted_bytes) {
                                 last_error = Some(e.to_string());
                             } else {
@@ -1601,7 +1605,9 @@ impl DsNoteShell {
                             {
                                 shell.pdf_cache.doc_errors.insert(
                                     att.file_id.as_str().to_owned(),
-                                    crate::pdf_render::PdfRenderError::RenderFailed(err_msg.clone()),
+                                    crate::pdf_render::PdfRenderError::RenderFailed(
+                                        err_msg.clone(),
+                                    ),
                                 );
                             }
                         }
@@ -1680,11 +1686,17 @@ pub(crate) fn apply_restored_server_note(
             server_note.attachments.values().map(att_key).collect();
         let local_ids: std::collections::BTreeSet<String> =
             local.attachments.values().map(att_key).collect();
-        let atts_differ = local.attachments.values().any(|a| a.remote_file_id.is_none())
+        let atts_differ = local
+            .attachments
+            .values()
+            .any(|a| a.remote_file_id.is_none())
             || local_ids != srv_ids;
         for (_, mut srv_att) in std::mem::take(&mut server_note.attachments) {
             let srv_remote = att_key(&srv_att);
-            if let Some(la) = local.attachments.values().find(|la| att_key(la) == srv_remote)
+            if let Some(la) = local
+                .attachments
+                .values()
+                .find(|la| att_key(la) == srv_remote)
                 && state.blob_store.get_attachment(&la.file_id).is_ok()
             {
                 srv_att.file_id = la.file_id.clone();
@@ -1727,7 +1739,10 @@ pub(crate) fn apply_restored_local_snapshot(
     note_id: &ObjectId,
     snap: &ds_types::models::LocalNoteVersion,
 ) -> Result<(), String> {
-    let mut note = state.note_store.get_note(note_id).map_err(|e| e.to_string())?;
+    let mut note = state
+        .note_store
+        .get_note(note_id)
+        .map_err(|e| e.to_string())?;
     note.title = snap.title.clone();
     note.content = snap.content.clone();
     note.brief = snap.brief.clone();
@@ -1773,9 +1788,8 @@ pub(crate) fn create_copied_version_note(
     source_note: Option<ds_types::models::Note>,
     ver_id: &str,
 ) -> Result<ObjectId, String> {
-    let src = source_note.ok_or_else(|| {
-        "Historical version content unavailable offline".to_owned()
-    })?;
+    let src =
+        source_note.ok_or_else(|| "Historical version content unavailable offline".to_owned())?;
     let unlocked_pass = if src.encrypt {
         Some(
             state
@@ -1790,9 +1804,9 @@ pub(crate) fn create_copied_version_note(
         None
     };
     let html = if src.encrypt && ds_core::crypto::is_salted_ciphertext(&src.content) {
-        let pass = unlocked_pass
-            .as_ref()
-            .ok_or_else(|| "Unlock the encrypted note before copying a historical version".to_owned())?;
+        let pass = unlocked_pass.as_ref().ok_or_else(|| {
+            "Unlock the encrypted note before copying a historical version".to_owned()
+        })?;
         ds_core::crypto::decrypt_note_html(&src.content, pass).map_err(|e| e.to_string())?
     } else {
         src.content.clone()
@@ -2053,7 +2067,9 @@ mod tests {
         remote.content = "<div>Updated remotely</div>".to_owned();
         remote.ver = "2".to_owned();
         s.note_store.save_note(&remote, false).unwrap();
-        let _ = s.blob_store.put_note_content(&id, remote.content.as_bytes());
+        let _ = s
+            .blob_store
+            .put_note_content(&id, remote.content.as_bytes());
 
         assert_eq!(
             decide_post_pull_active_action(&s, true),
@@ -2089,7 +2105,8 @@ mod tests {
         let mut s = AppState::open_local(tmp.path()).unwrap();
         let id = s.create_new_note(false);
         if let Some(n) = s.active_note.as_mut() {
-            n.commit_msg = Some(r#"{"device":"PC Client","first_version":true,"listable":false}"#.to_owned());
+            n.commit_msg =
+                Some(r#"{"device":"PC Client","first_version":true,"listable":false}"#.to_owned());
         }
         s.editor_title = "First Rev".to_owned();
         s.editor_doc = crate::rich_model::RichDocument::from_html("<div>Body V1</div>");
@@ -2108,7 +2125,11 @@ mod tests {
         let sqlite = s.sqlite_store.as_ref().unwrap();
         let snaps = sqlite.list_local_note_versions(&id, 30).unwrap();
         assert_eq!(snaps.len(), 2);
-        let first_rev = snaps.iter().find(|v| v.title == "First Rev").unwrap().clone();
+        let first_rev = snaps
+            .iter()
+            .find(|v| v.title == "First Rev")
+            .unwrap()
+            .clone();
 
         apply_restored_local_snapshot(&mut s, &id, &first_rev).unwrap();
         let restored = s.note_store.get_note(&id).unwrap();

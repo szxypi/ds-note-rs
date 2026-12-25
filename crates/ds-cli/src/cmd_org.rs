@@ -183,6 +183,12 @@ pub(crate) fn handle_notebook(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput
             let id_or_title = args.req_pos(2, "id-or-title")?.to_owned();
             args.finish(3)?;
             let nb = ctx.resolve_notebook(&id_or_title)?;
+            if nb.preset {
+                return Err(CliError::read_only(format!(
+                    "default notebook '{}' ({}) cannot be deleted",
+                    nb.title, nb.object_id
+                )));
+            }
             if nb.perm == PermissionLevel::Ro {
                 return Err(CliError::read_only(format!(
                     "notebook '{}' ({}) is read-only",
@@ -255,23 +261,12 @@ pub(crate) fn handle_stack(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, C
                     blocked_nb.title, blocked_nb.object_id, old_name
                 )));
             }
-            let uid = ctx.owner_info().uid;
             let now = chrono::Utc::now().timestamp();
             let updated = matching.len();
-            let mut has_synced = false;
             for mut nb in matching {
                 nb.stack = Some(new_name.clone());
                 nb.mtime = now;
-                let is_synced = nb.remote_object_id.is_some() || !nb.object_id.is_local();
-                has_synced |= is_synced;
-                ctx.store.save_notebook(&nb, !is_synced && ctx.enqueue_sync)?;
-            }
-            if has_synced {
-                ctx.enqueue_action(
-                    SyncActionKind::SetStack,
-                    ObjectId::from(format!("{old_name}#{uid}")),
-                    json!({ "name": new_name }),
-                )?;
+                ctx.store.save_notebook(&nb, ctx.enqueue_sync)?;
             }
             Ok(CliOutput::Json(json!({ "old": old_name, "new": new_name, "updated_notebooks": updated })))
         }
@@ -296,23 +291,12 @@ pub(crate) fn handle_stack(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, C
                     blocked_nb.title, blocked_nb.object_id, name
                 )));
             }
-            let uid = ctx.owner_info().uid;
             let now = chrono::Utc::now().timestamp();
             let updated = matching.len();
-            let mut has_synced = false;
             for mut nb in matching {
                 nb.stack = None;
                 nb.mtime = now;
-                let is_synced = nb.remote_object_id.is_some() || !nb.object_id.is_local();
-                has_synced |= is_synced;
-                ctx.store.save_notebook(&nb, !is_synced && ctx.enqueue_sync)?;
-            }
-            if has_synced {
-                ctx.enqueue_action(
-                    SyncActionKind::DeleteStack,
-                    ObjectId::from(format!("{name}#{uid}")),
-                    json!({}),
-                )?;
+                ctx.store.save_notebook(&nb, ctx.enqueue_sync)?;
             }
             Ok(CliOutput::Json(json!({ "name": name, "dissolved_notebooks": updated })))
         }

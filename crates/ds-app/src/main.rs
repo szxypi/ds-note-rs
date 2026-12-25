@@ -86,10 +86,14 @@ fn install_panic_hook() {
         } else {
             "<non-string panic payload>".to_owned()
         };
-        let location = info
-            .location()
-            .map_or_else(|| "<unknown>".to_owned(), |l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
-        let thread = std::thread::current().name().unwrap_or("<unnamed>").to_owned();
+        let location = info.location().map_or_else(
+            || "<unknown>".to_owned(),
+            |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
+        );
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("<unnamed>")
+            .to_owned();
         let ts = chrono::Utc::now().to_rfc3339();
         let bt = std::backtrace::Backtrace::force_capture();
         let report = format!(
@@ -128,9 +132,7 @@ fn flush_and_cleanup(cx: &mut App, cleanup_previews: bool) {
                 s.state.cleanup_temp_previews();
             }
         });
-    } else if cleanup_previews
-        && let Some(cfg) = cx.try_global::<LaunchConfig>()
-    {
+    } else if cleanup_previews && let Some(cfg) = cx.try_global::<LaunchConfig>() {
         let _ = cleanup_temp_previews_in_dir(&cfg.data_dir);
     }
 }
@@ -149,7 +151,8 @@ fn open_main_window(cx: &mut App, preloaded: Option<AppState>) {
         .try_global::<WindowRegistry>()
         .is_some_and(|r| r.opening_main_window)
     {
-        cx.global_mut::<WindowRegistry>().pending_activate_after_open = true;
+        cx.global_mut::<WindowRegistry>()
+            .pending_activate_after_open = true;
         return;
     }
     let activate_on_ready = preloaded.is_none();
@@ -206,37 +209,35 @@ fn open_main_window(cx: &mut App, preloaded: Option<AppState>) {
         },
     );
 
-    cx.spawn(async move |cx| {
-        match opening.await {
-            Ok(handle) => {
-                cx.update(|cx| {
-                    let should_activate = if cx.try_global::<WindowRegistry>().is_some() {
-                        let reg = cx.global_mut::<WindowRegistry>();
-                        reg.opening_main_window = false;
-                        std::mem::take(&mut reg.pending_activate_after_open)
-                    } else {
-                        false
-                    };
-                    if should_activate {
-                        cx.activate(true);
-                        let _ = handle.update(cx, |_, window, _| {
-                            window.activate_window();
-                        });
-                    }
-                });
-            }
-            Err(err) => {
-                tracing::error!("Failed to open ds-note-rs window: {err:#}");
-                cx.update(|cx| {
-                    if cx.try_global::<WindowRegistry>().is_some() {
-                        let reg = cx.global_mut::<WindowRegistry>();
-                        reg.opening_main_window = false;
-                        reg.pending_activate_after_open = false;
-                    }
-                    teardown_tray(cx);
-                    cx.quit();
-                });
-            }
+    cx.spawn(async move |cx| match opening.await {
+        Ok(handle) => {
+            cx.update(|cx| {
+                let should_activate = if cx.try_global::<WindowRegistry>().is_some() {
+                    let reg = cx.global_mut::<WindowRegistry>();
+                    reg.opening_main_window = false;
+                    std::mem::take(&mut reg.pending_activate_after_open)
+                } else {
+                    false
+                };
+                if should_activate {
+                    cx.activate(true);
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.activate_window();
+                    });
+                }
+            });
+        }
+        Err(err) => {
+            tracing::error!("Failed to open ds-note-rs window: {err:#}");
+            cx.update(|cx| {
+                if cx.try_global::<WindowRegistry>().is_some() {
+                    let reg = cx.global_mut::<WindowRegistry>();
+                    reg.opening_main_window = false;
+                    reg.pending_activate_after_open = false;
+                }
+                teardown_tray(cx);
+                cx.quit();
+            });
         }
     })
     .detach();
@@ -333,7 +334,7 @@ fn run_tray_background_sync(data_dir: &Path) -> Result<bool, String> {
                 &info,
                 SyncRunOptions {
                     now_epoch: now,
-                    max_push_steps: 32,
+                    max_push_steps: 1_000,
                     force_retry: true,
                 },
             )
@@ -342,8 +343,8 @@ fn run_tray_background_sync(data_dir: &Path) -> Result<bool, String> {
             if let Some(updated) = res.updated_server_info {
                 info = updated;
             }
-            had_conflict |= !res.conflicts.is_empty()
-                || matches!(res.outcome, SyncRunOutcome::Conflict(_));
+            had_conflict |=
+                !res.conflicts.is_empty() || matches!(res.outcome, SyncRunOutcome::Conflict(_));
             let mut saw_repeated_conflict = false;
             for c in &res.conflicts {
                 if !seen_conflict_keys.insert((c.note_id.clone(), c.server_ver.clone())) {
@@ -352,10 +353,8 @@ fn run_tray_background_sync(data_dir: &Path) -> Result<bool, String> {
             }
             match res.outcome {
                 SyncRunOutcome::Completed | SyncRunOutcome::Conflict(_) => {
-                    let has_more = !matches!(
-                        res.pull,
-                        ds_sync::engine::PullOutcome::Completed(_)
-                    ) && !saw_repeated_conflict
+                    let has_more = !matches!(res.pull, ds_sync::engine::PullOutcome::Completed(_))
+                        && !saw_repeated_conflict
                         && res.remaining_pending > 0
                         && (res.pushed_count > 0 || !res.conflicts.is_empty());
                     if !has_more || batch + 1 == 16 {
@@ -379,7 +378,9 @@ fn show_main_window(cx: &mut App) {
     cx.activate(true);
     let (main_win, opening_in_flight) = cx
         .try_global::<WindowRegistry>()
-        .map_or((None, false), |reg| (reg.main_window, reg.opening_main_window));
+        .map_or((None, false), |reg| {
+            (reg.main_window, reg.opening_main_window)
+        });
     let alive = main_win.is_some_and(|handle| {
         handle
             .update(cx, |_, window, _| {
@@ -391,7 +392,8 @@ fn show_main_window(cx: &mut App) {
         ShowMainAction::ActivateExisting => {}
         ShowMainAction::WaitOpening => {
             if cx.try_global::<WindowRegistry>().is_some() {
-                cx.global_mut::<WindowRegistry>().pending_activate_after_open = true;
+                cx.global_mut::<WindowRegistry>()
+                    .pending_activate_after_open = true;
             }
         }
         ShowMainAction::OpenNew => {
@@ -416,9 +418,7 @@ fn handle_window_close_request(window: &mut Window, cx: &mut App) -> bool {
             s.state.settings.window_height = f32::from(win_bounds.size.height).clamp(480.0, 2160.0);
         });
     }
-    let close_to_tray = cx
-        .try_global::<CloseToTraySetting>()
-        .is_some_and(|s| s.0);
+    let close_to_tray = cx.try_global::<CloseToTraySetting>().is_some_and(|s| s.0);
     if close_to_tray {
         flush_and_cleanup(cx, false);
         if cx.try_global::<WindowRegistry>().is_some() {
@@ -605,8 +605,12 @@ mod tests {
         drop(reopened);
 
         let blobs = FsBlobStore::new(tmp.path()).unwrap();
-        blobs.put_attachment(&ds_types::id::ObjectId::from("att_prev"), b"DATA").unwrap();
-        let staged = blobs.extract_temp_preview(&ds_types::id::ObjectId::from("att_prev"), "doc.txt").unwrap();
+        blobs
+            .put_attachment(&ds_types::id::ObjectId::from("att_prev"), b"DATA")
+            .unwrap();
+        let staged = blobs
+            .extract_temp_preview(&ds_types::id::ObjectId::from("att_prev"), "doc.txt")
+            .unwrap();
         assert!(staged.exists());
         assert!(cleanup_temp_previews_in_dir(tmp.path()).unwrap() >= 1);
         assert!(!staged.exists());
@@ -694,7 +698,10 @@ mod tests {
                 latitude: None,
                 longitude: None,
                 location: None,
-                owner: OwnerInfo { uid: 1024, display_name: "scott".into() },
+                owner: OwnerInfo {
+                    uid: 1024,
+                    display_name: "scott".into(),
+                },
                 commit_msg: None,
                 acl: None,
                 perm: PermissionLevel::Rw,

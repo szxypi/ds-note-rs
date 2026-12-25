@@ -183,10 +183,23 @@ impl FsBlobStore {
         <Self as BlobStore>::delete_attachment(self, file_id)
     }
 
-    /// Deletes only the cached note HTML blob (`notes/<note_id>.html`), preserving thumbnails.
+    /// Writes a note HTML blob to `notes/<note_id>.html` without per-file `fsync`.
     ///
     /// # Errors
-    /// Returns [`StorageError::Io`] if path validation or file removal fails.
+    /// Returns [`StorageError::Io`] if path validation or file writing fails.
+    pub(crate) fn put_note_content_cached(
+        &self,
+        note_id: &ObjectId,
+        html: &[u8],
+    ) -> Result<String, StorageError> {
+        let id = validate_id(note_id)?;
+        let filename = format!("{id}.html");
+        let target = self.notes_dir.join(&filename);
+        write_atomic_inner(&target, &self.tmp_dir, html, false)?;
+        Ok(format!("blobs/notes/{filename}"))
+    }
+
+    /// Deletes the cached HTML blob for `note_id` if present.
     pub fn delete_note_content(&self, note_id: &ObjectId) -> Result<(), StorageError> {
         let id = validate_id(note_id)?;
         remove_if_exists(&self.notes_dir.join(format!("{id}.html")))
@@ -270,16 +283,16 @@ impl FsBlobStore {
 
 impl BlobStore for FsBlobStore {
     fn put_note_content(&self, note_id: &ObjectId, html: &[u8]) -> Result<String, StorageError> {
-        let id = validate_id(note_id)?;
-        let filename = format!("{id}.html");
-        let target = self.notes_dir.join(&filename);
-        write_atomic(&target, &self.tmp_dir, html)?;
-        Ok(format!("blobs/notes/{filename}"))
+        self.put_note_content_cached(note_id, html)
     }
 
     fn get_note_content(&self, note_id: &ObjectId) -> Result<Vec<u8>, StorageError> {
         let id = validate_id(note_id)?;
-        read_blob_or_not_found(&self.notes_dir.join(format!("{id}.html")), "note content", id)
+        read_blob_or_not_found(
+            &self.notes_dir.join(format!("{id}.html")),
+            "note content",
+            id,
+        )
     }
 
     fn delete_note_blobs(&self, note_id: &ObjectId) -> Result<(), StorageError> {
@@ -411,10 +424,7 @@ fn is_windows_reserved_name(name: &str) -> bool {
 
 fn validate_id(id: &ObjectId) -> Result<&str, StorageError> {
     let raw = id.as_str().trim();
-    if !is_valid_object_id(raw)
-        || raw == "."
-        || raw.ends_with('.')
-        || is_windows_reserved_name(raw)
+    if !is_valid_object_id(raw) || raw == "." || raw.ends_with('.') || is_windows_reserved_name(raw)
     {
         return Err(StorageError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -485,6 +495,17 @@ pub fn sanitize_filename(name: &str) -> String {
 }
 
 fn write_atomic(target: &Path, tmp_dir: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    write_atomic_inner(target, tmp_dir, bytes, true)
+}
+
+/// Writes a blob atomically via rename, optionally calling `fsync` on the temp file before rename.
+/// Callers skipping `sync` treat the on-disk blob as a derived cache of SQLite WAL state.
+fn write_atomic_inner(
+    target: &Path,
+    tmp_dir: &Path,
+    bytes: &[u8],
+    sync: bool,
+) -> Result<(), StorageError> {
     ensure_private_dir(tmp_dir)?;
     reject_if_symlink(target)?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -506,7 +527,9 @@ fn write_atomic(target: &Path, tmp_dir: &Path, bytes: &[u8]) -> Result<(), Stora
         }
         let mut file = opts.open(&tmp_path)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
+        if sync {
+            file.sync_all()?;
+        }
         Ok(())
     })();
 
@@ -580,7 +603,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = FsBlobStore::new(tmp.path()).unwrap();
         assert_eq!(store.preview_temp_root(), tmp.path().join(".preview_tmp"));
-        assert!(!store.preview_temp_root().starts_with(std::env::temp_dir().join("ds-note-rs")));
+        assert!(
+            !store
+                .preview_temp_root()
+                .starts_with(std::env::temp_dir().join("ds-note-rs"))
+        );
     }
 
     #[test]
@@ -620,10 +647,17 @@ mod tests {
         let data_dir = tmp.path().join("profile");
         let store = FsBlobStore::new(&data_dir).unwrap();
         let id = ObjectId::from("att_sym");
-        let sym_blob = data_dir.join("blobs").join("attachments").join("att_sym.bin");
+        let sym_blob = data_dir
+            .join("blobs")
+            .join("attachments")
+            .join("att_sym.bin");
         symlink(&outside, &sym_blob).unwrap();
 
-        assert!(store.resolve_rel_path("blobs/attachments/att_sym.bin").is_err());
+        assert!(
+            store
+                .resolve_rel_path("blobs/attachments/att_sym.bin")
+                .is_err()
+        );
         assert!(store.get_attachment(&id).is_err());
         assert!(store.read_attachment_prefix(&id, 8).is_err());
         assert!(store.put_attachment(&id, b"overwrite").is_err());
@@ -634,6 +668,9 @@ mod tests {
         symlink(&outside, &link_in_preview).unwrap();
         let removed = store.cleanup_temp_previews().unwrap();
         assert_eq!(removed, 1);
-        assert!(outside.exists(), "cleanup must unlink symlink without deleting target");
+        assert!(
+            outside.exists(),
+            "cleanup must unlink symlink without deleting target"
+        );
     }
 }

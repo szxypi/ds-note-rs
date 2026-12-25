@@ -15,11 +15,12 @@ use crate::engine_push::{
     persist_updated_attachment_meta, resolve_ver_with_get_fallback,
 };
 use ds_types::{
-    BlobStore, ConflictInfo, ConflictMarkResult, NoteStore, NoteSyncBase, ObjectId,
-    ProtocolError, StorageError, SyncActionKind, SyncConflictRecord, SynoErrorCode,
+    BlobStore, ConflictInfo, ConflictMarkResult, NoteStore, NoteSyncBase, ObjectId, ProtocolError,
+    StorageError, SyncActionKind, SyncConflictRecord, SynoErrorCode,
 };
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_AUTO_MERGE_RETRIES: usize = 2;
@@ -70,9 +71,7 @@ pub enum PushStepOutcome {
     Conflict(ConflictInfo),
     /// An auto-merged push reached the server, but a newer local edit coalesced into the queue
     /// row while the request was in flight. The row stays pending for the next push step.
-    Superseded {
-        queue_id: i64,
-    },
+    Superseded { queue_id: i64 },
     /// Transient error encountered; item rescheduled with exponential backoff.
     RetryScheduled {
         queue_id: i64,
@@ -80,10 +79,7 @@ pub enum PushStepOutcome {
         error: String,
     },
     /// NAS unreachable / network transport error; item stays eligible without backoff penalty.
-    NetworkError {
-        queue_id: i64,
-        error: String,
-    },
+    NetworkError { queue_id: i64, error: String },
     /// Untrusted TLS certificate awaiting user TOFU confirmation.
     UntrustedCertificate {
         host_port: String,
@@ -142,29 +138,50 @@ pub struct SyncCycleReport {
     pub pull: PullOutcome,
 }
 
-struct PushStepInternal {
-    outcome: PushStepOutcome,
-    updated_ver: Option<(ObjectId, String)>,
-    auto_merged: Option<ObjectId>,
-    quarantined: bool,
+pub(crate) struct PushStepInternal {
+    pub(crate) outcome: PushStepOutcome,
+    pub(crate) updated_ver: Option<(ObjectId, String)>,
+    pub(crate) auto_merged: Option<ObjectId>,
+    pub(crate) quarantined: bool,
 }
 
 pub(crate) struct NullBlobStore;
 impl BlobStore for NullBlobStore {
-    fn put_note_content(&self, _: &ObjectId, _: &[u8]) -> Result<String, StorageError> { Ok(String::new()) }
-    fn get_note_content(&self, _: &ObjectId) -> Result<Vec<u8>, StorageError> { Err(StorageError::NotFound("no blobs".into())) }
-    fn delete_note_blobs(&self, _: &ObjectId) -> Result<(), StorageError> { Ok(()) }
-    fn put_attachment(&self, _: &ObjectId, _: &[u8]) -> Result<String, StorageError> { Ok(String::new()) }
-    fn get_attachment(&self, _: &ObjectId) -> Result<Vec<u8>, StorageError> { Err(StorageError::NotFound("no blobs".into())) }
-    fn put_thumb(&self, _: &ObjectId, _: &[u8]) -> Result<String, StorageError> { Ok(String::new()) }
-    fn get_thumb(&self, _: &ObjectId) -> Result<Vec<u8>, StorageError> { Err(StorageError::NotFound("no blobs".into())) }
+    fn put_note_content(&self, _: &ObjectId, _: &[u8]) -> Result<String, StorageError> {
+        Ok(String::new())
+    }
+    fn get_note_content(&self, _: &ObjectId) -> Result<Vec<u8>, StorageError> {
+        Err(StorageError::NotFound("no blobs".into()))
+    }
+    fn delete_note_blobs(&self, _: &ObjectId) -> Result<(), StorageError> {
+        Ok(())
+    }
+    fn put_attachment(&self, _: &ObjectId, _: &[u8]) -> Result<String, StorageError> {
+        Ok(String::new())
+    }
+    fn get_attachment(&self, _: &ObjectId) -> Result<Vec<u8>, StorageError> {
+        Err(StorageError::NotFound("no blobs".into()))
+    }
+    fn put_thumb(&self, _: &ObjectId, _: &[u8]) -> Result<String, StorageError> {
+        Ok(String::new())
+    }
+    fn get_thumb(&self, _: &ObjectId) -> Result<Vec<u8>, StorageError> {
+        Err(StorageError::NotFound("no blobs".into()))
+    }
 }
 
 /// Pull-after-push synchronization coordinator over [`SynoClient`].
 #[derive(Debug, Clone)]
 pub struct SyncEngine {
     client: SynoClient,
-    lease: Option<(String, i64)>,
+    lease: Option<Arc<Mutex<LeaseRenewalState>>>,
+}
+
+#[derive(Debug)]
+struct LeaseRenewalState {
+    owner: String,
+    ttl_secs: i64,
+    last_renew_epoch: i64,
 }
 
 impl SyncEngine {
@@ -179,24 +196,58 @@ impl SyncEngine {
 
     /// Binds this engine to an advisory cross-process sync lease so every network step renews it.
     #[must_use]
-    pub fn with_sync_lease(mut self, owner: impl Into<String>, ttl_secs: i64) -> Self {
-        self.lease = Some((owner.into(), ttl_secs));
-        self
+    pub fn with_sync_lease(self, owner: impl Into<String>, ttl_secs: i64) -> Self {
+        let now = wall_clock_epoch();
+        // Backdate `last_renew_epoch` so the first renew on entry executes immediately.
+        let initial_renew_epoch = now.saturating_sub(ttl_secs.max(1));
+        Self {
+            client: self.client,
+            lease: Some(Arc::new(Mutex::new(LeaseRenewalState {
+                owner: owner.into(),
+                ttl_secs,
+                last_renew_epoch: initial_renew_epoch,
+            }))),
+        }
     }
 
-    /// Renews the advisory sync lease (no-op when no lease is bound).
+    /// Renews the advisory sync lease immediately (no-op when no lease is bound).
     fn renew_lease<S: NoteStore>(&self, store: &S) -> Result<(), ProtocolError> {
-        let Some((owner, ttl_secs)) = &self.lease else {
+        self.renew_lease_inner(store, true)
+    }
+
+    /// Renews the advisory sync lease, skipping redundant writes when the previous renewal is
+    /// still fresh relative to `ttl_secs` (called on hot per-item paths).
+    pub(crate) fn renew_lease_throttled<S: NoteStore>(
+        &self,
+        store: &S,
+        force: bool,
+    ) -> Result<(), ProtocolError> {
+        self.renew_lease_inner(store, force)
+    }
+
+    fn renew_lease_inner<S: NoteStore>(&self, store: &S, force: bool) -> Result<(), ProtocolError> {
+        let Some(lease_mutex) = &self.lease else {
             return Ok(());
         };
-        let renewed = store
-            .renew_sync_lease(owner, wall_clock_epoch(), *ttl_secs)
-            .map_err(|e| ProtocolError::Storage(e.to_string()))?;
-        if renewed {
-            Ok(())
-        } else {
-            Err(ProtocolError::Storage(SYNC_LEASE_LOST_ERR.to_owned()))
+        let now = wall_clock_epoch();
+        let (owner, ttl_secs, needs_renew) = {
+            let state = lease_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let min_interval = (state.ttl_secs.max(1) / 3).clamp(1, 10);
+            let needed = force || now.saturating_sub(state.last_renew_epoch) >= min_interval;
+            (state.owner.clone(), state.ttl_secs, needed)
+        };
+        if !needs_renew {
+            return Ok(());
         }
+        let renewed = store
+            .renew_sync_lease(&owner, now, ttl_secs)
+            .map_err(|e| ProtocolError::Storage(e.to_string()))?;
+        if !renewed {
+            return Err(ProtocolError::Storage(SYNC_LEASE_LOST_ERR.to_owned()));
+        }
+        let mut state = lease_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        state.last_renew_epoch = now;
+        Ok(())
     }
 
     /// Sets the authenticated DSM username on the underlying client for ACL parsing.
@@ -243,26 +294,78 @@ impl SyncEngine {
             .outcome)
     }
 
-    async fn push_once_inner<S: NoteStore, B: BlobStore>(
+    pub(crate) async fn push_once_inner<S: NoteStore, B: BlobStore>(
         &self,
         store: &S,
         blobs: Option<&B>,
         peek_epoch: i64,
         now_epoch: i64,
     ) -> Result<PushStepInternal, ProtocolError> {
+        self.renew_lease_throttled(store, true)?;
+        let Some((item, expected_revision)) = store
+            .peek_sync_head_with_revision(peek_epoch)
+            .map_err(|e| ProtocolError::Storage(e.to_string()))?
+        else {
+            return Ok(PushStepInternal {
+                outcome: PushStepOutcome::Idle,
+                updated_ver: None,
+                auto_merged: None,
+                quarantined: false,
+            });
+        };
+        self.push_item_on_store(
+            store,
+            blobs,
+            &item,
+            expected_revision,
+            peek_epoch,
+            now_epoch,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn push_item_on_store<S: NoteStore, B: BlobStore>(
+        &self,
+        store: &S,
+        blobs: Option<&B>,
+        initial_item: &ds_types::SyncQueueItem,
+        initial_revision: i64,
+        peek_epoch: i64,
+        now_epoch: i64,
+        allow_retries: bool,
+    ) -> Result<PushStepInternal, ProtocolError> {
         let mut last_queue_id: Option<i64> = None;
-        for _ in 0..MAX_STALE_CONFLICT_RETRIES {
-            self.renew_lease(store)?;
-            let Some((item, expected_revision)) = store
-                .peek_sync_head_with_revision(peek_epoch)
-                .map_err(|e| ProtocolError::Storage(e.to_string()))?
-            else {
-                return Ok(PushStepInternal {
-                    outcome: PushStepOutcome::Idle,
-                    updated_ver: None,
-                    auto_merged: None,
-                    quarantined: false,
-                });
+        let mut next_item = Some((initial_item.clone(), initial_revision));
+        for attempt in 0..MAX_STALE_CONFLICT_RETRIES {
+            self.renew_lease_throttled(store, attempt == 0)?;
+            let (item, expected_revision) = match next_item.take() {
+                Some(v) => v,
+                None => {
+                    if !allow_retries {
+                        return Ok(PushStepInternal {
+                            outcome: PushStepOutcome::Superseded {
+                                queue_id: initial_item.id,
+                            },
+                            updated_ver: None,
+                            auto_merged: None,
+                            quarantined: false,
+                        });
+                    }
+                    let Some(pair) = store
+                        .peek_sync_head_with_revision(peek_epoch)
+                        .map_err(|e| ProtocolError::Storage(e.to_string()))?
+                    else {
+                        return Ok(PushStepInternal {
+                            outcome: PushStepOutcome::Idle,
+                            updated_ver: None,
+                            auto_merged: None,
+                            quarantined: false,
+                        });
+                    };
+                    pair
+                }
             };
             last_queue_id = Some(item.id);
 
@@ -512,8 +615,7 @@ impl SyncEngine {
                             let mut base_note = server_note.clone();
                             base_note.object_id = local_note.object_id.clone();
                             let _ = store.save_note_sync_base(&NoteSyncBase::from_note(
-                                &base_note,
-                                now_epoch,
+                                &base_note, now_epoch,
                             ));
                         }
                         Err(err) => {
@@ -538,7 +640,10 @@ impl SyncEngine {
             }
 
             if attempt < MAX_AUTO_MERGE_RETRIES
-                && let Some(base) = store.get_note_sync_base(&local_note.object_id).ok().flatten()
+                && let Some(base) = store
+                    .get_note_sync_base(&local_note.object_id)
+                    .ok()
+                    .flatten()
                 && let Some(mut merged) =
                     try_three_way_auto_merge(&base, &local_note, &server_note, &deleted_remote_ids)
             {
@@ -577,7 +682,9 @@ impl SyncEngine {
                         let (raw_ver, att_resp) = extract_ver_and_attachments(&resp);
                         let note_id = merged.object_id.clone();
                         let matched_keys = att_resp
-                            .map(|att_map| apply_returned_attachments(&mut merged, &note_id, att_map))
+                            .map(|att_map| {
+                                apply_returned_attachments(&mut merged, &note_id, att_map)
+                            })
                             .unwrap_or_default();
                         let final_ver = resolve_ver_with_get_fallback(
                             &self.client,
@@ -627,10 +734,8 @@ impl SyncEngine {
                                 .ok()
                                 .is_some_and(|n| n.content == merged.content && n.ver == merged.ver)
                         {
-                            let _ = b.put_note_content(
-                                &merged.object_id,
-                                merged.content.as_bytes(),
-                            );
+                            let _ =
+                                b.put_note_content(&merged.object_id, merged.content.as_bytes());
                         }
                         let updated_ver = (!merged.ver.is_empty())
                             .then(|| (merged.object_id.clone(), merged.ver.clone()));
@@ -912,176 +1017,143 @@ impl SyncEngine {
         force_retry: bool,
     ) -> Result<(SyncCycleReport, bool), ProtocolError> {
         let peek_epoch = if force_retry { i64::MAX } else { now_epoch };
-        let mut pushed_count = 0usize;
-        let mut remapped_ids = Vec::new();
-        let mut updated_note_vers = Vec::new();
-        let mut conflicts = Vec::new();
-        let mut auto_merged_notes = Vec::new();
-        for _ in 0..max_push_steps {
-            let res = match self
-                .push_once_inner(store, Some(blobs), peek_epoch, now_epoch)
-                .await
-            {
-                Ok(r) => r,
-                Err(ProtocolError::Storage(ref msg)) if msg == SYNC_LEASE_LOST_ERR => {
-                    return Ok((
-                        SyncCycleReport {
-                            pushed_count,
-                            remapped_ids,
-                            updated_note_vers,
-                            conflict: conflicts.first().cloned(),
-                            conflicts,
-                            auto_merged_notes,
-                            push_error: None,
-                            network_error: None,
-                            remaining_pending: store.pending_non_conflict_sync_len().unwrap_or(1),
-                            pull: PullOutcome::DeferredPendingPush,
-                        },
-                        true,
-                    ));
-                }
-                Err(err) => return Err(err),
-            };
-            match res.outcome {
-                PushStepOutcome::Idle => break,
-                PushStepOutcome::Pushed { remapped_id, .. } => {
-                    pushed_count += 1;
-                    if let Some(pair) = remapped_id {
-                        remapped_ids.push(pair);
+        let mut report = SyncCycleReport {
+            pushed_count: 0,
+            remapped_ids: Vec::new(),
+            updated_note_vers: Vec::new(),
+            conflict: None,
+            conflicts: Vec::new(),
+            auto_merged_notes: Vec::new(),
+            push_error: None,
+            network_error: None,
+            remaining_pending: 0,
+            pull: PullOutcome::DeferredPendingPush,
+        };
+
+        let supports_batch = store.supports_batch_push_commit();
+        let mut budget = max_push_steps;
+        let mut sequential_fallback = false;
+
+        while budget > 0 {
+            let results: Vec<PushStepInternal> =
+                if supports_batch && budget > 1 && !sequential_fallback {
+                    match crate::engine_batch::run_parallel_push_wave(
+                        self, store, blobs, peek_epoch, now_epoch, budget,
+                    )
+                    .await
+                    {
+                        Ok(Some(list)) => {
+                            if list.is_empty() {
+                                break;
+                            }
+                            let n = list.len().max(1);
+                            budget = budget.saturating_sub(n);
+                            list
+                        }
+                        Ok(None) => break,
+                        Err(ProtocolError::Storage(ref msg)) if msg == SYNC_LEASE_LOST_ERR => {
+                            report.remaining_pending =
+                                store.pending_non_conflict_sync_len().unwrap_or(1);
+                            return Ok((report, true));
+                        }
+                        Err(err) => return Err(err),
                     }
-                    if let Some(ver_entry) = res.updated_ver {
-                        updated_note_vers.push(ver_entry);
+                } else {
+                    let res = match self
+                        .push_once_inner(store, Some(blobs), peek_epoch, now_epoch)
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(ProtocolError::Storage(ref msg)) if msg == SYNC_LEASE_LOST_ERR => {
+                            report.remaining_pending =
+                                store.pending_non_conflict_sync_len().unwrap_or(1);
+                            return Ok((report, true));
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    budget = budget.saturating_sub(1);
+                    vec![res]
+                };
+
+            for internal in results {
+                match internal.outcome {
+                    PushStepOutcome::Idle => {
+                        budget = 0;
+                        break;
                     }
-                    if let Some(merged_id) = res.auto_merged {
-                        auto_merged_notes.push(merged_id);
+                    PushStepOutcome::Pushed { remapped_id, .. } => {
+                        report.pushed_count += 1;
+                        if let Some(pair) = remapped_id {
+                            report.remapped_ids.push(pair);
+                        }
+                        if let Some(ver_entry) = internal.updated_ver {
+                            report.updated_note_vers.push(ver_entry);
+                        }
+                        if let Some(merged_id) = internal.auto_merged {
+                            report.auto_merged_notes.push(merged_id);
+                        }
                     }
-                }
-                PushStepOutcome::Superseded { .. } => {
-                    if let Some(ver_entry) = res.updated_ver {
-                        updated_note_vers.push(ver_entry);
+                    PushStepOutcome::Superseded { .. } => {
+                        if let Some(ver_entry) = internal.updated_ver {
+                            report.updated_note_vers.push(ver_entry);
+                        }
+                        sequential_fallback = true;
                     }
-                    continue;
-                }
-                PushStepOutcome::Conflict(info) => {
-                    conflicts.push(info);
-                    if res.quarantined {
-                        continue;
+                    PushStepOutcome::Conflict(info) => {
+                        report.conflicts.push(info);
+                        if internal.quarantined {
+                            continue;
+                        }
+                        report.conflict = report.conflicts.first().cloned();
+                        report.pull = PullOutcome::DeferredPendingPush;
+                        report.remaining_pending =
+                            store.pending_non_conflict_sync_len().unwrap_or(1);
+                        return Ok((report, false));
                     }
-                    return Ok((
-                        SyncCycleReport {
-                            pushed_count,
-                            remapped_ids,
-                            updated_note_vers,
-                            conflict: conflicts.first().cloned(),
-                            conflicts,
-                            auto_merged_notes,
-                            push_error: None,
-                            network_error: None,
-                            remaining_pending: store.pending_non_conflict_sync_len().unwrap_or(1),
-                            pull: PullOutcome::DeferredPendingPush,
-                        },
-                        false,
-                    ));
-                }
-                PushStepOutcome::RetryScheduled { error, .. } => {
-                    return Ok((
-                        SyncCycleReport {
-                            pushed_count,
-                            remapped_ids,
-                            updated_note_vers,
-                            conflict: conflicts.first().cloned(),
-                            conflicts,
-                            auto_merged_notes,
-                            push_error: Some(error),
-                            network_error: None,
-                            remaining_pending: store.pending_non_conflict_sync_len().unwrap_or(1),
-                            pull: PullOutcome::DeferredPendingPush,
-                        },
-                        false,
-                    ));
-                }
-                PushStepOutcome::NetworkError { error, .. } => {
-                    return Ok((
-                        SyncCycleReport {
-                            pushed_count,
-                            remapped_ids,
-                            updated_note_vers,
-                            conflict: conflicts.first().cloned(),
-                            conflicts,
-                            auto_merged_notes,
-                            push_error: None,
-                            network_error: Some(error),
-                            remaining_pending: store.pending_non_conflict_sync_len().unwrap_or(1),
-                            pull: PullOutcome::DeferredPendingPush,
-                        },
-                        false,
-                    ));
-                }
-                PushStepOutcome::UntrustedCertificate {
-                    host_port,
-                    fingerprint,
-                } => {
-                    return Err(ProtocolError::UntrustedCertificate {
+                    PushStepOutcome::RetryScheduled { error, .. } => {
+                        report.push_error = Some(error);
+                        report.remaining_pending =
+                            store.pending_non_conflict_sync_len().unwrap_or(1);
+                        return Ok((report, false));
+                    }
+                    PushStepOutcome::NetworkError { error, .. } => {
+                        report.network_error = Some(error);
+                        report.remaining_pending =
+                            store.pending_non_conflict_sync_len().unwrap_or(1);
+                        return Ok((report, false));
+                    }
+                    PushStepOutcome::UntrustedCertificate {
                         host_port,
                         fingerprint,
-                    });
-                }
-                PushStepOutcome::AuthRequired => {
-                    return Ok((
-                        SyncCycleReport {
-                            pushed_count,
-                            remapped_ids,
-                            updated_note_vers,
-                            conflict: conflicts.first().cloned(),
-                            conflicts,
-                            auto_merged_notes,
-                            push_error: None,
-                            network_error: None,
-                            remaining_pending: store.pending_non_conflict_sync_len().unwrap_or(1),
-                            pull: PullOutcome::AuthRequired,
-                        },
-                        false,
-                    ));
+                    } => {
+                        return Err(ProtocolError::UntrustedCertificate {
+                            host_port,
+                            fingerprint,
+                        });
+                    }
+                    PushStepOutcome::AuthRequired => {
+                        report.pull = PullOutcome::AuthRequired;
+                        report.remaining_pending =
+                            store.pending_non_conflict_sync_len().unwrap_or(1);
+                        return Ok((report, false));
+                    }
                 }
             }
         }
 
+        report.conflict = report.conflicts.first().cloned();
         let pull = match self.pull_snapshot(store, blobs).await {
             Ok(p) => p,
             Err(ProtocolError::Storage(ref msg)) if msg == SYNC_LEASE_LOST_ERR => {
-                return Ok((
-                    SyncCycleReport {
-                        pushed_count,
-                        remapped_ids,
-                        updated_note_vers,
-                        conflict: conflicts.first().cloned(),
-                        conflicts,
-                        auto_merged_notes,
-                        push_error: None,
-                        network_error: None,
-                        remaining_pending: store.pending_non_conflict_sync_len().unwrap_or(0),
-                        pull: PullOutcome::DeferredPendingPush,
-                    },
-                    true,
-                ));
+                report.remaining_pending = store.pending_non_conflict_sync_len().unwrap_or(0);
+                return Ok((report, true));
             }
             Err(err) => return Err(err),
         };
-        let remaining_pending = store.pending_non_conflict_sync_len().unwrap_or(0);
-        Ok((
-            SyncCycleReport {
-                pushed_count,
-                remapped_ids,
-                updated_note_vers,
-                conflict: conflicts.first().cloned(),
-                conflicts,
-                auto_merged_notes,
-                push_error: None,
-                network_error: None,
-                remaining_pending,
-                pull,
-            },
-            false,
-        ))
+        if !matches!(report.pull, PullOutcome::AuthRequired) {
+            report.pull = pull;
+        }
+        report.remaining_pending = store.pending_non_conflict_sync_len().unwrap_or(0);
+        Ok((report, false))
     }
 }

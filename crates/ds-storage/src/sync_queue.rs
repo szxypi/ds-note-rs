@@ -111,8 +111,16 @@ pub fn list_all(conn: &Connection) -> Result<Vec<SyncQueueItem>, StorageError> {
 
     let mut items = Vec::new();
     for row in rows {
-        let (id, action_raw, source_raw, payload_json, ctime, retry_count, next_retry_at, last_error) =
-            row.map_err(db_err)?;
+        let (
+            id,
+            action_raw,
+            source_raw,
+            payload_json,
+            ctime,
+            retry_count,
+            next_retry_at,
+            last_error,
+        ) = row.map_err(db_err)?;
         items.push(SyncQueueItem {
             id,
             action: str_to_action(&action_raw)?,
@@ -150,6 +158,20 @@ pub fn peek_eligible_head_with_revision(
     conn: &Connection,
     now_epoch: i64,
 ) -> Result<Option<(SyncQueueItem, i64)>, StorageError> {
+    Ok(list_eligible_batch(conn, now_epoch, 1)?.into_iter().next())
+}
+
+/// Lists up to `limit` causally independent eligible queue items in FIFO order alongside their
+/// `revision` values, preserving the same backoff/conflict blocking semantics as
+/// [`peek_eligible_head_with_revision`] while skipping items that depend on earlier batch entries.
+pub fn list_eligible_batch(
+    conn: &Connection,
+    now_epoch: i64,
+    limit: usize,
+) -> Result<Vec<(SyncQueueItem, i64)>, StorageError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let mut stmt = conn
         .prepare_cached(
             "SELECT id, action, source, data, ctime, retry_count, next_retry_at,
@@ -161,8 +183,13 @@ pub fn peek_eligible_head_with_revision(
 
     let mut rows = stmt.query([]).map_err(db_err)?;
     let mut blocked_ids: HashSet<String> = HashSet::new();
+    let mut batch_sources: HashSet<String> = HashSet::with_capacity(limit);
+    let mut out: Vec<(SyncQueueItem, i64)> = Vec::with_capacity(limit.min(256));
 
-    while let Some(row) = rows.next().map_err(db_err)? {
+    while out.len() < limit {
+        let Some(row) = rows.next().map_err(db_err)? else {
+            break;
+        };
         let id: i64 = row.get(0).map_err(db_err)?;
         let action_raw: String = row.get(1).map_err(db_err)?;
         let source_raw: String = row.get(2).map_err(db_err)?;
@@ -183,26 +210,40 @@ pub fn peek_eligible_head_with_revision(
 
         let depends_on_blocked =
             blocked_ids.contains(&source_raw) || refs.iter().any(|r| blocked_ids.contains(r));
-
         if depends_on_blocked {
             blocked_ids.insert(source_raw);
             continue;
         }
 
-        let item = SyncQueueItem {
-            id,
-            action: str_to_action(&action_raw)?,
-            source_id: ObjectId::from(source_raw),
-            payload_json,
-            ctime,
-            retry_count: u32::try_from(retry_i64.max(0)).unwrap_or(u32::MAX),
-            next_retry_at,
-            last_error,
-        };
-        return Ok(Some((item, revision)));
+        // Causal dependencies within the batch:
+        // 1. Same entity touched twice (`source` matches an earlier selected `source`).
+        // 2. This item references the ID of an earlier selected entity (`parent_id` pointing at
+        //    a notebook being created/remapped in this batch, etc.). Shared remote parents like
+        //    `nb_1` are NOT in `batch_sources`, so sibling notes under the same notebook remain
+        //    independent and run concurrently.
+        let conflicts_with_batch =
+            batch_sources.contains(&source_raw) || refs.iter().any(|r| batch_sources.contains(r));
+        if conflicts_with_batch {
+            continue;
+        }
+
+        batch_sources.insert(source_raw.clone());
+        out.push((
+            SyncQueueItem {
+                id,
+                action: str_to_action(&action_raw)?,
+                source_id: ObjectId::from(source_raw),
+                payload_json,
+                ctime,
+                retry_count: u32::try_from(retry_i64.max(0)).unwrap_or(u32::MAX),
+                next_retry_at,
+                last_error,
+            },
+            revision,
+        ));
     }
 
-    Ok(None)
+    Ok(out)
 }
 
 /// Increments `retry_count` and sets `next_retry_at` and `last_error` on a failed item.
@@ -268,13 +309,7 @@ pub(crate) fn complete_checked_in_tx(
         .prepare_cached("SELECT action, source, data, revision, status FROM sync WHERE id = ?1")
         .map_err(db_err)?
         .query_row(params![queue_id], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-            ))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .optional()
         .map_err(db_err)?;
@@ -407,7 +442,9 @@ pub(crate) fn list_conflicts(conn: &Connection) -> Result<Vec<SyncConflictRecord
         )
         .map_err(db_err)?;
     let rows = stmt
-        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
         .map_err(db_err)?;
     let mut out = Vec::new();
     for row in rows {
@@ -577,9 +614,7 @@ fn list_for_source_in_tx(
     source_id: &ObjectId,
 ) -> Result<Vec<(i64, SyncActionKind, String)>, StorageError> {
     let mut stmt = tx
-        .prepare_cached(
-            "SELECT id, action, data FROM sync WHERE source = ?1 ORDER BY id ASC",
-        )
+        .prepare_cached("SELECT id, action, data FROM sync WHERE source = ?1 ORDER BY id ASC")
         .map_err(db_err)?;
     let mapped = stmt
         .query_map(params![source_id.as_str()], |row| {
@@ -1123,6 +1158,14 @@ const ID_KEYS: &[&str] = &[
 ];
 
 fn extract_referenced_local_ids(payload_json: &str) -> Vec<String> {
+    // Fast pre-filter: local IDs always carry one of these prefixes. Payloads containing only
+    // remote IDs (the common case) skip JSON parsing entirely.
+    if !["note_", "nb_", "todo_", "smart_", "file_"]
+        .iter()
+        .any(|prefix| payload_json.contains(prefix))
+    {
+        return Vec::new();
+    }
     let Ok(val) = serde_json::from_str::<Value>(payload_json) else {
         return Vec::new();
     };
@@ -1177,12 +1220,7 @@ pub(crate) fn rewrite_payload_json(
     Ok((encoded, true))
 }
 
-fn rewrite_json_value(
-    val: &mut Value,
-    in_id_key: bool,
-    local_id: &str,
-    remote_id: &str,
-) -> bool {
+fn rewrite_json_value(val: &mut Value, in_id_key: bool, local_id: &str, remote_id: &str) -> bool {
     match val {
         Value::String(s) => {
             if in_id_key && s == local_id {
@@ -1194,7 +1232,11 @@ fn rewrite_json_value(
                 if s[..prefix_len].ends_with('/') {
                     let updated = format!(
                         "{}{}",
-                        s[..prefix_len].replacen("notestation://local/", "notestation://remote/", 1),
+                        s[..prefix_len].replacen(
+                            "notestation://local/",
+                            "notestation://remote/",
+                            1
+                        ),
                         remote_id
                     );
                     *s = updated;

@@ -4,6 +4,7 @@ use crate::api::SynoClient;
 use crate::conflict::notes_semantically_equal;
 use crate::endpoints::{
     NoteApi, NotebookApi, SettingApi, ShareApi, ShortcutApi, SmartApi, StackApi, TagApi, TodoApi,
+    ok_ignoring,
 };
 use ds_types::{
     BlobStore, Note, NoteStore, NoteSyncBase, ObjectId, ProtocolError, StorageError,
@@ -102,19 +103,50 @@ pub(crate) async fn resolve_ver_with_get_fallback(
     }
 }
 
+/// Pre-executed network outcome for a JSON push call so parallel waves can submit many calls in
+/// one `SYNO.Entry.Request` batch and still run the exact local post-processing below.
+pub(crate) enum PreExecuted {
+    Ok(Value),
+    ApiError(ProtocolError),
+}
+
+impl PreExecuted {
+    fn into_result(self) -> Result<Value, ProtocolError> {
+        match self {
+            Self::Ok(v) => Ok(v),
+            Self::ApiError(e) => Err(e),
+        }
+    }
+}
+
+fn take_pre(pre: &mut Option<PreExecuted>) -> Option<Result<Value, ProtocolError>> {
+    pre.take().map(PreExecuted::into_result)
+}
+
 pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
     client: &SynoClient,
     store: &S,
     blobs: Option<&B>,
     item: &SyncQueueItem,
 ) -> Result<PushDispatchResult, ProtocolError> {
+    dispatch_push_item_pre(client, store, blobs, item, None).await
+}
+
+pub(crate) async fn dispatch_push_item_pre<S: NoteStore, B: BlobStore>(
+    client: &SynoClient,
+    store: &S,
+    blobs: Option<&B>,
+    item: &SyncQueueItem,
+    pre: Option<PreExecuted>,
+) -> Result<PushDispatchResult, ProtocolError> {
+    let mut pre = pre;
     let payload: Value = serde_json::from_str(&item.payload_json).unwrap_or(Value::Null);
     match item.action {
         SyncActionKind::CreateNote | SyncActionKind::CreateNoteWithFile => {
-            push_create_note(client, store, blobs, item).await
+            push_create_note(client, store, blobs, item, &mut pre).await
         }
         SyncActionKind::SetNote | SyncActionKind::SetNoteWithFile => {
-            push_set_note(client, store, blobs, item, &payload).await
+            push_set_note(client, store, blobs, item, &payload, &mut pre).await
         }
         SyncActionKind::CopyNote => {
             let mut note = match store.get_note(&item.source_id) {
@@ -166,12 +198,26 @@ pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
             })
         }
         SyncActionKind::DeleteNote => {
-            let recycle = payload.get("recycle").and_then(Value::as_bool).unwrap_or(true);
-            NoteApi.delete(client, item.source_id.as_str(), recycle).await?;
+            let recycle = payload
+                .get("recycle")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let res = match take_pre(&mut pre) {
+                Some(r) => r,
+                None => NoteApi
+                    .delete(client, item.source_id.as_str(), recycle)
+                    .await
+                    .map(|_| Value::Null),
+            };
+            ok_ignoring(res, &[SynoErrorCode::ItemMissing])?;
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::RestoreNote => {
-            match NoteApi.restore(client, item.source_id.as_str()).await {
+            let restore_res = match take_pre(&mut pre) {
+                Some(r) => r,
+                None => NoteApi.restore(client, item.source_id.as_str()).await,
+            };
+            match restore_res {
                 Ok(_) => Ok(PushDispatchResult::default()),
                 Err(ProtocolError::Api {
                     code:
@@ -182,8 +228,15 @@ pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
                 }) => match store.get_note(&item.source_id) {
                     Ok(mut note) => {
                         note.recycle = false;
-                        create_note_with_parent_fallback(client, store, blobs, note, &item.source_id, true)
-                            .await
+                        create_note_with_parent_fallback(
+                            client,
+                            store,
+                            blobs,
+                            note,
+                            &item.source_id,
+                            true,
+                        )
+                        .await
                     }
                     Err(StorageError::NotFound(_)) => Ok(PushDispatchResult::default()),
                     Err(e) => Err(ProtocolError::Storage(e.to_string())),
@@ -192,11 +245,18 @@ pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
             }
         }
         SyncActionKind::CreateNotebook => {
-            let title = payload.get("title").and_then(Value::as_str).unwrap_or("Notebook");
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Notebook");
             let stack = payload.get("stack").and_then(Value::as_str);
-            let resp = NotebookApi.create(client, title, stack).await?;
+            let resp = match take_pre(&mut pre) {
+                Some(r) => r?,
+                None => NotebookApi.create(client, title, stack).await?,
+            };
             if let Some(remote_raw) = resp.get("object_id").and_then(Value::as_str) {
                 let remote_id = ObjectId::from(remote_raw);
+                let local_nb = store.get_notebook(&item.source_id).ok().flatten();
                 store
                     .remap_local_id(&item.source_id, &remote_id)
                     .map_err(|e| ProtocolError::Storage(e.to_string()))?;
@@ -206,6 +266,18 @@ pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
                 {
                     nb.ver = ver;
                     let _ = store.save_notebook(&nb, false);
+                }
+                // Synology `Notebook.create` ignores `stack`; attach stack via `Notebook.set` after remap.
+                if let Some(stack_name) = stack.filter(|s| !s.trim().is_empty())
+                    && let Err(err) = NotebookApi.set(client, remote_raw, None, Some(stack_name)).await
+                {
+                    tracing::warn!(error = %err, notebook_id = remote_raw, "post-create Notebook.set stack failed; queuing SetNotebook retry");
+                    if let Some(mut nb) = local_nb {
+                        nb.object_id = remote_id.clone();
+                        nb.remote_object_id = Some(remote_id.clone());
+                        nb.stack = Some(stack_name.to_owned());
+                        let _ = store.save_notebook(&nb, true);
+                    }
                 }
                 return Ok(PushDispatchResult {
                     remapped_id: Some((item.source_id.clone(), remote_id)),
@@ -222,29 +294,70 @@ pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
                 Some(Value::Null) => Some(""),
                 _ => None,
             };
-            NotebookApi.set(client, item.source_id.as_str(), title, stack).await?;
+            if let Some(pre_r) = take_pre(&mut pre) {
+                pre_r?;
+            } else {
+                NotebookApi
+                    .set(client, item.source_id.as_str(), title, stack)
+                    .await?;
+            }
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::DeleteNotebook => {
-            let recursive = payload.get("recursive").and_then(Value::as_bool).unwrap_or(true);
-            NotebookApi.delete(client, item.source_id.as_str(), recursive).await?;
+            let recursive = payload
+                .get("recursive")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if let Some(pre_r) = take_pre(&mut pre) {
+                ok_ignoring(
+                    pre_r,
+                    &[
+                        SynoErrorCode::ItemMissing,
+                        SynoErrorCode::NotFound,
+                        SynoErrorCode::ObjectNotExist,
+                    ],
+                )?;
+            } else {
+                NotebookApi
+                    .delete(client, item.source_id.as_str(), recursive)
+                    .await?;
+            }
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::SetAsPreset => {
-            NotebookApi.set_preset(client, item.source_id.as_str()).await?;
+            if let Some(pre_r) = take_pre(&mut pre) {
+                pre_r?;
+            } else {
+                NotebookApi
+                    .set_preset(client, item.source_id.as_str())
+                    .await?;
+            }
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::ArchiveNotebook => {
-            let enable = payload.get("enable").and_then(Value::as_bool).unwrap_or(true);
+            let enable = payload
+                .get("enable")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             NotebookApi
                 .archive_and_poll(client, item.source_id.as_str(), enable)
                 .await?;
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::CreateSmart => {
-            let title = payload.get("title").and_then(Value::as_str).unwrap_or("Smart");
-            let query = payload.get("query").cloned().unwrap_or(Value::Object(Default::default()));
-            let resp = SmartApi.create(client, title, &query).await?;
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("Smart");
+            let query = payload
+                .get("query")
+                .cloned()
+                .unwrap_or(Value::Object(Default::default()));
+            let resp = if let Some(pre_r) = take_pre(&mut pre) {
+                pre_r?
+            } else {
+                SmartApi.create(client, title, &query).await?
+            };
             if let Some(remote_raw) = resp.get("object_id").and_then(Value::as_str) {
                 let remote_id = ObjectId::from(remote_raw);
                 store
@@ -267,53 +380,100 @@ pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
         SyncActionKind::SetSmart => {
             let title = payload.get("title").and_then(Value::as_str);
             let query = payload.get("query");
-            SmartApi.set(client, item.source_id.as_str(), title, query).await?;
+            if let Some(pre_r) = take_pre(&mut pre) {
+                pre_r?;
+            } else {
+                SmartApi
+                    .set(client, item.source_id.as_str(), title, query)
+                    .await?;
+            }
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::DeleteSmart => {
-            SmartApi.delete(client, item.source_id.as_str()).await?;
+            match take_pre(&mut pre) {
+                Some(r) => ok_ignoring(r, &[SynoErrorCode::ItemMissing, SynoErrorCode::NotFound])?,
+                None => SmartApi.delete(client, item.source_id.as_str()).await?,
+            }
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::SetShortcut => {
             let (id, category) = extract_shortcut_target(&payload, item.source_id.as_str());
             if id.is_empty() {
-                tracing::warn!(queue_id = item.id, "dropping SetShortcut with empty target id");
+                tracing::warn!(
+                    queue_id = item.id,
+                    "dropping SetShortcut with empty target id"
+                );
                 return Ok(PushDispatchResult::default());
             }
             let title = payload.get("title").and_then(Value::as_str);
-            ShortcutApi.set(client, &id, &category, title).await?;
+            if let Some(pre_r) = take_pre(&mut pre) {
+                ok_ignoring(pre_r, &[SynoErrorCode::ItemMissing])?;
+            } else {
+                ShortcutApi.set(client, &id, &category, title).await?;
+            }
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::DeleteShortcut => {
             let (id, category) = extract_shortcut_target(&payload, item.source_id.as_str());
             if id.is_empty() {
-                tracing::warn!(queue_id = item.id, "dropping DeleteShortcut with empty target id");
+                tracing::warn!(
+                    queue_id = item.id,
+                    "dropping DeleteShortcut with empty target id"
+                );
                 return Ok(PushDispatchResult::default());
             }
-            ShortcutApi.delete(client, &id, &category).await?;
+            if let Some(pre_r) = take_pre(&mut pre) {
+                ok_ignoring(pre_r, &[SynoErrorCode::ItemMissing, SynoErrorCode::NotFound])?;
+            } else {
+                ShortcutApi.delete(client, &id, &category).await?;
+            }
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::SetStack => {
-            let name = payload.get("name").and_then(Value::as_str).unwrap_or_default();
-            StackApi.set(client, item.source_id.as_str(), name).await?;
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let res = match take_pre(&mut pre) {
+                Some(r) => r,
+                None => StackApi.set(client, item.source_id.as_str(), name).await,
+            };
+            ok_ignoring(res, &[SynoErrorCode::NotFound])?;
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::DeleteStack => {
-            StackApi.delete(client, item.source_id.as_str()).await?;
+            match take_pre(&mut pre) {
+                Some(r) => ok_ignoring(r, &[SynoErrorCode::NotFound])?,
+                None => StackApi.delete(client, item.source_id.as_str()).await?,
+            }
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::SetTag => {
-            let title = payload.get("title").and_then(Value::as_str).unwrap_or_default();
-            TagApi.set(client, item.source_id.as_str(), title).await?;
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if let Some(pre_r) = take_pre(&mut pre) {
+                pre_r?;
+            } else {
+                TagApi.set(client, item.source_id.as_str(), title).await?;
+            }
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::DeleteTag => {
-            TagApi.delete(client, item.source_id.as_str()).await?;
+            if let Some(pre_r) = take_pre(&mut pre) {
+                pre_r?;
+            } else {
+                TagApi.delete(client, item.source_id.as_str()).await?;
+            }
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::CreateTodo => {
             let todo = load_or_build_todo(store, &item.source_id, &payload);
-            let resp = TodoApi.create_todo(client, &todo).await?;
+            let resp = match take_pre(&mut pre) {
+                Some(r) => r?,
+                None => TodoApi.create_todo(client, &todo).await?,
+            };
             if let Some(remote_raw) = resp.get("object_id").and_then(Value::as_str) {
                 let remote_id = ObjectId::from(remote_raw);
                 store
@@ -329,7 +489,11 @@ pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
         }
         SyncActionKind::SetTodo => {
             let todo = load_or_build_todo(store, &item.source_id, &payload);
-            match TodoApi.set(client, &todo).await {
+            let todo_res = match take_pre(&mut pre) {
+                Some(r) => r,
+                None => TodoApi.set(client, &todo).await,
+            };
+            match todo_res {
                 Ok(_) => Ok(PushDispatchResult::default()),
                 Err(ProtocolError::Api {
                     code:
@@ -358,12 +522,21 @@ pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
             }
         }
         SyncActionKind::DeleteTodo => {
-            TodoApi.delete(client, item.source_id.as_str()).await?;
+            match take_pre(&mut pre) {
+                Some(r) => ok_ignoring(r, &[SynoErrorCode::ItemMissing, SynoErrorCode::NotFound])?,
+                None => TodoApi.delete(client, item.source_id.as_str()).await?,
+            }
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::DeletePermission => {
             let username = payload.get("username").and_then(Value::as_str);
-            ShareApi.delete_user_perm(client, item.source_id.as_str(), username).await?;
+            if let Some(pre_r) = take_pre(&mut pre) {
+                pre_r?;
+            } else {
+                ShareApi
+                    .delete_user_perm(client, item.source_id.as_str(), username)
+                    .await?;
+            }
             Ok(PushDispatchResult::default())
         }
         SyncActionKind::SetPresentationSetting => {
@@ -371,7 +544,11 @@ pub(crate) async fn dispatch_push_item<S: NoteStore, B: BlobStore>(
                 .as_object()
                 .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                 .unwrap_or_default();
-            SettingApi.set_presentation(client, &map).await?;
+            if let Some(pre_r) = take_pre(&mut pre) {
+                pre_r?;
+            } else {
+                SettingApi.set_presentation(client, &map).await?;
+            }
             Ok(PushDispatchResult::default())
         }
     }
@@ -382,6 +559,7 @@ async fn push_create_note<S: NoteStore, B: BlobStore>(
     store: &S,
     blobs: Option<&B>,
     item: &SyncQueueItem,
+    pre: &mut Option<PreExecuted>,
 ) -> Result<PushDispatchResult, ProtocolError> {
     let note = match store.get_note(&item.source_id) {
         Ok(n) => n,
@@ -391,26 +569,60 @@ async fn push_create_note<S: NoteStore, B: BlobStore>(
         }
         Err(e) => return Err(ProtocolError::Storage(e.to_string())),
     };
-    create_note_with_parent_fallback(client, store, blobs, note, &item.source_id, false).await
+    create_note_with_parent_fallback_pre(
+        client,
+        store,
+        blobs,
+        note,
+        &item.source_id,
+        false,
+        pre.take(),
+    )
+    .await
 }
 
 async fn create_note_with_parent_fallback<S: NoteStore, B: BlobStore>(
     client: &SynoClient,
     store: &S,
     blobs: Option<&B>,
-    mut note: Note,
+    note: Note,
     source_id: &ObjectId,
     best_effort_files: bool,
 ) -> Result<PushDispatchResult, ProtocolError> {
-    let files = if best_effort_files {
+    create_note_with_parent_fallback_pre(
+        client,
+        store,
+        blobs,
+        note,
+        source_id,
+        best_effort_files,
+        None,
+    )
+    .await
+}
+
+async fn create_note_with_parent_fallback_pre<S: NoteStore, B: BlobStore>(
+    client: &SynoClient,
+    store: &S,
+    blobs: Option<&B>,
+    mut note: Note,
+    source_id: &ObjectId,
+    best_effort_files: bool,
+    pre: Option<PreExecuted>,
+) -> Result<PushDispatchResult, ProtocolError> {
+    // A pre-executed create has already run on the server; always consume its outcome rather than
+    // issuing a second create when local attachments changed after planning.
+    let files = if pre.is_some() {
+        Vec::new()
+    } else if best_effort_files {
         collect_upload_files_best_effort(&note, blobs, false)
     } else {
         collect_upload_files(&note, blobs, false)?
     };
-    let create_res = if !files.is_empty() {
-        NoteApi.create_with_files(client, &note, files).await
-    } else {
-        NoteApi.create(client, &note).await
+    let create_res = match pre {
+        Some(p) => p.into_result(),
+        None if !files.is_empty() => NoteApi.create_with_files(client, &note, files).await,
+        None => NoteApi.create(client, &note).await,
     };
 
     let resp = match create_res {
@@ -444,7 +656,9 @@ async fn create_note_with_parent_fallback<S: NoteStore, B: BlobStore>(
                 collect_upload_files(&note, blobs, false)?
             };
             if !retry_files.is_empty() {
-                NoteApi.create_with_files(client, &note, retry_files).await?
+                NoteApi
+                    .create_with_files(client, &note, retry_files)
+                    .await?
             } else {
                 NoteApi.create(client, &note).await?
             }
@@ -470,14 +684,9 @@ async fn create_note_with_parent_fallback<S: NoteStore, B: BlobStore>(
         let matched_keys = att_resp
             .map(|att_map| apply_returned_attachments(&mut note, &remote_id, att_map))
             .unwrap_or_default();
-        let ver = resolve_ver_with_get_fallback(
-            client,
-            remote_id.as_str(),
-            raw_ver,
-            Some(&note),
-            &[],
-        )
-        .await;
+        let ver =
+            resolve_ver_with_get_fallback(client, remote_id.as_str(), raw_ver, Some(&note), &[])
+                .await;
         if let Some(ref v) = ver {
             match store.update_note_remote_ver(&remote_id, v) {
                 Ok(()) => {
@@ -523,21 +732,20 @@ async fn create_note_with_parent_fallback<S: NoteStore, B: BlobStore>(
     }
 }
 
-fn find_fallback_remote_notebook<S: NoteStore>(
-    store: &S,
-    excluded: &ObjectId,
-) -> Option<ObjectId> {
+fn find_fallback_remote_notebook<S: NoteStore>(store: &S, excluded: &ObjectId) -> Option<ObjectId> {
     let nbs = store.list_notebooks().ok()?;
-    let is_synced = |nb: &&ds_types::Notebook| {
-        nb.remote_object_id.is_some() || !nb.object_id.is_local()
-    };
+    let is_synced =
+        |nb: &&ds_types::Notebook| nb.remote_object_id.is_some() || !nb.object_id.is_local();
     nbs.iter()
         .find(|nb| !nb.archive && nb.object_id != *excluded && nb.preset && is_synced(nb))
         .or_else(|| {
             nbs.iter()
                 .find(|nb| !nb.archive && nb.object_id != *excluded && is_synced(nb))
         })
-        .or_else(|| nbs.iter().find(|nb| !nb.archive && nb.object_id != *excluded))
+        .or_else(|| {
+            nbs.iter()
+                .find(|nb| !nb.archive && nb.object_id != *excluded)
+        })
         .map(|nb| nb.object_id.clone())
 }
 
@@ -547,6 +755,7 @@ async fn push_set_note<S: NoteStore, B: BlobStore>(
     blobs: Option<&B>,
     item: &SyncQueueItem,
     payload: &Value,
+    pre: &mut Option<PreExecuted>,
 ) -> Result<PushDispatchResult, ProtocolError> {
     let mut note = match store.get_note(&item.source_id) {
         Ok(n) => n,
@@ -556,12 +765,21 @@ async fn push_set_note<S: NoteStore, B: BlobStore>(
         }
         Err(e) => return Err(ProtocolError::Storage(e.to_string())),
     };
-    let files = collect_upload_files(&note, blobs, true)?;
+    let files = if pre.is_some() {
+        Vec::new()
+    } else {
+        collect_upload_files(&note, blobs, true)?
+    };
     let deleted_remote_ids = extract_deleted_attachments_from_payload(payload);
-    let resp = match NoteApi
-        .set_with_attachment_ops(client, &note, true, files, &deleted_remote_ids)
-        .await
-    {
+    let set_res = match pre.take() {
+        Some(p) => p.into_result(),
+        None => {
+            NoteApi
+                .set_with_attachment_ops(client, &note, true, files, &deleted_remote_ids)
+                .await
+        }
+    };
+    let resp = match set_res {
         Ok(r) => r,
         Err(ProtocolError::Api {
             code:
@@ -778,15 +996,23 @@ pub(crate) fn extract_ver_and_attachments(
     let obj = resp
         .as_array()
         .and_then(|arr| arr.first())
-        .or_else(|| resp.get("data").and_then(Value::as_array).and_then(|a| a.first()))
-        .or_else(|| resp.get("notes").and_then(Value::as_array).and_then(|a| a.first()))
+        .or_else(|| {
+            resp.get("data")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+        })
+        .or_else(|| {
+            resp.get("notes")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+        })
         .unwrap_or(resp);
     let ver = value_ver_str(obj.get("ver").or_else(|| obj.get("version")));
     let att = obj.get("attachment").and_then(Value::as_object);
     (ver, att)
 }
 
-fn value_ver_str(val: Option<&Value>) -> Option<String> {
+pub(crate) fn value_ver_str(val: Option<&Value>) -> Option<String> {
     val.and_then(|v| {
         v.as_str()
             .filter(|s| !s.is_empty())
@@ -795,16 +1021,26 @@ fn value_ver_str(val: Option<&Value>) -> Option<String> {
     })
 }
 
-fn load_or_build_todo<S: NoteStore>(store: &S, id: &ObjectId, payload: &Value) -> Todo {
+pub(crate) fn load_or_build_todo<S: NoteStore>(store: &S, id: &ObjectId, payload: &Value) -> Todo {
     if let Ok(Some(found)) = store.get_todo(id) {
         return found;
     }
     Todo {
         object_id: id.clone(),
         remote_object_id: Some(id.clone()),
-        title: payload.get("title").and_then(Value::as_str).unwrap_or("Todo").to_owned(),
-        done: payload.get("done").and_then(Value::as_bool).unwrap_or(false),
-        due_date: payload.get("due_date").and_then(Value::as_i64).filter(|&d| d > 0),
+        title: payload
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("Todo")
+            .to_owned(),
+        done: payload
+            .get("done")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        due_date: payload
+            .get("due_date")
+            .and_then(Value::as_i64)
+            .filter(|&d| d > 0),
         priority: match payload.get("priority") {
             Some(Value::Number(n)) => match n.as_i64() {
                 Some(1 | 100) => TodoPriority::Low,
@@ -830,13 +1066,20 @@ fn load_or_build_todo<S: NoteStore>(store: &S, id: &ObjectId, payload: &Value) -
             .filter(|s| !s.is_empty())
             .map(ObjectId::from),
         new_add: false,
-        star: payload.get("star").and_then(Value::as_bool).unwrap_or(false),
+        star: payload
+            .get("star")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         parent_id: payload
             .get("parent_id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
-        comment: payload.get("comment").and_then(Value::as_str).unwrap_or_default().to_owned(),
+        comment: payload
+            .get("comment")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
         subtasks: Vec::new(),
     }
 }
@@ -844,7 +1087,10 @@ fn load_or_build_todo<S: NoteStore>(store: &S, id: &ObjectId, payload: &Value) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ds_types::{Attachment, NoteSortBy, OwnerInfo, PermissionLevel, Shortcut, SmartNotebook, SortDirection, StorageError, Tag};
+    use ds_types::{
+        Attachment, NoteSortBy, OwnerInfo, PermissionLevel, Shortcut, SmartNotebook, SortDirection,
+        StorageError, Tag,
+    };
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -853,20 +1099,57 @@ mod tests {
     }
 
     impl NoteStore for MockStore {
-        fn list_notebooks(&self) -> Result<Vec<ds_types::Notebook>, StorageError> { Ok(Vec::new()) }
-        fn save_notebook(&self, _: &ds_types::Notebook, _: bool) -> Result<(), StorageError> { Ok(()) }
-        fn delete_notebook(&self, _: &ObjectId, _: bool) -> Result<(), StorageError> { Ok(()) }
-        fn list_notes(&self, _: Option<&ObjectId>, _: bool, _: NoteSortBy, _: SortDirection) -> Result<Vec<ds_types::NoteSummary>, StorageError> { Ok(Vec::new()) }
-        fn get_note(&self, _: &ObjectId) -> Result<Note, StorageError> { Err(StorageError::NotFound("none".into())) }
-        fn save_note(&self, _: &Note, _: bool) -> Result<(), StorageError> { Ok(()) }
-        fn delete_note(&self, _: &ObjectId, _: bool, _: bool) -> Result<(), StorageError> { Ok(()) }
-        fn restore_note(&self, _: &ObjectId, _: bool) -> Result<(), StorageError> { Ok(()) }
-        fn search_notes(&self, _: &ds_types::SearchQuery) -> Result<Vec<ds_types::NoteSummary>, StorageError> { Ok(Vec::new()) }
-        fn list_tags(&self) -> Result<Vec<Tag>, StorageError> { Ok(Vec::new()) }
-        fn list_shortcuts(&self) -> Result<Vec<Shortcut>, StorageError> { Ok(Vec::new()) }
-        fn list_smart_notebooks(&self) -> Result<Vec<SmartNotebook>, StorageError> { Ok(Vec::new()) }
-        fn list_todos(&self) -> Result<Vec<Todo>, StorageError> { Ok(Vec::new()) }
-        fn save_todo(&self, _: &Todo, _: bool) -> Result<(), StorageError> { Ok(()) }
+        fn list_notebooks(&self) -> Result<Vec<ds_types::Notebook>, StorageError> {
+            Ok(Vec::new())
+        }
+        fn save_notebook(&self, _: &ds_types::Notebook, _: bool) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn delete_notebook(&self, _: &ObjectId, _: bool) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn list_notes(
+            &self,
+            _: Option<&ObjectId>,
+            _: bool,
+            _: NoteSortBy,
+            _: SortDirection,
+        ) -> Result<Vec<ds_types::NoteSummary>, StorageError> {
+            Ok(Vec::new())
+        }
+        fn get_note(&self, _: &ObjectId) -> Result<Note, StorageError> {
+            Err(StorageError::NotFound("none".into()))
+        }
+        fn save_note(&self, _: &Note, _: bool) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn delete_note(&self, _: &ObjectId, _: bool, _: bool) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn restore_note(&self, _: &ObjectId, _: bool) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn search_notes(
+            &self,
+            _: &ds_types::SearchQuery,
+        ) -> Result<Vec<ds_types::NoteSummary>, StorageError> {
+            Ok(Vec::new())
+        }
+        fn list_tags(&self) -> Result<Vec<Tag>, StorageError> {
+            Ok(Vec::new())
+        }
+        fn list_shortcuts(&self) -> Result<Vec<Shortcut>, StorageError> {
+            Ok(Vec::new())
+        }
+        fn list_smart_notebooks(&self) -> Result<Vec<SmartNotebook>, StorageError> {
+            Ok(Vec::new())
+        }
+        fn list_todos(&self) -> Result<Vec<Todo>, StorageError> {
+            Ok(Vec::new())
+        }
+        fn save_todo(&self, _: &Todo, _: bool) -> Result<(), StorageError> {
+            Ok(())
+        }
         fn save_attachment(&self, att: &Attachment) -> Result<(), StorageError> {
             self.saved.lock().unwrap().push(att.clone());
             Ok(())
@@ -899,13 +1182,27 @@ mod tests {
             });
             Ok(true)
         }
-        fn peek_sync_head(&self, _: i64) -> Result<Option<SyncQueueItem>, StorageError> { Ok(None) }
-        fn enqueue_sync(&self, _: &SyncQueueItem) -> Result<i64, StorageError> { Ok(1) }
-        fn mark_sync_retry(&self, _: i64, _: i64, _: &str) -> Result<(), StorageError> { Ok(()) }
-        fn complete_sync_item(&self, _: i64) -> Result<(), StorageError> { Ok(()) }
-        fn remap_local_id(&self, _: &ObjectId, _: &ObjectId) -> Result<usize, StorageError> { Ok(0) }
-        fn load_settings(&self) -> Result<ds_types::UserSetting, StorageError> { Ok(ds_types::UserSetting::default()) }
-        fn save_settings(&self, _: &ds_types::UserSetting) -> Result<(), StorageError> { Ok(()) }
+        fn peek_sync_head(&self, _: i64) -> Result<Option<SyncQueueItem>, StorageError> {
+            Ok(None)
+        }
+        fn enqueue_sync(&self, _: &SyncQueueItem) -> Result<i64, StorageError> {
+            Ok(1)
+        }
+        fn mark_sync_retry(&self, _: i64, _: i64, _: &str) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn complete_sync_item(&self, _: i64) -> Result<(), StorageError> {
+            Ok(())
+        }
+        fn remap_local_id(&self, _: &ObjectId, _: &ObjectId) -> Result<usize, StorageError> {
+            Ok(0)
+        }
+        fn load_settings(&self) -> Result<ds_types::UserSetting, StorageError> {
+            Ok(ds_types::UserSetting::default())
+        }
+        fn save_settings(&self, _: &ds_types::UserSetting) -> Result<(), StorageError> {
+            Ok(())
+        }
     }
 
     #[test]
@@ -940,44 +1237,50 @@ mod tests {
             empty: false,
             tags: Vec::new(),
             attachments: BTreeMap::from([
-                ("local_a".into(), Attachment {
-                    file_id: ObjectId::from("local_a"),
-                    remote_file_id: None,
-                    parent_id: ObjectId::from("note_1"),
-                    filename: "same.png".into(),
-                    size: 42,
-                    width: 0,
-                    height: 0,
-                    mime_type: "image/png".into(),
-                    ctime: 0,
-                    ref_id: None,
-                    pdf_ref: None,
-                    url: None,
-                    md5: "1111".into(),
-                    path: String::new(),
-                    encrypt: false,
-                    progress: 0,
-                    extra: None,
-                }),
-                ("local_b".into(), Attachment {
-                    file_id: ObjectId::from("local_b"),
-                    remote_file_id: None,
-                    parent_id: ObjectId::from("note_1"),
-                    filename: "same.png".into(),
-                    size: 42,
-                    width: 0,
-                    height: 0,
-                    mime_type: "image/png".into(),
-                    ctime: 0,
-                    ref_id: None,
-                    pdf_ref: None,
-                    url: None,
-                    md5: "2222".into(),
-                    path: String::new(),
-                    encrypt: false,
-                    progress: 0,
-                    extra: None,
-                }),
+                (
+                    "local_a".into(),
+                    Attachment {
+                        file_id: ObjectId::from("local_a"),
+                        remote_file_id: None,
+                        parent_id: ObjectId::from("note_1"),
+                        filename: "same.png".into(),
+                        size: 42,
+                        width: 0,
+                        height: 0,
+                        mime_type: "image/png".into(),
+                        ctime: 0,
+                        ref_id: None,
+                        pdf_ref: None,
+                        url: None,
+                        md5: "1111".into(),
+                        path: String::new(),
+                        encrypt: false,
+                        progress: 0,
+                        extra: None,
+                    },
+                ),
+                (
+                    "local_b".into(),
+                    Attachment {
+                        file_id: ObjectId::from("local_b"),
+                        remote_file_id: None,
+                        parent_id: ObjectId::from("note_1"),
+                        filename: "same.png".into(),
+                        size: 42,
+                        width: 0,
+                        height: 0,
+                        mime_type: "image/png".into(),
+                        ctime: 0,
+                        ref_id: None,
+                        pdf_ref: None,
+                        url: None,
+                        md5: "2222".into(),
+                        path: String::new(),
+                        encrypt: false,
+                        progress: 0,
+                        extra: None,
+                    },
+                ),
             ]),
         };
         let att_map: serde_json::Map<String, Value> = serde_json::from_str(
@@ -988,9 +1291,24 @@ mod tests {
         )
         .unwrap();
         let store = MockStore::default();
-        persist_returned_attachments(&store, &mut note, &ObjectId::from("note_1"), &att_map).unwrap();
-        assert_eq!(note.attachments["local_a"].remote_file_id.as_ref().unwrap().as_str(), "rf_a");
-        assert_eq!(note.attachments["local_b"].remote_file_id.as_ref().unwrap().as_str(), "rf_b");
+        persist_returned_attachments(&store, &mut note, &ObjectId::from("note_1"), &att_map)
+            .unwrap();
+        assert_eq!(
+            note.attachments["local_a"]
+                .remote_file_id
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "rf_a"
+        );
+        assert_eq!(
+            note.attachments["local_b"]
+                .remote_file_id
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "rf_b"
+        );
         assert_eq!(store.saved.lock().unwrap().len(), 2);
     }
 }

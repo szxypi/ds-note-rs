@@ -322,7 +322,7 @@ pub(crate) fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "force": { "type": "boolean", "description": "Reset retry backoff before syncing." },
-                    "max_push": { "type": "integer", "minimum": 1, "description": "Maximum push actions per cycle (default: 32)." }
+                    "max_push": { "type": "integer", "minimum": 1, "description": "Maximum push actions per cycle (default: 1000)." }
                 },
                 "additionalProperties": false
             }
@@ -643,7 +643,11 @@ pub(crate) fn call_tool(
             b.opt_usize(arguments, "max_push", "max-push")?;
             cmd_io::handle_sync(ctx, &mut b.build())?
         }
-        _ => return Err(ToolCallError::InvalidParams(format!("unknown tool: {name}"))),
+        _ => {
+            return Err(ToolCallError::InvalidParams(format!(
+                "unknown tool: {name}"
+            )));
+        }
     };
 
     match out {
@@ -673,7 +677,10 @@ impl ArgsBuilder {
     }
 
     fn push_flag(&mut self, flag: &str, val: &str) {
-        self.flags.entry(flag.to_owned()).or_default().push(val.to_owned());
+        self.flags
+            .entry(flag.to_owned())
+            .or_default()
+            .push(val.to_owned());
     }
 
     fn opt_str(
@@ -758,7 +765,9 @@ impl ArgsBuilder {
             && !val.is_null()
         {
             let arr = val.as_array().ok_or_else(|| {
-                ToolCallError::InvalidParams(format!("parameter '{key}' must be an array of strings"))
+                ToolCallError::InvalidParams(format!(
+                    "parameter '{key}' must be an array of strings"
+                ))
             })?;
             for item in arr {
                 let s = item.as_str().ok_or_else(|| {
@@ -789,12 +798,9 @@ fn reject_unknown_keys(args: &Map<String, Value>, allowed: &[&str]) -> Result<()
 }
 
 fn req_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, ToolCallError> {
-    let val = args
-        .get(key)
-        .filter(|v| !v.is_null())
-        .ok_or_else(|| {
-            ToolCallError::InvalidParams(format!("missing required parameter: '{key}'"))
-        })?;
+    let val = args.get(key).filter(|v| !v.is_null()).ok_or_else(|| {
+        ToolCallError::InvalidParams(format!("missing required parameter: '{key}'"))
+    })?;
     val.as_str()
         .ok_or_else(|| ToolCallError::InvalidParams(format!("parameter '{key}' must be a string")))
 }

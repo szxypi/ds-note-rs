@@ -3,9 +3,8 @@
 use crate::api::{CompoundCall, CompoundCallResult, SynoClient};
 use crate::endpoints::NoteApi;
 use crate::endpoints_models::{
-    NoteListResp, NotebookListResp, TodoListResp, parse_note_value_with_user,
-    parse_notebook_value, parse_shortcut_value, parse_smart_value, parse_tag_value,
-    parse_todo_value,
+    NoteListResp, NotebookListResp, TodoListResp, parse_note_value_with_user, parse_notebook_value,
+    parse_shortcut_value, parse_smart_value, parse_tag_value, parse_todo_value,
 };
 use crate::engine::PullOutcome;
 use ds_types::{
@@ -22,7 +21,7 @@ const PAGE_LIMIT: usize = 500;
 const MAX_PAGINATION_PAGES: usize = 200;
 const MAX_CONCURRENT_NOTES: usize = 6;
 const MAX_CONCURRENT_ATTACHMENTS: usize = 4;
-const MAX_GLOBAL_ATTACHMENT_DOWNLOADS: usize = 8;
+const MAX_GLOBAL_ATTACHMENT_DOWNLOADS: usize = 32;
 
 pub(crate) struct ParsedSnapshot {
     pub(crate) notebooks: Vec<Notebook>,
@@ -79,7 +78,10 @@ pub(crate) fn build_pull_compound_calls(client: &SynoClient) -> Vec<CompoundCall
             ]),
         },
     ];
-    if client.endpoint_info("SYNO.NoteStation.Smart").is_none_or(|i| i.max_version >= 1) {
+    if client
+        .endpoint_info("SYNO.NoteStation.Smart")
+        .is_none_or(|i| i.max_version >= 1)
+    {
         calls.push(CompoundCall {
             api: "SYNO.NoteStation.Smart".into(),
             version: 1,
@@ -87,7 +89,10 @@ pub(crate) fn build_pull_compound_calls(client: &SynoClient) -> Vec<CompoundCall
             params: BTreeMap::from([("field".into(), serde_json::json!({ "query": true }))]),
         });
     }
-    if client.endpoint_info("SYNO.NoteStation.Note").is_none_or(|i| i.max_version >= 3) {
+    if client
+        .endpoint_info("SYNO.NoteStation.Note")
+        .is_none_or(|i| i.max_version >= 3)
+    {
         calls.push(CompoundCall {
             api: "SYNO.NoteStation.Note".into(),
             version: 3,
@@ -295,7 +300,11 @@ async fn paginate_notebooks_stream(
     let mut pages = 0usize;
     while offset < total {
         if pages >= MAX_PAGINATION_PAGES {
-            tracing::warn!(pages, total, "notebook pagination page limit reached; stopping");
+            tracing::warn!(
+                pages,
+                total,
+                "notebook pagination page limit reached; stopping"
+            );
             break;
         }
         pages += 1;
@@ -340,7 +349,12 @@ async fn paginate_notes_stream(
     let mut pages = 0usize;
     while offset < total {
         if pages >= MAX_PAGINATION_PAGES {
-            tracing::warn!(version, pages, total, "note pagination page limit reached; stopping");
+            tracing::warn!(
+                version,
+                pages,
+                total,
+                "note pagination page limit reached; stopping"
+            );
             break;
         }
         pages += 1;
@@ -431,6 +445,7 @@ async fn paginate_todos_stream(
     Ok(added_todos)
 }
 
+#[derive(Clone)]
 pub(crate) struct NoteFetchTarget {
     pub(crate) index: usize,
     pub(crate) object_id: String,
@@ -512,23 +527,40 @@ pub(crate) async fn fetch_and_materialize_notes<B: BlobStore>(
     supports_att_text: bool,
     mut on_progress: impl FnMut() -> Result<(), ProtocolError>,
 ) -> Result<Vec<Note>, ProtocolError> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 1. Fast path: batch note bodies through SYNO.Entry.Request compound `get` calls.
+    let mut targets = targets;
+    for (seq, t) in targets.iter_mut().enumerate() {
+        t.index = seq;
+    }
+    let mut prefetched_map = prefetch_notes_via_compound(client, &targets).await?;
+
+    // Every target flows through the same metadata -> blob task -> materialize pipeline in original
+    // index order; pending holds only completed items that are not yet flushed.
+    let total_targets = targets.len();
+
     enum PendingMaterialize {
         Ready(Note),
         WithBlobs(FetchedNoteData),
     }
 
-    if targets.is_empty() {
-        return Ok(Vec::new());
-    }
-    let total_targets = targets.len();
     let global_att_sem = Arc::new(Semaphore::new(MAX_GLOBAL_ATTACHMENT_DOWNLOADS));
     let mut meta_set: JoinSet<Result<FetchedNoteMeta, ProtocolError>> = JoinSet::new();
     let mut blob_set: JoinSet<Result<FetchedNoteData, ProtocolError>> = JoinSet::new();
-    let mut iter = targets.into_iter().enumerate();
-    let mut in_flight = 0usize;
     let mut pending: BTreeMap<usize, PendingMaterialize> = BTreeMap::new();
     let mut next_to_flush = 0usize;
     let mut materialized: Vec<Note> = Vec::with_capacity(total_targets);
+    let mut iter = targets
+        .into_iter()
+        .map(|t| {
+            let pre = prefetched_map.remove(&t.index);
+            (t, pre)
+        });
+    let mut in_flight = 0usize;
+    let max_window = 64usize;
 
     let mut flush_ready = |pending: &mut BTreeMap<usize, PendingMaterialize>,
                            next_to_flush: &mut usize,
@@ -550,15 +582,35 @@ pub(crate) async fn fetch_and_materialize_notes<B: BlobStore>(
         Ok(())
     };
 
-    while in_flight + pending.len() < MAX_CONCURRENT_NOTES
-        && let Some((seq_idx, mut target)) = iter.next()
-    {
-        target.index = seq_idx;
-        in_flight += 1;
-        meta_set.spawn(fetch_single_note_meta(client.clone(), target));
-    }
+    fill_note_fetch_window(
+        &mut iter,
+        client,
+        &mut meta_set,
+        &mut in_flight,
+        pending.len(),
+        max_window,
+    );
 
-    while !meta_set.is_empty() || !blob_set.is_empty() {
+    while next_to_flush < total_targets {
+        if meta_set.is_empty() && blob_set.is_empty() {
+            flush_ready(&mut pending, &mut next_to_flush, &mut materialized)?;
+            if next_to_flush >= total_targets {
+                break;
+            }
+            // Remaining pending entries will unblock once in-flight fetches complete; if nothing
+            // is in flight and iter is exhausted, remaining must already be in pending.
+            fill_note_fetch_window(
+                &mut iter,
+                client,
+                &mut meta_set,
+                &mut in_flight,
+                pending.len(),
+                max_window,
+            );
+            if meta_set.is_empty() && blob_set.is_empty() {
+                break;
+            }
+        }
         tokio::select! {
             Some(res) = meta_set.join_next(), if !meta_set.is_empty() => {
                 let meta = match res {
@@ -584,14 +636,6 @@ pub(crate) async fn fetch_and_materialize_notes<B: BlobStore>(
                         }
                     });
                     pending.insert(meta.index, PendingMaterialize::Ready(note));
-                    flush_ready(&mut pending, &mut next_to_flush, &mut materialized)?;
-                    while in_flight + pending.len() < MAX_CONCURRENT_NOTES
-                        && let Some((seq_idx, mut next)) = iter.next()
-                    {
-                        next.index = seq_idx;
-                        in_flight += 1;
-                        meta_set.spawn(fetch_single_note_meta(client.clone(), next));
-                    }
                 } else {
                     blob_set.spawn(fetch_note_blobs(
                         client.clone(),
@@ -601,6 +645,7 @@ pub(crate) async fn fetch_and_materialize_notes<B: BlobStore>(
                         global_att_sem.clone(),
                     ));
                 }
+                flush_ready(&mut pending, &mut next_to_flush, &mut materialized)?;
             }
             Some(res) = blob_set.join_next(), if !blob_set.is_empty() => {
                 in_flight = in_flight.saturating_sub(1);
@@ -617,29 +662,163 @@ pub(crate) async fn fetch_and_materialize_notes<B: BlobStore>(
                         return Err(ProtocolError::Transport(format!("blob fetch task failed: {join_err}")));
                     }
                 };
-                let idx = payload.index;
-                pending.insert(idx, PendingMaterialize::WithBlobs(payload));
+                pending.insert(payload.index, PendingMaterialize::WithBlobs(payload));
                 flush_ready(&mut pending, &mut next_to_flush, &mut materialized)?;
-                while in_flight + pending.len() < MAX_CONCURRENT_NOTES
-                    && let Some((seq_idx, mut next)) = iter.next()
-                {
-                    next.index = seq_idx;
-                    in_flight += 1;
-                    meta_set.spawn(fetch_single_note_meta(client.clone(), next));
-                }
             }
         }
+
+        fill_note_fetch_window(
+            &mut iter,
+            client,
+            &mut meta_set,
+            &mut in_flight,
+            pending.len(),
+            max_window,
+        );
     }
 
     flush_ready(&mut pending, &mut next_to_flush, &mut materialized)?;
     Ok(materialized)
 }
 
+fn fill_note_fetch_window(
+    iter: &mut impl Iterator<Item = (NoteFetchTarget, Option<Note>)>,
+    client: &SynoClient,
+    meta_set: &mut JoinSet<Result<FetchedNoteMeta, ProtocolError>>,
+    in_flight: &mut usize,
+    pending_len: usize,
+    max_window: usize,
+) {
+    while *in_flight < MAX_CONCURRENT_NOTES && pending_len < max_window {
+        let Some((target, pre_note)) = iter.next() else {
+            break;
+        };
+        *in_flight += 1;
+        meta_set.spawn(fetch_single_note_meta(client.clone(), target, pre_note));
+    }
+}
+
+const PULL_GET_CHUNK: usize = 64;
+const PULL_GET_PARALLEL_BATCHES: usize = 16;
+
+/// Fetches note bodies in compound `SYNO.Entry.Request` batches. Returns a map of fetched notes
+/// keyed by `target.index`; entries not in the map are fetched individually by the caller.
+/// `AuthRequired` aborts immediately; stops prefetching further chunks once compound is unsupported.
+async fn prefetch_notes_via_compound(
+    client: &SynoClient,
+    targets: &[NoteFetchTarget],
+) -> Result<HashMap<usize, Note>, ProtocolError> {
+    let mut prefetched: HashMap<usize, Note> = HashMap::with_capacity(targets.len());
+
+    // Stream chunks with bounded concurrency so fast batches immediately pull the next chunk
+    // instead of stalling on the slowest batch in a wave.
+    use futures_util::StreamExt as _;
+    let futures_stream = futures_util::stream::iter(targets.chunks(PULL_GET_CHUNK).map(|chunk| {
+        let client = client.clone();
+        async move { fetch_one_compound_chunk(&client, chunk).await }
+    }))
+    .buffer_unordered(PULL_GET_PARALLEL_BATCHES);
+    futures_util::pin_mut!(futures_stream);
+    while let Some(res) = futures_stream.next().await {
+        match res? {
+            Some(entries) => {
+                for (idx, note) in entries {
+                    prefetched.insert(idx, note);
+                }
+            }
+            None => break,
+        }
+    }
+
+    Ok(prefetched)
+}
+
+async fn fetch_one_compound_chunk(
+    client: &SynoClient,
+    chunk: &[NoteFetchTarget],
+) -> Result<Option<Vec<(usize, Note)>>, ProtocolError> {
+    let calls: Vec<CompoundCall> = chunk
+        .iter()
+        .map(|t| CompoundCall {
+            api: "SYNO.NoteStation.Note".into(),
+            version: 2,
+            method: "get".into(),
+            params: BTreeMap::from([("object_id".into(), Value::String(t.object_id.clone()))]),
+        })
+        .collect();
+
+    let results = client.call_compound_optional(&calls, true, false).await;
+    let results = match results {
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(None),
+        Err(err) if err.requires_reauth() => return Err(err),
+        Err(err)
+            if matches!(
+                err,
+                ProtocolError::UntrustedCertificate { .. }
+                    | ProtocolError::CertificatePinMismatch { .. }
+            ) =>
+        {
+            return Err(err);
+        }
+        Err(_) => return Ok(None),
+    };
+
+    if results.len() != chunk.len()
+        || results.iter().zip(chunk.iter()).any(|(r, t)| {
+            r.method != "get" || r.api != "SYNO.NoteStation.Note" || {
+                // If server returned a different object_id than requested, reject batch match.
+                r.data
+                    .as_ref()
+                    .and_then(|d| d.get("object_id"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|actual| actual != t.object_id)
+            }
+        })
+    {
+        return Ok(None);
+    }
+
+    let mut fetched = Vec::with_capacity(chunk.len());
+    for (t, r) in chunk.iter().zip(results) {
+        if r.success {
+            if let Some(data) = r.data
+                && data.get("object_id").and_then(Value::as_str) == Some(t.object_id.as_str())
+            {
+                let username = client.username();
+                let mut note = parse_note_value_with_user(&data, username.as_deref());
+                note.individual_joined |= t.individual_joined;
+                note.individual_shared |= t.individual_shared;
+                fetched.push((t.index, note));
+            }
+        } else {
+            let code = r.error.as_ref().map_or(100, |e| e.code);
+            let syno_code = SynoErrorCode::from_code(code);
+            if syno_code.requires_reauth() {
+                return Err(ProtocolError::Api {
+                    api: r.api.clone(),
+                    raw_code: code,
+                    code: syno_code,
+                    message: format!("compound Note.get {} failed ({code})", t.object_id),
+                });
+            }
+        }
+    }
+    Ok(Some(fetched))
+}
+
 async fn fetch_single_note_meta(
     client: SynoClient,
     target: NoteFetchTarget,
+    prefetched: Option<Note>,
 ) -> Result<FetchedNoteMeta, ProtocolError> {
-    let mut full_note = NoteApi.get(&client, &target.object_id).await?;
+    let mut full_note = match prefetched {
+        Some(note) => note,
+        None => NoteApi.get(&client, &target.object_id).await?,
+    };
+    if full_note.object_id.as_str().is_empty() {
+        full_note.object_id = ObjectId::from(target.object_id.as_str());
+    }
     full_note.individual_joined |= target.individual_joined;
     full_note.individual_shared |= target.individual_shared;
     Ok(FetchedNoteMeta {
@@ -653,9 +832,8 @@ fn prepare_blob_tasks<B: BlobStore>(
     mut note: Note,
     supports_att_text: bool,
 ) -> (Note, Vec<BlobFetchTask>) {
-    let mut download_tasks = Vec::with_capacity(
-        note.attachments.len() + usize::from(note.thumb.is_some()),
-    );
+    let mut download_tasks =
+        Vec::with_capacity(note.attachments.len() + usize::from(note.thumb.is_some()));
     if note.thumb.is_some() {
         download_tasks.push(BlobFetchTask::Thumb);
     }
@@ -802,7 +980,10 @@ async fn run_blob_fetch_task(
                 None
             };
             let extracted_text = if fetch_text {
-                match NoteApi.get_attachment_text(&client, &note_id, &file_id).await {
+                match NoteApi
+                    .get_attachment_text(&client, &note_id, &file_id)
+                    .await
+                {
                     Ok(text_val)
                         if text_val.get("status").and_then(Value::as_str) == Some("ready") =>
                     {
@@ -845,6 +1026,11 @@ fn materialize_single_note<B: BlobStore>(
             .put_thumb(&payload.note.object_id, &thumb_bytes)
             .map_err(|e| ProtocolError::Storage(e.to_string()))?;
         payload.note.thumb_path = Some(path);
+    } else if payload.note.thumb.is_some()
+        && let Ok(existing) = blobs.get_thumb(&payload.note.object_id)
+        && let Ok(path) = blobs.put_thumb(&payload.note.object_id, &existing)
+    {
+        payload.note.thumb_path = Some(path);
     }
 
     for att_res in payload.attachments {
@@ -859,8 +1045,9 @@ fn materialize_single_note<B: BlobStore>(
                         let is_local_salted = ds_core::crypto::is_saltv2_ciphertext(&bytes)
                             && !ds_core::crypto::is_saltv2_ciphertext(&existing)
                             && ds_core::crypto::is_encrypted_attachment_blob(&existing);
-                        let is_local_plain = !ds_core::crypto::is_encrypted_attachment_blob(&existing)
-                            && (expected_sz == 0 || existing.len() as u64 == expected_sz);
+                        let is_local_plain =
+                            !ds_core::crypto::is_encrypted_attachment_blob(&existing)
+                                && (expected_sz == 0 || existing.len() as u64 == expected_sz);
                         is_local_salted || is_local_plain
                     });
             if keep_existing_decrypted {
@@ -901,11 +1088,49 @@ fn is_binary_non_text_filename(filename: &str) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "heic" | "avif"
-            | "mp3" | "wav" | "ogg" | "flac" | "aac" | "m4a"
-            | "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "m4v"
-            | "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "nsx"
-            | "exe" | "dll" | "so" | "dylib" | "bin" | "iso" | "dmg"
-            | "woff" | "woff2" | "ttf" | "otf" | "eot"
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "heic"
+            | "avif"
+            | "mp3"
+            | "wav"
+            | "ogg"
+            | "flac"
+            | "aac"
+            | "m4a"
+            | "mp4"
+            | "mkv"
+            | "avi"
+            | "mov"
+            | "webm"
+            | "wmv"
+            | "m4v"
+            | "zip"
+            | "rar"
+            | "7z"
+            | "tar"
+            | "gz"
+            | "bz2"
+            | "xz"
+            | "nsx"
+            | "exe"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "bin"
+            | "iso"
+            | "dmg"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "eot"
     )
 }

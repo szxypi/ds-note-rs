@@ -204,12 +204,7 @@ impl TokenIndex {
         id
     }
 
-    fn collect_tokens(
-        &mut self,
-        fields: [&str; 4],
-        scratch: &mut TokenScratch,
-        incremental: bool,
-    ) {
+    fn collect_tokens(&mut self, fields: [&str; 4], scratch: &mut TokenScratch, incremental: bool) {
         scratch.reset();
         for field in fields {
             if field.is_empty() {
@@ -363,8 +358,11 @@ impl TokenIndex {
                 }
             }
         }
-        self.sorted_lexicon
-            .sort_unstable_by(|&a, &b| self.latin_terms[a as usize].term.cmp(&self.latin_terms[b as usize].term));
+        self.sorted_lexicon.sort_unstable_by(|&a, &b| {
+            self.latin_terms[a as usize]
+                .term
+                .cmp(&self.latin_terms[b as usize].term)
+        });
         self.exotic_docs.sort_unstable();
     }
 
@@ -532,7 +530,9 @@ impl NoteSearchIndex {
 
                 let title_ascii_lower = to_ascii_lower_box(&title);
                 let brief_ascii_lower = to_ascii_lower_box(&brief);
-                let location_opt = location.filter(|l| !l.is_empty()).map(String::into_boxed_str);
+                let location_opt = location
+                    .filter(|l| !l.is_empty())
+                    .map(String::into_boxed_str);
                 let oid = ObjectId::from(oid_str);
 
                 let summary = Arc::new(NoteSummary {
@@ -678,7 +678,10 @@ impl NoteSearchIndex {
         }
         let nb_idx = u32::try_from(self.nb_stacks.len()).expect("nb overflow");
         if let Some(ref ns) = new_stack {
-            self.stack_to_nbs.entry(ns.clone()).or_default().push(nb_idx);
+            self.stack_to_nbs
+                .entry(ns.clone())
+                .or_default()
+                .push(nb_idx);
         }
         self.nb_stacks.push(new_stack);
         self.nb_postings.push(Vec::new());
@@ -765,7 +768,8 @@ impl NoteSearchIndex {
         }
 
         let mut scratch = TokenScratch::new();
-        self.notes_idx.collect_tokens(tok_fields, &mut scratch, true);
+        self.notes_idx
+            .collect_tokens(tok_fields, &mut scratch, true);
 
         let parent_nb_idx = Some(
             self.nb_map
@@ -964,13 +968,50 @@ impl NoteSearchIndex {
             && let Some(doc) = self.docs[doc_id as usize].as_mut()
             && doc.summary.attachment_count != att_count
         {
-            let mut updated = (*doc.summary).clone();
-            updated.attachment_count = att_count;
-            doc.summary = Arc::new(updated);
+            Arc::make_mut(&mut doc.summary).attachment_count = att_count;
         }
     }
 
-    fn remove_file_slot(&mut self, file_id: &ObjectId) {
+    /// Rewrites `local_id -> remote_id` in-place after a committed ID remap without re-tokenizing
+    /// FTS fields (remap only rewrites IDs and paths, never indexed text).
+    pub(crate) fn remap_ids_in_place(&mut self, local_id: &ObjectId, remote_id: &ObjectId) {
+        if local_id == remote_id {
+            return;
+        }
+        let old_doc_id = self.obj_id_to_doc.remove(local_id);
+        if let Some(doc_id) = old_doc_id {
+            self.obj_id_to_doc.insert(remote_id.clone(), doc_id);
+            if let Some(doc) = self.docs[doc_id as usize].as_mut() {
+                let summary = Arc::make_mut(&mut doc.summary);
+                summary.object_id = remote_id.clone();
+                let old_thumb = format!("blobs/thumbs/{}.png", local_id.as_str());
+                if summary.thumb_path.as_deref() == Some(old_thumb.as_str()) {
+                    summary.thumb_path = Some(format!("blobs/thumbs/{}.png", remote_id.as_str()));
+                }
+            }
+        }
+        if let Some(nb_idx) = self.nb_map.remove(local_id) {
+            self.nb_map.insert(remote_id.clone(), nb_idx);
+        }
+        for entry in self.docs.iter_mut().flatten() {
+            if &entry.summary.parent_id == local_id {
+                Arc::make_mut(&mut entry.summary).parent_id = remote_id.clone();
+            }
+        }
+        for entry in self.files_entries.iter_mut().flatten() {
+            if &entry.file_id == local_id {
+                if let Some(slot) = self.file_id_to_slot.remove(local_id) {
+                    self.file_id_to_slot.insert(remote_id.clone(), slot);
+                }
+                entry.file_id = remote_id.clone();
+            }
+            if &entry.parent_note_id == local_id {
+                entry.parent_note_id = remote_id.clone();
+            }
+        }
+    }
+
+    pub(crate) fn remove_file_slot(&mut self, file_id: &ObjectId) {
         let Some(slot) = self.file_id_to_slot.remove(file_id) else {
             return;
         };

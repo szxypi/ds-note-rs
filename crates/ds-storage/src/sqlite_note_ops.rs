@@ -199,9 +199,35 @@ pub(crate) struct UpsertNoteOutcome {
     pub(crate) pre_tokenized: Option<[String; 4]>,
 }
 
-pub(crate) fn upsert_note_and_fts_in_tx(
+/// Pre-tokenized FTS fields for a single note (computed off the SQLite write transaction).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NoteFtsTokens {
+    pub(crate) object_id: ObjectId,
+    pub(crate) tag: String,
+    pub(crate) title: String,
+    pub(crate) content: String,
+    pub(crate) location: String,
+}
+
+pub(crate) fn compute_note_fts_tokens(note: &Note) -> NoteFtsTokens {
+    let body_plain = if note.encrypt {
+        String::new()
+    } else {
+        fts5::strip_html_for_index(&note.content)
+    };
+    NoteFtsTokens {
+        object_id: note.object_id.clone(),
+        tag: fts5::pre_tokenize(&note.tags.join(" ")),
+        title: fts5::pre_tokenize(&note.title),
+        content: fts5::pre_tokenize(&body_plain),
+        location: fts5::pre_tokenize(note.location.as_deref().unwrap_or("")),
+    }
+}
+
+pub(crate) fn upsert_note_and_fts_with_tokens_in_tx(
     tx: &Transaction<'_>,
     note: &Note,
+    precomputed: Option<&NoteFtsTokens>,
     capture_index_fields: bool,
 ) -> Result<UpsertNoteOutcome, StorageError> {
     let existed: bool = tx
@@ -282,12 +308,30 @@ pub(crate) fn upsert_note_and_fts_in_tx(
     ])
     .map_err(db_err)?;
 
-    tx.prepare_cached("DELETE FROM mapper_tag_note WHERE note_object_id = ?1")
-        .map_err(db_err)?
-        .execute(params![note.object_id.as_str()])
-        .map_err(db_err)?;
+    let tags_changed: bool = {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT t.title FROM mapper_tag_note m
+                 INNER JOIN tag t ON t.tag_id = m.tag_id
+                 WHERE m.note_object_id = ?1 ORDER BY t.title ASC",
+            )
+            .map_err(db_err)?;
+        let existing: Vec<String> = stmt
+            .query_map(params![note.object_id.as_str()], |r| r.get(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        existing != NoteSearchIndex::canonical_sorted_tags(&note.tags, note.owner.uid)
+    };
 
-    if !note.tags.is_empty() {
+    if tags_changed {
+        tx.prepare_cached("DELETE FROM mapper_tag_note WHERE note_object_id = ?1")
+            .map_err(db_err)?
+            .execute(params![note.object_id.as_str()])
+            .map_err(db_err)?;
+    }
+
+    if tags_changed && !note.tags.is_empty() {
         let mut upsert_tag_stmt = tx
             .prepare_cached(
                 "INSERT INTO tag (tag_id, category, title) VALUES (?1, 'tag', ?2)
@@ -326,20 +370,24 @@ pub(crate) fn upsert_note_and_fts_in_tx(
         .query_row(params![note.object_id.as_str()], |row| row.get(0))
         .map_err(db_err)?;
 
+    // Always refresh notes_fts to reflect any content/title/tag/location change (rowid stable).
     tx.prepare_cached("DELETE FROM notes_fts WHERE rowid = ?1")
         .map_err(db_err)?
         .execute(params![note_row_id])
         .map_err(db_err)?;
 
-    let body_plain = if note.encrypt {
-        String::new()
-    } else {
-        fts5::strip_html_for_index(&note.content)
+    let owned_tokens;
+    let toks = match precomputed.filter(|t| t.object_id == note.object_id) {
+        Some(t) => t,
+        None => {
+            owned_tokens = compute_note_fts_tokens(note);
+            &owned_tokens
+        }
     };
-    let tok_tag = fts5::pre_tokenize(&note.tags.join(" "));
-    let tok_title = fts5::pre_tokenize(&note.title);
-    let tok_content = fts5::pre_tokenize(&body_plain);
-    let tok_location = fts5::pre_tokenize(note.location.as_deref().unwrap_or(""));
+    let tok_tag = toks.tag.as_str();
+    let tok_title = toks.title.as_str();
+    let tok_content = toks.content.as_str();
+    let tok_location = toks.location.as_str();
     tx.prepare_cached(
         "INSERT INTO notes_fts (rowid, ref_object_id, tag, title, content, location)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -348,10 +396,10 @@ pub(crate) fn upsert_note_and_fts_in_tx(
     .execute(params![
         note_row_id,
         note.object_id.as_str(),
-        tok_tag.as_str(),
-        tok_title.as_str(),
-        tok_content.as_str(),
-        tok_location.as_str(),
+        tok_tag,
+        tok_title,
+        tok_content,
+        tok_location,
     ])
     .map_err(db_err)?;
 
@@ -364,7 +412,12 @@ pub(crate) fn upsert_note_and_fts_in_tx(
         (
             usize::try_from(cnt.max(0)).unwrap_or(0),
             NoteSearchIndex::canonical_sorted_tags(&note.tags, note.owner.uid),
-            Some([tok_tag, tok_title, tok_content, tok_location]),
+            Some([
+                toks.tag.clone(),
+                toks.title.clone(),
+                toks.content.clone(),
+                toks.location.clone(),
+            ]),
         )
     } else {
         (0, Vec::new(), None)
@@ -457,7 +510,10 @@ pub(crate) fn delete_note_permanent_in_tx(
             .map_err(db_err)?
     };
     let Some(note_row_id) = note_row_id else {
-        return Err(StorageError::NotFound(format!("note '{}'", note_id.as_str())));
+        return Err(StorageError::NotFound(format!(
+            "note '{}'",
+            note_id.as_str()
+        )));
     };
     let file_row_ids: Vec<i64> = {
         let mut stmt = tx

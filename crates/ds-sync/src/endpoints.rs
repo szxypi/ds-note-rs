@@ -17,9 +17,83 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use crate::endpoints_misc::{
-    SettingApi, ShareApi, ShortcutApi, SmartApi, TagApi, TodoApi,
-};
+pub use crate::endpoints_misc::{SettingApi, ShareApi, ShortcutApi, SmartApi, TagApi, TodoApi};
+
+/// Treats API errors whose [`SynoErrorCode`] is listed in `codes` as success (`Ok(())`).
+pub(crate) fn ok_ignoring<T>(
+    res: Result<T, ProtocolError>,
+    codes: &[SynoErrorCode],
+) -> Result<(), ProtocolError> {
+    match res {
+        Ok(_) => Ok(()),
+        Err(ProtocolError::Api { code, .. }) if codes.contains(&code) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn object_id_params(object_id: &str) -> BTreeMap<String, Value> {
+    BTreeMap::from([(
+        "object_id".into(),
+        Value::String(object_id.to_owned()),
+    )])
+}
+
+pub(crate) fn notebook_create_params(
+    title: &str,
+    stack: Option<&str>,
+) -> BTreeMap<String, Value> {
+    let mut p = BTreeMap::from([("title".into(), Value::String(title.to_owned()))]);
+    if let Some(s) = stack {
+        p.insert("stack".into(), Value::String(s.to_owned()));
+    }
+    p
+}
+
+pub(crate) fn notebook_set_params(
+    object_id: &str,
+    title: Option<&str>,
+    stack: Option<&str>,
+) -> BTreeMap<String, Value> {
+    let mut p = object_id_params(object_id);
+    if let Some(t) = title {
+        p.insert("title".into(), Value::String(t.to_owned()));
+    }
+    if let Some(s) = stack {
+        p.insert("stack".into(), Value::String(s.to_owned()));
+    }
+    p
+}
+
+pub(crate) fn notebook_delete_params(
+    object_id: &str,
+    recursive: bool,
+) -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        ("object_id".into(), Value::String(object_id.to_owned())),
+        ("recursive".into(), Value::Bool(recursive)),
+    ])
+}
+
+pub(crate) fn stack_set_params(stack_id: &str, name: &str) -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        ("stack_id".into(), Value::String(stack_id.to_owned())),
+        ("name".into(), Value::String(name.to_owned())),
+    ])
+}
+
+pub(crate) fn stack_delete_params(stack_id: &str) -> BTreeMap<String, Value> {
+    BTreeMap::from([("stack_id".into(), Value::String(stack_id.to_owned()))])
+}
+
+pub(crate) fn note_delete_params(
+    object_id: &str,
+    recycle: bool,
+) -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        ("object_id".into(), Value::String(object_id.to_owned())),
+        ("recycle".into(), Value::Bool(recycle)),
+    ])
+}
 
 #[derive(Debug, Deserialize)]
 struct EncryptTokenResp {
@@ -52,11 +126,7 @@ impl NotebookApi {
         title: &str,
         stack: Option<&str>,
     ) -> Result<Value, ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert("title".into(), Value::String(title.to_owned()));
-        if let Some(s) = stack {
-            p.insert("stack".into(), Value::String(s.to_owned()));
-        }
+        let p = notebook_create_params(title, stack);
         client
             .call_entry("SYNO.NoteStation.Notebook", 2, "create", &p)
             .await
@@ -73,14 +143,7 @@ impl NotebookApi {
         title: Option<&str>,
         stack: Option<&str>,
     ) -> Result<Value, ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert("object_id".into(), Value::String(object_id.to_owned()));
-        if let Some(t) = title {
-            p.insert("title".into(), Value::String(t.to_owned()));
-        }
-        if let Some(s) = stack {
-            p.insert("stack".into(), Value::String(s.to_owned()));
-        }
+        let p = notebook_set_params(object_id, title, stack);
         client
             .call_entry("SYNO.NoteStation.Notebook", 2, "set", &p)
             .await
@@ -96,9 +159,7 @@ impl NotebookApi {
         object_id: &str,
         recursive: bool,
     ) -> Result<Value, ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert("object_id".into(), Value::String(object_id.to_owned()));
-        p.insert("recursive".into(), Value::Bool(recursive));
+        let p = notebook_delete_params(object_id, recursive);
         client
             .call_entry("SYNO.NoteStation.Notebook", 2, "delete", &p)
             .await
@@ -108,9 +169,12 @@ impl NotebookApi {
     ///
     /// # Errors
     /// Returns [`ProtocolError`] if setting preset fails.
-    pub async fn set_preset(&self, client: &SynoClient, object_id: &str) -> Result<Value, ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert("object_id".into(), Value::String(object_id.to_owned()));
+    pub async fn set_preset(
+        &self,
+        client: &SynoClient,
+        object_id: &str,
+    ) -> Result<Value, ProtocolError> {
+        let p = object_id_params(object_id);
         client
             .call_entry("SYNO.NoteStation.Notebook.Preset", 1, "set", &p)
             .await
@@ -212,9 +276,7 @@ impl StackApi {
         stack_id: &str,
         name: &str,
     ) -> Result<Value, ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert("stack_id".into(), Value::String(stack_id.to_owned()));
-        p.insert("name".into(), Value::String(name.to_owned()));
+        let p = stack_set_params(stack_id, name);
         client
             .call_entry("SYNO.NoteStation.Stack", 1, "set", &p)
             .await
@@ -225,19 +287,13 @@ impl StackApi {
     /// # Errors
     /// Returns [`ProtocolError`] on non-114 errors.
     pub async fn delete(&self, client: &SynoClient, stack_id: &str) -> Result<(), ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert("stack_id".into(), Value::String(stack_id.to_owned()));
-        match client
-            .call_entry::<Value>("SYNO.NoteStation.Stack", 1, "delete", &p)
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(ProtocolError::Api {
-                code: SynoErrorCode::NotFound,
-                ..
-            }) => Ok(()),
-            Err(e) => Err(e),
-        }
+        let p = stack_delete_params(stack_id);
+        ok_ignoring(
+            client
+                .call_entry::<Value>("SYNO.NoteStation.Stack", 1, "delete", &p)
+                .await,
+            &[SynoErrorCode::NotFound],
+        )
     }
 }
 
@@ -272,7 +328,10 @@ impl NoteApi {
         let raw: Value = client
             .call_entry("SYNO.NoteStation.Note", 2, "get", &p)
             .await?;
-        Ok(parse_note_value_with_user(&raw, client.username().as_deref()))
+        Ok(parse_note_value_with_user(
+            &raw,
+            client.username().as_deref(),
+        ))
     }
 
     /// Fetches a specific historical revision of a note (`SYNO.NoteStation.Note` v2 `get` with `ver`).
@@ -291,7 +350,10 @@ impl NoteApi {
         let raw: Value = client
             .call_entry("SYNO.NoteStation.Note", 2, "get", &p)
             .await?;
-        Ok(parse_note_value_with_user(&raw, client.username().as_deref()))
+        Ok(parse_note_value_with_user(
+            &raw,
+            client.username().as_deref(),
+        ))
     }
 
     /// Creates a new note (`SYNO.NoteStation.Note` v2 `create`).
@@ -325,6 +387,19 @@ impl NoteApi {
         client
             .upload_multipart("SYNO.NoteStation.Note", 2, "create", &fields, files)
             .await
+    }
+
+    pub(crate) fn build_set_entry_params(
+        note: &Note,
+        check_conflict: bool,
+        files: &[(String, String, Vec<u8>)],
+        deleted_remote_ids: &[String],
+    ) -> BTreeMap<String, Value> {
+        let mut p = build_note_set_params(note, check_conflict);
+        if let Some(meta) = build_attachment_upload_meta(note, true, files, deleted_remote_ids) {
+            p.insert("attachment".into(), meta);
+        }
+        p
     }
 
     /// Updates an existing note, explicitly passing `ver` and `check_conflict`
@@ -370,12 +445,7 @@ impl NoteApi {
         files: Vec<(String, String, Vec<u8>)>,
         deleted_remote_ids: &[String],
     ) -> Result<Value, ProtocolError> {
-        let mut p = build_note_set_params(note, check_conflict);
-        if let Some(meta) =
-            build_attachment_upload_meta(note, true, &files, deleted_remote_ids)
-        {
-            p.insert("attachment".into(), meta);
-        }
+        let p = Self::build_set_entry_params(note, check_conflict, &files, deleted_remote_ids);
         if files.is_empty() {
             client
                 .call_entry("SYNO.NoteStation.Note", 2, "set", &p)
@@ -446,29 +516,25 @@ impl NoteApi {
         object_id: &str,
         recycle: bool,
     ) -> Result<(), ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert("object_id".into(), Value::String(object_id.to_owned()));
-        p.insert("recycle".into(), Value::Bool(recycle));
-        match client
-            .call_entry::<Value>("SYNO.NoteStation.Note", 2, "delete", &p)
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(ProtocolError::Api {
-                code: SynoErrorCode::ItemMissing,
-                ..
-            }) => Ok(()),
-            Err(e) => Err(e),
-        }
+        let p = note_delete_params(object_id, recycle);
+        ok_ignoring(
+            client
+                .call_entry::<Value>("SYNO.NoteStation.Note", 2, "delete", &p)
+                .await,
+            &[SynoErrorCode::ItemMissing],
+        )
     }
 
     /// Restores a note from Recycle Bin (`SYNO.NoteStation.Note` v2 `restore`).
     ///
     /// # Errors
     /// Returns [`ProtocolError`] on failure.
-    pub async fn restore(&self, client: &SynoClient, object_id: &str) -> Result<Value, ProtocolError> {
-        let mut p = BTreeMap::new();
-        p.insert("object_id".into(), Value::String(object_id.to_owned()));
+    pub async fn restore(
+        &self,
+        client: &SynoClient,
+        object_id: &str,
+    ) -> Result<Value, ProtocolError> {
+        let p = object_id_params(object_id);
         client
             .call_entry("SYNO.NoteStation.Note", 2, "restore", &p)
             .await
@@ -528,7 +594,10 @@ impl NoteApi {
             let time_bias_secs = enc_info.server_time.saturating_sub(client_epoch);
             let mut sensitive = BTreeMap::new();
             // `entry.cgi` expects JSON-encoded parameter values even inside the encrypted envelope.
-            sensitive.insert("password".into(), Value::String(password.to_owned()).to_string());
+            sensitive.insert(
+                "password".into(),
+                Value::String(password.to_owned()).to_string(),
+            );
             let envelope = encrypt_transport_fields(&enc_info, &sensitive, time_bias_secs)?;
             p.insert(
                 envelope.cipherkey,

@@ -2,8 +2,7 @@
 
 use crate::migrations::db_err;
 use crate::sqlite_batch::{
-    apply_blob_cleanup, apply_pull_snapshot_batch_in_tx, delete_note_in_tx,
-    delete_notebook_in_tx, sync_note_content_blob,
+    apply_blob_cleanup, delete_note_in_tx, delete_notebook_in_tx, sync_note_content_blob,
 };
 use crate::sqlite_entity_ops::{
     SaveNoteTxOptions, delete_shortcut_in_tx, delete_smart_notebook_in_tx, delete_todo_in_tx,
@@ -141,7 +140,12 @@ impl NoteStore for SqliteNoteStore {
         .map(|_| ())
     }
 
-    fn delete_note(&self, note_id: &ObjectId, permanent: bool, enqueue_sync: bool) -> Result<(), StorageError> {
+    fn delete_note(
+        &self,
+        note_id: &ObjectId,
+        permanent: bool,
+        enqueue_sync: bool,
+    ) -> Result<(), StorageError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -157,7 +161,8 @@ impl NoteStore for SqliteNoteStore {
                 has_after = Some(idx.has_files_fts_entries());
             });
             if let Some(flag) = has_after {
-                self.files_fts_non_empty.store(flag, AtomicOrdering::Release);
+                self.files_fts_non_empty
+                    .store(flag, AtomicOrdering::Release);
             } else if let Ok(has) = crate::sqlite_search::has_any_files_fts(&conn) {
                 self.files_fts_non_empty.store(has, AtomicOrdering::Release);
             }
@@ -255,7 +260,11 @@ impl NoteStore for SqliteNoteStore {
         sync_queue::complete(&*self.lock_conn()?, queue_id)
     }
 
-    fn remap_local_id(&self, local_id: &ObjectId, remote_id: &ObjectId) -> Result<usize, StorageError> {
+    fn remap_local_id(
+        &self,
+        local_id: &ObjectId,
+        remote_id: &ObjectId,
+    ) -> Result<usize, StorageError> {
         if local_id == remote_id {
             return Ok(0);
         }
@@ -301,7 +310,11 @@ impl NoteStore for SqliteNoteStore {
         Ok(())
     }
 
-    fn delete_notebook(&self, notebook_id: &ObjectId, enqueue_sync: bool) -> Result<(), StorageError> {
+    fn delete_notebook(
+        &self,
+        notebook_id: &ObjectId,
+        enqueue_sync: bool,
+    ) -> Result<(), StorageError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -313,7 +326,10 @@ impl NoteStore for SqliteNoteStore {
         apply_blob_cleanup(self.blobs.as_ref(), &effects)
     }
 
-    fn get_smart_notebook(&self, smart_id: &ObjectId) -> Result<Option<SmartNotebook>, StorageError> {
+    fn get_smart_notebook(
+        &self,
+        smart_id: &ObjectId,
+    ) -> Result<Option<SmartNotebook>, StorageError> {
         let conn = self.lock_conn()?;
         conn.prepare_cached(
             "SELECT object_id, remote_object_id, title, owner, owner_name, acl,
@@ -341,7 +357,11 @@ impl NoteStore for SqliteNoteStore {
         .map_err(db_err)
     }
 
-    fn save_smart_notebook(&self, smart: &SmartNotebook, enqueue_sync: bool) -> Result<(), StorageError> {
+    fn save_smart_notebook(
+        &self,
+        smart: &SmartNotebook,
+        enqueue_sync: bool,
+    ) -> Result<(), StorageError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -368,7 +388,12 @@ impl NoteStore for SqliteNoteStore {
         tx.commit().map_err(db_err)
     }
 
-    fn delete_shortcut(&self, ref_id: &str, category: &str, enqueue_sync: bool) -> Result<(), StorageError> {
+    fn delete_shortcut(
+        &self,
+        ref_id: &str,
+        category: &str,
+        enqueue_sync: bool,
+    ) -> Result<(), StorageError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -426,7 +451,10 @@ impl NoteStore for SqliteNoteStore {
             .execute(params![ver, note_id.as_str()])
             .map_err(db_err)?;
         if affected == 0 {
-            return Err(StorageError::NotFound(format!("note '{}'", note_id.as_str())));
+            return Err(StorageError::NotFound(format!(
+                "note '{}'",
+                note_id.as_str()
+            )));
         }
         sqlite_sync_meta::update_note_sync_base_ver_in_tx(&tx, note_id, ver)?;
         tx.commit().map_err(db_err)
@@ -734,9 +762,8 @@ impl NoteStore for SqliteNoteStore {
         apply_blob_cleanup(
             self.blobs.as_ref(),
             &crate::sqlite_batch::BatchBlobEffects {
-                deleted_note_ids: Vec::new(),
                 deleted_file_ids: outcome.removed_files,
-                skipped_note_ids: Default::default(),
+                ..Default::default()
             },
         )
     }
@@ -761,11 +788,8 @@ impl NoteStore for SqliteNoteStore {
             .query_row(params![queue_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
             .map_err(db_err)?;
-        let has_other_note_sync = sync_queue::has_note_sync_for_source_in_tx(
-            &tx,
-            &merged.object_id,
-            Some(queue_id),
-        )?;
+        let has_other_note_sync =
+            sync_queue::has_note_sync_for_source_in_tx(&tx, &merged.object_id, Some(queue_id))?;
         let note_exists: bool = tx
             .prepare_cached("SELECT 1 FROM note WHERE object_id = ?1")
             .map_err(db_err)?
@@ -802,9 +826,8 @@ impl NoteStore for SqliteNoteStore {
             apply_blob_cleanup(
                 self.blobs.as_ref(),
                 &crate::sqlite_batch::BatchBlobEffects {
-                    deleted_note_ids: Vec::new(),
                     deleted_file_ids: outcome.removed_files,
-                    skipped_note_ids: Default::default(),
+                    ..Default::default()
                 },
             )?;
             Ok(true)
@@ -880,6 +903,30 @@ impl NoteStore for SqliteNoteStore {
         let mut conn = self.lock_conn()?;
         sqlite_sync_meta::release_sync_lease(&mut conn, owner)
     }
+
+    fn list_eligible_sync_batch(
+        &self,
+        now_epoch: i64,
+        limit: usize,
+    ) -> Result<Vec<(SyncQueueItem, i64)>, StorageError> {
+        sync_queue::list_eligible_batch(&*self.lock_conn()?, now_epoch, limit)
+    }
+
+    fn supports_batch_push_commit(&self) -> bool {
+        true
+    }
+
+    fn apply_sync_batch_writes(
+        &self,
+        writes: &[ds_types::SyncBatchWrite],
+    ) -> Result<(), StorageError> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let effects = crate::sqlite_push_batch::apply_sync_batch_writes_conn(self, writes)?;
+        crate::sqlite_push_batch::finish_push_effects(self, effects);
+        Ok(())
+    }
 }
 
 impl SqliteNoteStore {
@@ -895,29 +942,54 @@ impl SqliteNoteStore {
         pruned_note_ids: &[ObjectId],
         preserve_pending: bool,
     ) -> Result<(), StorageError> {
+        let precomputed_fts = crate::sqlite_batch::precompute_note_fts_batch(notes);
         let mut conn = self.lock_conn()?;
+        let capture = self.has_live_search_index();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
-        let effects = apply_pull_snapshot_batch_in_tx(
+        let effects = crate::sqlite_batch::apply_pull_snapshot_batch_with_tokens_in_tx(
             &tx,
             notebooks,
             notes,
+            &precomputed_fts,
             tags,
             shortcuts,
             smarts,
             todos,
             pruned_note_ids,
             preserve_pending,
+            capture,
         )?;
         tx.commit().map_err(db_err)?;
-        self.invalidate_search_index_under_conn(&conn, true);
-        drop(conn);
-        for note in notes {
-            if !effects.skipped_note_ids.contains(&note.object_id) {
-                sync_note_content_blob(self.blobs.as_ref(), note)?;
+        // Search-index maintenance: small incremental deltas update in place; larger pulls mark
+        // the index stale so it rebuilds in one bulk pass on next search instead of blocking sync.
+        let total_changes = effects.deleted_note_ids.len() + effects.upserted_notes.len();
+        if !effects.touched_collections && total_changes <= 32 {
+            for note_id in &effects.deleted_note_ids {
+                self.apply_index_after_write(&conn, |idx| idx.remove_note(note_id));
             }
+            for (idx, outcome) in &effects.upserted_notes {
+                self.apply_note_upsert_to_index(&conn, &notes[*idx], outcome);
+            }
+            let has_removed_files = !effects.deleted_file_ids.is_empty()
+                || effects
+                    .upserted_notes
+                    .iter()
+                    .any(|(_, o)| !o.removed_files.is_empty());
+            if has_removed_files && let Ok(has) = crate::sqlite_search::has_any_files_fts(&conn) {
+                self.files_fts_non_empty
+                    .store(has, std::sync::atomic::Ordering::Release);
+            }
+        } else {
+            self.invalidate_search_index_under_conn(&conn, true);
         }
+        drop(conn);
+        crate::sqlite_batch::sync_note_content_blobs_parallel(
+            &self.blobs,
+            notes,
+            &effects.skipped_note_ids,
+        )?;
         apply_blob_cleanup(self.blobs.as_ref(), &effects)
     }
 }

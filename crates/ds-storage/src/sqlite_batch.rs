@@ -6,7 +6,10 @@ use crate::sqlite_mutations::{
     enqueue_in_tx, now_unix_secs, upsert_notebook_in_tx, upsert_shortcut_in_tx,
     upsert_smart_notebook_in_tx, upsert_tag_in_tx, upsert_todo_in_tx,
 };
-use crate::sqlite_note_ops::{delete_note_permanent_in_tx, upsert_note_and_fts_in_tx};
+use crate::sqlite_note_ops::{
+    NoteFtsTokens, compute_note_fts_tokens, delete_note_permanent_in_tx,
+    upsert_note_and_fts_with_tokens_in_tx,
+};
 use crate::sqlite_sync_meta::upsert_note_sync_base_in_tx;
 use crate::sync_queue;
 use ds_types::{
@@ -17,10 +20,44 @@ use rusqlite::{Transaction, params};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+#[derive(Default)]
 pub(crate) struct BatchBlobEffects {
     pub(crate) deleted_note_ids: Vec<ObjectId>,
     pub(crate) deleted_file_ids: Vec<ObjectId>,
     pub(crate) skipped_note_ids: HashSet<ObjectId>,
+    /// Indices into the batch's `notes` slice with their `UpsertNoteOutcome` for in-place search index updates.
+    pub(crate) upserted_notes: Vec<(usize, crate::sqlite_note_ops::UpsertNoteOutcome)>,
+    /// True when non-note collections (notebooks, shortcuts, smart notebooks, todos) changed.
+    pub(crate) touched_collections: bool,
+}
+
+/// Computes FTS tokens for a batch of notes in parallel worker threads (outside SQLite lock).
+pub(crate) fn precompute_note_fts_batch(notes: &[Note]) -> Vec<NoteFtsTokens> {
+    if notes.len() < 16 {
+        return notes.iter().map(compute_note_fts_tokens).collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4)
+        .max(1);
+    let chunk_size = notes.len().div_ceil(workers);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = notes
+            .chunks(chunk_size)
+            .map(|chunk| {
+                s.spawn(|| {
+                    chunk
+                        .iter()
+                        .map(compute_note_fts_tokens)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    })
 }
 
 pub(crate) fn delete_notebook_in_tx(
@@ -41,7 +78,10 @@ pub(crate) fn delete_notebook_in_tx(
             sync_queue::has_pending_action_in_tx(
                 tx,
                 note_id,
-                &[SyncActionKind::CreateNote, SyncActionKind::CreateNoteWithFile],
+                &[
+                    SyncActionKind::CreateNote,
+                    SyncActionKind::CreateNoteWithFile,
+                ],
             )?
         } else {
             false
@@ -102,7 +142,7 @@ pub(crate) fn delete_notebook_in_tx(
     Ok(BatchBlobEffects {
         deleted_note_ids: note_ids,
         deleted_file_ids: file_ids,
-        skipped_note_ids: HashSet::new(),
+        ..BatchBlobEffects::default()
     })
 }
 
@@ -119,43 +159,54 @@ pub(crate) fn delete_note_in_tx(
             .execute(params![note_id.as_str()])
             .map_err(db_err)?;
         if affected == 0 {
-            return Err(StorageError::NotFound(format!("note '{}'", note_id.as_str())));
+            return Err(StorageError::NotFound(format!(
+                "note '{}'",
+                note_id.as_str()
+            )));
         }
         if enqueue_sync {
             let payload = serde_json::json!({ "object_id": note_id.as_str(), "recycle": true });
-            enqueue_in_tx(tx, SyncActionKind::DeleteNote, note_id, &payload.to_string())?;
+            enqueue_in_tx(
+                tx,
+                SyncActionKind::DeleteNote,
+                note_id,
+                &payload.to_string(),
+            )?;
         }
-        return Ok(BatchBlobEffects {
-            deleted_note_ids: Vec::new(),
-            deleted_file_ids: Vec::new(),
-            skipped_note_ids: HashSet::new(),
-        });
+        return Ok(BatchBlobEffects::default());
     }
 
     let file_ids = query_file_ids_for_note(tx, note_id)?;
     delete_note_permanent_in_tx(tx, note_id)?;
     if enqueue_sync {
         let payload = serde_json::json!({ "object_id": note_id.as_str(), "recycle": false });
-        enqueue_in_tx(tx, SyncActionKind::DeleteNote, note_id, &payload.to_string())?;
+        enqueue_in_tx(
+            tx,
+            SyncActionKind::DeleteNote,
+            note_id,
+            &payload.to_string(),
+        )?;
     }
     Ok(BatchBlobEffects {
         deleted_note_ids: vec![note_id.clone()],
         deleted_file_ids: file_ids,
-        skipped_note_ids: HashSet::new(),
+        ..BatchBlobEffects::default()
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_pull_snapshot_batch_in_tx(
+pub(crate) fn apply_pull_snapshot_batch_with_tokens_in_tx(
     tx: &Transaction<'_>,
     notebooks: &[Notebook],
     notes: &[Note],
+    precomputed_fts: &[NoteFtsTokens],
     tags: &[Tag],
     shortcuts: &[Shortcut],
     smarts: &[SmartNotebook],
     todos: &[Todo],
     pruned_note_ids: &[ObjectId],
     preserve_pending: bool,
+    capture_index_fields: bool,
 ) -> Result<BatchBlobEffects, StorageError> {
     let protected = if preserve_pending {
         sync_queue::pending_source_ids_in_tx(tx)?
@@ -163,46 +214,57 @@ pub(crate) fn apply_pull_snapshot_batch_in_tx(
         HashSet::new()
     };
 
+    let mut effects = BatchBlobEffects::default();
     for nb in notebooks {
         if !protected.contains(nb.object_id.as_str()) {
             upsert_notebook_in_tx(tx, nb)?;
+            effects.touched_collections = true;
         }
     }
     for tag in tags {
         upsert_tag_in_tx(tx, tag)?;
+        effects.touched_collections = true;
     }
 
-    let mut deleted_file_ids = Vec::new();
-    let mut skipped_note_ids = HashSet::new();
     let now = now_unix_secs();
-    for note in notes {
+    for (idx, note) in notes.iter().enumerate() {
         if protected.contains(note.object_id.as_str()) {
-            skipped_note_ids.insert(note.object_id.clone());
+            effects.skipped_note_ids.insert(note.object_id.clone());
             continue;
         }
-        let outcome = upsert_note_and_fts_in_tx(tx, note, false)?;
+        let outcome = upsert_note_and_fts_with_tokens_in_tx(
+            tx,
+            note,
+            precomputed_fts.get(idx),
+            capture_index_fields,
+        )?;
         if !note.ver.is_empty() && !note.object_id.is_local() {
             upsert_note_sync_base_in_tx(tx, &NoteSyncBase::from_note(note, now))?;
         }
-        deleted_file_ids.extend(outcome.removed_files);
+        effects
+            .deleted_file_ids
+            .extend(outcome.removed_files.iter().cloned());
+        effects.upserted_notes.push((idx, outcome));
     }
     for sc in shortcuts {
         if !protected.contains(sc.ref_object_id.as_str()) {
             upsert_shortcut_in_tx(tx, sc)?;
+            effects.touched_collections = true;
         }
     }
     for sm in smarts {
         if !protected.contains(sm.object_id.as_str()) {
             upsert_smart_notebook_in_tx(tx, sm)?;
+            effects.touched_collections = true;
         }
     }
     for td in todos {
         if !protected.contains(td.object_id.as_str()) {
             upsert_todo_in_tx(tx, td)?;
+            effects.touched_collections = true;
         }
     }
 
-    let mut deleted_note_ids = Vec::new();
     for note_id in pruned_note_ids {
         if protected.contains(note_id.as_str()) {
             continue;
@@ -210,29 +272,23 @@ pub(crate) fn apply_pull_snapshot_batch_in_tx(
         let files = query_file_ids_for_note(tx, note_id)?;
         match delete_note_permanent_in_tx(tx, note_id) {
             Ok(()) => {
-                deleted_note_ids.push(note_id.clone());
-                deleted_file_ids.extend(files);
+                effects.deleted_note_ids.push(note_id.clone());
+                effects.deleted_file_ids.extend(files);
             }
             Err(StorageError::NotFound(_)) => {}
             Err(err) => return Err(err),
         }
     }
 
+    let changes_before_prune = tx.total_changes();
     prune_stale_synced_collections_in_tx(
-        tx,
-        notebooks,
-        tags,
-        shortcuts,
-        smarts,
-        todos,
-        &protected,
+        tx, notebooks, tags, shortcuts, smarts, todos, &protected,
     )?;
+    if tx.total_changes() != changes_before_prune || !pruned_note_ids.is_empty() {
+        effects.touched_collections = true;
+    }
 
-    Ok(BatchBlobEffects {
-        deleted_note_ids,
-        deleted_file_ids,
-        skipped_note_ids,
-    })
+    Ok(effects)
 }
 
 fn prune_stale_synced_collections_in_tx(
@@ -276,7 +332,8 @@ fn prune_stale_synced_collections_in_tx(
         .map_err(db_err)?;
     for (id, remote) in smart_rows {
         let is_synced = remote.is_some() || !ObjectId::from(id.as_str()).is_local();
-        if is_synced && !remote_smart_ids.contains(id.as_str()) && !protected.contains(id.as_str()) {
+        if is_synced && !remote_smart_ids.contains(id.as_str()) && !protected.contains(id.as_str())
+        {
             tx.prepare_cached("DELETE FROM smart_notebook WHERE object_id = ?1")
                 .map_err(db_err)?
                 .execute(params![id])
@@ -426,8 +483,8 @@ pub(crate) fn purge_demo_seed_data_in_tx(
             || nb_ids.contains(&source.as_str())
             || smart_ids.contains(&source.as_str())
             || todo_ids.contains(&source.as_str());
-        let matches_data = nb_ids.iter().any(|d| data.contains(d))
-            || note_ids.iter().any(|d| data.contains(d));
+        let matches_data =
+            nb_ids.iter().any(|d| data.contains(d)) || note_ids.iter().any(|d| data.contains(d));
         if matches_source || matches_data {
             tx.prepare_cached("DELETE FROM sync WHERE id = ?1")
                 .map_err(db_err)?
@@ -458,7 +515,7 @@ pub(crate) fn purge_demo_seed_data_in_tx(
         BatchBlobEffects {
             deleted_note_ids,
             deleted_file_ids,
-            skipped_note_ids: HashSet::new(),
+            ..BatchBlobEffects::default()
         },
     ))
 }
@@ -506,13 +563,16 @@ pub(crate) fn clear_account_data_in_tx(
         "DELETE FROM smart_notebook",
         "DELETE FROM todo",
     ] {
-        tx.prepare_cached(sql).map_err(db_err)?.execute([]).map_err(db_err)?;
+        tx.prepare_cached(sql)
+            .map_err(db_err)?
+            .execute([])
+            .map_err(db_err)?;
     }
 
     Ok(BatchBlobEffects {
         deleted_note_ids,
         deleted_file_ids,
-        skipped_note_ids: HashSet::new(),
+        ..BatchBlobEffects::default()
     })
 }
 
@@ -526,9 +586,63 @@ pub(crate) fn sync_note_content_blob(
     if note.content.is_empty() {
         blobs.delete_note_content(&note.object_id)
     } else {
-        blobs.put_note_content(&note.object_id, note.content.as_bytes())?;
+        blobs.put_note_content_cached(&note.object_id, note.content.as_bytes())?;
         Ok(())
     }
+}
+
+pub(crate) fn sync_note_content_blobs_parallel(
+    blobs: &Option<Arc<FsBlobStore>>,
+    notes: &[Note],
+    skipped: &HashSet<ObjectId>,
+) -> Result<(), StorageError> {
+    let Some(blobs) = blobs else {
+        return Ok(());
+    };
+    if notes.is_empty() {
+        return Ok(());
+    }
+    let apply_one = |note: &Note| sync_note_content_blob(Some(blobs), note);
+    if notes.len() < 16 {
+        for note in notes {
+            if !skipped.contains(&note.object_id) {
+                apply_one(note)?;
+            }
+        }
+        return Ok(());
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4)
+        .max(1);
+    let chunk_size = notes.len().div_ceil(workers);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = notes
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let apply_one = &apply_one;
+                s.spawn(move || -> Result<(), StorageError> {
+                    for note in chunk {
+                        if !skipped.contains(&note.object_id) {
+                            apply_one(note)?;
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for handle in handles {
+            match handle.join() {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Err(StorageError::Io(std::io::Error::other(
+                        "blob sync worker thread panicked",
+                    )));
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn apply_blob_cleanup(

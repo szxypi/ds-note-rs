@@ -708,3 +708,40 @@ fn sync_run_accumulates_pushed_count_and_respects_max_push_across_silent_reauth(
     assert_eq!(res_b["pull"]["status"], "deferred_pending_push");
     assert_eq!(run_ok(dir_b, &["sync", "status"])["pending_count"], 1);
 }
+
+#[test]
+fn preset_notebook_delete_rejected_and_stack_ops_use_notebook_set() {
+    use ds_types::sync_types::SyncActionKind;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let a = run_ok(dir, &["notebook", "create", "NbA", "--stack", "StackOne"]);
+    let b = run_ok(dir, &["notebook", "create", "NbB", "--stack", "StackOne"]);
+    let a_id = a["object_id"].as_str().unwrap().to_owned();
+    let b_id = b["object_id"].as_str().unwrap().to_owned();
+
+    run_ok(dir, &["notebook", "update", &a_id, "--preset"]);
+    let err = run_err(dir, &["notebook", "delete", &a_id]);
+    assert_eq!(err.code, "READ_ONLY");
+    let list = run_ok(dir, &["notebook", "list"]);
+    assert!(list["notebooks"].as_array().unwrap().iter().any(|n| n["object_id"] == a_id));
+
+    run_ok(dir, &["stack", "rename", "StackOne", "StackTwo"]);
+    let store = SqliteNoteStore::open(dir.join("notestation.db")).unwrap();
+    let pending = store.list_pending_sync().unwrap();
+    assert!(!pending.iter().any(|i| i.action == SyncActionKind::SetStack || i.action == SyncActionKind::DeleteStack));
+    for id in [&a_id, &b_id] {
+        let item = pending.iter().find(|i| i.source_id.as_str() == id).unwrap();
+        let v: Value = serde_json::from_str(&item.payload_json).unwrap();
+        assert_eq!(v["stack"], "StackTwo", "renamed stack must be in queued notebook payload");
+    }
+
+    run_ok(dir, &["stack", "delete", "StackTwo"]);
+    let pending = store.list_pending_sync().unwrap();
+    assert!(!pending.iter().any(|i| i.action == SyncActionKind::DeleteStack));
+    for id in [&a_id, &b_id] {
+        let item = pending.iter().find(|i| i.source_id.as_str() == id).unwrap();
+        let v: Value = serde_json::from_str(&item.payload_json).unwrap();
+        assert!(v["stack"].is_null(), "dissolved stack must be cleared in queued notebook payload");
+    }
+}

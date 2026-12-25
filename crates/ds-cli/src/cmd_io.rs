@@ -32,7 +32,9 @@ pub(crate) fn handle_attachment(ctx: &CliCtx, args: &mut Args) -> Result<CliOutp
                     list.push(a);
                 }
             }
-            Ok(CliOutput::Json(json!({ "note_id": note.object_id, "attachments": list })))
+            Ok(CliOutput::Json(
+                json!({ "note_id": note.object_id, "attachments": list }),
+            ))
         }
         "add" => {
             let note_id = ObjectId::from(args.req_pos(2, "note-id")?);
@@ -74,7 +76,11 @@ pub(crate) fn handle_attachment(ctx: &CliCtx, args: &mut Args) -> Result<CliOutp
             }
             let file = File::open(src)
                 .map_err(|e| CliError::runtime(format!("open '{file_path}': {e}")))?;
-            let mut bytes = Vec::with_capacity(usize::try_from(sym_meta.len()).unwrap_or(0).min(1024 * 1024));
+            let mut bytes = Vec::with_capacity(
+                usize::try_from(sym_meta.len())
+                    .unwrap_or(0)
+                    .min(1024 * 1024),
+            );
             file.take(crate::MAX_CLI_ATTACHMENT_BYTES + 1)
                 .read_to_end(&mut bytes)
                 .map_err(|e| CliError::runtime(format!("read '{file_path}': {e}")))?;
@@ -129,7 +135,8 @@ pub(crate) fn handle_attachment(ctx: &CliCtx, args: &mut Args) -> Result<CliOutp
                 encrypt: false,
                 extra: None,
             };
-            note.attachments.insert(file_id.as_str().to_owned(), att.clone());
+            note.attachments
+                .insert(file_id.as_str().to_owned(), att.clone());
             if inline && let Some(ref key) = ref_id {
                 let img_html = format!(
                     "<div><img class=\"syno-notestation-image-object\" ref=\"{}\" alt=\"{}\" /></div>",
@@ -165,16 +172,25 @@ pub(crate) fn handle_attachment(ctx: &CliCtx, args: &mut Args) -> Result<CliOutp
                     a.file_id.as_str() == fid_arg
                         || a.remote_file_id.as_ref().map(ObjectId::as_str) == Some(fid_arg.as_str())
                 })
-                .ok_or_else(|| CliError::not_found(format!("attachment '{fid_arg}' on note '{note_id}'")))?;
+                .ok_or_else(|| {
+                    CliError::not_found(format!("attachment '{fid_arg}' on note '{note_id}'"))
+                })?;
             if att.encrypt {
-                return Err(CliError::encrypted("encrypted attachment cannot be exported via CLI"));
+                return Err(CliError::encrypted(
+                    "encrypted attachment cannot be exported via CLI",
+                ));
             }
             let bytes = ctx.blobs.get_attachment(&att.file_id)?;
             if is_encrypted_attachment_blob(&bytes) {
-                return Err(CliError::encrypted("encrypted attachment blob cannot be exported via CLI"));
+                return Err(CliError::encrypted(
+                    "encrypted attachment blob cannot be exported via CLI",
+                ));
             }
             crate::reject_symlink_output(Path::new(&out_path))?;
-            if let Some(parent) = Path::new(&out_path).parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Some(parent) = Path::new(&out_path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
                 std::fs::create_dir_all(parent).map_err(|e| CliError::runtime(e.to_string()))?;
             }
             std::fs::write(&out_path, &bytes)
@@ -202,7 +218,9 @@ pub(crate) fn handle_attachment(ctx: &CliCtx, args: &mut Args) -> Result<CliOutp
                         || a.remote_file_id.as_ref().map(ObjectId::as_str) == Some(fid_arg.as_str())
                 })
                 .map(|(k, _)| k.clone())
-                .ok_or_else(|| CliError::not_found(format!("attachment '{fid_arg}' on note '{note_id}'")))?;
+                .ok_or_else(|| {
+                    CliError::not_found(format!("attachment '{fid_arg}' on note '{note_id}'"))
+                })?;
             if ctx.is_encrypted_attachment(&note.attachments[&key])? {
                 return Err(CliError::encrypted(
                     "encrypted attachment cannot be removed via CLI",
@@ -212,9 +230,13 @@ pub(crate) fn handle_attachment(ctx: &CliCtx, args: &mut Args) -> Result<CliOutp
             note.mtime = chrono::Utc::now().timestamp();
             ctx.save_note_respecting_sync(&note, expected_ver.as_deref())?;
             let _ = ctx.blobs.delete_attachment(&removed.file_id);
-            Ok(CliOutput::Json(json!({ "file_id": removed.file_id, "removed": true })))
+            Ok(CliOutput::Json(
+                json!({ "file_id": removed.file_id, "removed": true }),
+            ))
         }
-        other => Err(CliError::usage(format!("unknown attachment subcommand: {other}"))),
+        other => Err(CliError::usage(format!(
+            "unknown attachment subcommand: {other}"
+        ))),
     }
 }
 
@@ -227,7 +249,9 @@ pub(crate) fn handle_export(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, 
             let out_opt = args.take_opt("out")?;
             args.finish(3)?;
             if !matches!(format.as_str(), "md" | "html") {
-                return Err(CliError::usage(format!("invalid --format: {format} (expected md|html)")));
+                return Err(CliError::usage(format!(
+                    "invalid --format: {format} (expected md|html)"
+                )));
             }
             if let Some(ref p) = out_opt {
                 require_non_empty_path(p, "--out")?;
@@ -235,7 +259,9 @@ pub(crate) fn handle_export(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, 
 
             let note = ctx.get_unencrypted_note(&id)?;
             let rendered = match format.as_str() {
-                "md" => try_note_to_markdown(&note).map_err(|e| CliError::encrypted(e.to_string()))?,
+                "md" => {
+                    try_note_to_markdown(&note).map_err(|e| CliError::encrypted(e.to_string()))?
+                }
                 "html" => {
                     let mut embedded = BTreeMap::new();
                     for att in note.attachments.values() {
@@ -258,12 +284,18 @@ pub(crate) fn handle_export(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, 
             };
             if let Some(out_path) = out_opt {
                 crate::reject_symlink_output(Path::new(&out_path))?;
-                if let Some(parent) = Path::new(&out_path).parent().filter(|p| !p.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(parent).map_err(|e| CliError::runtime(e.to_string()))?;
+                if let Some(parent) = Path::new(&out_path)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| CliError::runtime(e.to_string()))?;
                 }
                 std::fs::write(&out_path, rendered.as_bytes())
                     .map_err(|e| CliError::runtime(format!("write '{out_path}': {e}")))?;
-                Ok(CliOutput::Json(json!({ "path": out_path, "bytes": rendered.len() })))
+                Ok(CliOutput::Json(
+                    json!({ "path": out_path, "bytes": rendered.len() }),
+                ))
             } else {
                 Ok(CliOutput::Raw(rendered))
             }
@@ -275,7 +307,9 @@ pub(crate) fn handle_export(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, 
             require_non_empty_path(&out_path, "--out")?;
             crate::reject_symlink_output(Path::new(&out_path))?;
             let pre_encrypted_ids = ctx.store.encrypted_note_ids()?;
-            let summaries = ctx.store.list_notes(None, false, NoteSortBy::Mtime, SortDirection::Desc)?;
+            let summaries =
+                ctx.store
+                    .list_notes(None, false, NoteSortBy::Mtime, SortDirection::Desc)?;
             let mut notes = Vec::new();
             let mut encrypted_note_ids = pre_encrypted_ids;
             let mut pre_skipped_encrypted = 0usize;
@@ -326,7 +360,10 @@ pub(crate) fn handle_export(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, 
                 notes,
                 todos,
             };
-            if let Some(parent) = Path::new(&out_path).parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Some(parent) = Path::new(&out_path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
                 std::fs::create_dir_all(parent).map_err(|e| CliError::runtime(e.to_string()))?;
             }
             let file = File::create(&out_path)
@@ -338,7 +375,9 @@ pub(crate) fn handle_export(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, 
                 &|fid| {
                     let bytes = blobs.get_attachment(fid)?;
                     if is_encrypted_attachment_blob(&bytes) {
-                        return Err(StorageError::NotFound("encrypted attachment skipped".into()));
+                        return Err(StorageError::NotFound(
+                            "encrypted attachment skipped".into(),
+                        ));
                     }
                     Ok(bytes)
                 },
@@ -358,7 +397,9 @@ pub(crate) fn handle_export(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, 
                 "skipped_missing_blobs": stats.skipped_missing_blobs,
             })))
         }
-        other => Err(CliError::usage(format!("unknown export subcommand: {other}"))),
+        other => Err(CliError::usage(format!(
+            "unknown export subcommand: {other}"
+        ))),
     }
 }
 
@@ -491,13 +532,12 @@ pub(crate) fn handle_sync(ctx: &CliCtx, args: &mut Args) -> Result<CliOutput, Cl
         }
         "run" => {
             let force = args.take_bool("force");
-            let max_push = args.take_usize("max-push")?.unwrap_or(32).min(10_000);
+            let max_push = args.take_usize("max-push")?.unwrap_or(1_000).min(10_000);
             args.finish(2)?;
 
-            let info = ctx
-                .vault
-                .load_server_info()?
-                .ok_or_else(|| CliError::runtime("no Synology account linked; sign in using the desktop app first"))?;
+            let info = ctx.vault.load_server_info()?.ok_or_else(|| {
+                CliError::runtime("no Synology account linked; sign in using the desktop app first")
+            })?;
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
